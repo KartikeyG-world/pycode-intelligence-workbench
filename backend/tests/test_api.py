@@ -1,6 +1,13 @@
 import pytest
 from fastapi.testclient import TestClient
 from app.main import app
+from app.core.config import settings
+
+
+@pytest.fixture(autouse=True)
+def local_test_identity(monkeypatch):
+    monkeypatch.setattr(settings, "ENVIRONMENT", "test")
+    monkeypatch.setattr(settings, "AUTH_LOCAL_DEV_ENABLED", True)
 
 
 def test_health_endpoint(client: TestClient):
@@ -12,16 +19,13 @@ def test_health_endpoint(client: TestClient):
 
 
 def test_analyze_valid_code(client: TestClient):
-    payload = {
-        "title": "Pair Finder",
-        "code": """def find_pairs(arr):
+    payload = {"title": "Pair Finder", "code": """def find_pairs(arr):
     n = len(arr)
     for i in range(n):
         for j in range(i + 1, n):
             print(arr[i], arr[j])
     return True
-"""
-    }
+"""}
     response = client.post("/api/analyze", json=payload)
     assert response.status_code == 200
     data = response.json()
@@ -37,11 +41,9 @@ def test_analyze_valid_code(client: TestClient):
 
 
 def test_analyze_syntax_error(client: TestClient):
-    payload = {
-        "title": "Syntax Bug",
-        "code": "def foo(\n   print('missing parenthesis'"
-    }
-    response = client.post("/api/analyze", json=payload)
+    response = client.post("/api/analyze", json={
+        "title": "Syntax Bug", "code": "def foo(\n   print('missing parenthesis'"
+    })
     assert response.status_code == 200
     data = response.json()
     assert data["success"] is False
@@ -50,11 +52,7 @@ def test_analyze_syntax_error(client: TestClient):
 
 
 def test_analyze_empty_code(client: TestClient):
-    payload = {
-        "title": "Empty Code",
-        "code": "   "
-    }
-    response = client.post("/api/analyze", json=payload)
+    response = client.post("/api/analyze", json={"title": "Empty Code", "code": "   "})
     assert response.status_code == 400
 
 
@@ -62,3 +60,35 @@ def test_history_endpoint(client: TestClient):
     response = client.get("/api/history")
     assert response.status_code == 200
     assert isinstance(response.json(), list)
+
+
+def test_auth_required_when_local_mode_disabled(client: TestClient, monkeypatch):
+    monkeypatch.setattr(settings, "AUTH_LOCAL_DEV_ENABLED", False)
+    assert client.get("/api/history").status_code == 401
+
+
+def test_local_identity_cannot_be_enabled_in_production(client: TestClient, monkeypatch):
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(settings, "AUTH_LOCAL_DEV_ENABLED", True)
+    assert client.get("/api/history").status_code == 401
+
+
+def test_history_does_not_expose_ownerless_legacy_records(client: TestClient, db_session):
+    from app.models.models import CodeSubmission, AnalysisResult
+    from app.services.analysis_service import AnalysisService
+    from app.schemas.analysis import AnalyzeRequest
+
+    analyzed = AnalysisService().analyze_code(AnalyzeRequest(code="def old():\n    return 1"), db=None)
+    submission = CodeSubmission(title="Legacy", code="def old(): return 1", user_id=None)
+    db_session.add(submission)
+    db_session.flush()
+    db_session.add(AnalysisResult(
+        submission_id=submission.id, time_complexity=analyzed.time_complexity,
+        space_complexity=analyzed.space_complexity, confidence=analyzed.confidence,
+        complexity_reasoning=analyzed.complexity_reasoning,
+        statistics=analyzed.statistics.model_dump(), structure=analyzed.structure.model_dump(),
+        graph_data=analyzed.graph.model_dump(), detected_patterns=analyzed.detected_patterns,
+        optimization_suggestions=analyzed.optimization_suggestions,
+    ))
+    db_session.commit()
+    assert client.get("/api/history").json() == []

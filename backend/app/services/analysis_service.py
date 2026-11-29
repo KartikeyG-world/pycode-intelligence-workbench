@@ -1,17 +1,12 @@
 import logging
 from typing import Optional
+from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.analyzers.ast_parser import SafeASTParser
 from app.analyzers.complexity_analyzer import ComplexityAnalyzer
-from app.schemas.analysis import (
-    AnalyzeRequest,
-    AnalyzeResponse,
-    CodeStatistics,
-    CodeStructureData,
-    TheoreticalGraphData,
-)
-from app.models.models import CodeSubmission, AnalysisResult
+from app.schemas.analysis import AnalyzeRequest, AnalyzeResponse, CodeStatistics, CodeStructureData, TheoreticalGraphData
+from app.models.models import CodeSubmission, AnalysisResult, Project, User
 
 logger = logging.getLogger(__name__)
 
@@ -21,44 +16,41 @@ class AnalysisService:
         self.parser = SafeASTParser()
         self.analyzer = ComplexityAnalyzer()
 
-    def analyze_code(
-        self, request: AnalyzeRequest, db: Optional[Session] = None
-    ) -> AnalyzeResponse:
-        # 1. Parse AST
+    def analyze_code(self, request: AnalyzeRequest, db: Optional[Session] = None,
+                     user: Optional[User] = None) -> AnalyzeResponse:
         tree, syntax_error = self.parser.parse_code(request.code)
-
         if syntax_error is not None:
             return AnalyzeResponse(
-                success=False,
-                time_complexity="N/A",
-                space_complexity="N/A",
+                success=False, time_complexity="N/A", space_complexity="N/A",
                 confidence="LOW",
                 complexity_reasoning=f"Code could not be analyzed due to a syntax error on line {syntax_error.line}: {syntax_error.message}",
-                statistics=CodeStatistics(),
-                detected_patterns=["Syntax Error"],
-                optimization_suggestions=[],
-                structure=CodeStructureData(),
+                statistics=CodeStatistics(), detected_patterns=["Syntax Error"],
+                optimization_suggestions=[], structure=CodeStructureData(),
                 graph=TheoreticalGraphData(active_complexity="O(1)", growth_points=[]),
                 error=syntax_error,
             )
 
-        # 2. Perform static analysis
         response = self.analyzer.analyze(tree)
-
-        # 3. Optional persistence to Database
         if db is None:
             response.persistence_status = "skipped"
             return response
+        if user is None:
+            raise ValueError("An authenticated owner is required for persistence.")
 
         try:
+            if request.project_id:
+                project = db.query(Project).filter(
+                    Project.id == request.project_id, Project.user_id == user.id
+                ).first()
+                if project is None:
+                    raise HTTPException(status_code=404, detail="Project not found.")
+
             submission = CodeSubmission(
-                project_id=request.project_id,
-                title=request.title or "Untitled Snippet",
-                code=request.code,
+                user_id=user.id, project_id=request.project_id,
+                title=request.title or "Untitled Snippet", code=request.code,
             )
             db.add(submission)
             db.flush()
-
             result_record = AnalysisResult(
                 submission_id=submission.id,
                 time_complexity=response.time_complexity,
@@ -76,6 +68,9 @@ class AnalysisService:
             response.submission_id = submission.id
             response.persistence_status = "saved"
             response.persistence_warning = None
+        except HTTPException:
+            db.rollback()
+            raise
         except Exception:
             db.rollback()
             logger.exception("Failed to persist analysis result to database")
@@ -85,5 +80,4 @@ class AnalysisService:
                 "Analysis succeeded, but saving to history failed. "
                 "This result will not appear in your analysis history."
             )
-
         return response

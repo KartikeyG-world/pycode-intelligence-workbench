@@ -92,3 +92,21 @@ def test_history_does_not_expose_ownerless_legacy_records(client: TestClient, db
     ))
     db_session.commit()
     assert client.get("/api/history").json() == []
+
+
+def test_submission_rejects_another_users_project(client: TestClient, db_session):
+    from app.models.models import User, Project
+
+    other = User(oidc_issuer="https://issuer.example", oidc_subject="other-user")
+    db_session.add(other)
+    db_session.flush()
+    project = Project(user_id=other.id, name="Private project")
+    db_session.add(project)
+    db_session.commit()
+
+    response = client.post("/api/analyze", json={
+        "title": "Cross-user attempt",
+        "code": "def sample():\\n    return 1",
+        "project_id": project.id,
+    })
+    assert response.status_code == 404

@@ -67,4 +67,4 @@ class AnalysisResult(Base):
     detected_patterns = Column(JSON, nullable=False)
     optimization_suggestions = Column(JSON, nullable=False)
     created_at = Column(UTCTimestamp(), default=get_utc_now, nullable=False)
-    submission = relationship("AnalysisResult", back_populates="submission")
+    submission = relationship("CodeSubmission", back_populates="analysis_results")

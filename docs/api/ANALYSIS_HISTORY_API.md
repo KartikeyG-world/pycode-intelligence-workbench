@@ -260,7 +260,7 @@ During application startup, backend/app/main.py performs a database connectivity
 - The repository contains an initial Alembic migration at backend/alembic/versions/c79742664bb5_initial_schema.py.
 - The migration environment reads the database URL from application settings.
 
-The inspected backend directory does not contain an alembic.ini configuration file. Therefore, a complete, executable Alembic migration workflow is not established by the current repository setup. Do not assume that PostgreSQL schema migrations can be applied through a ready-to-use command. See [issue #19](https://github.com/KartikeyG-world/pycode-intelligence-workbench/issues/19) for the tracked migration-workflow correction.
+The inspected backend directory does not contain an alembic.ini configuration file. Therefore, a complete, executable Alembic migration workflow is not established by the current repository setup. The cursor-index revision is included for environments that run the repository's migration chain, but the project still needs the configuration work tracked in [issue #19](https://github.com/KartikeyG-world/pycode-intelligence-workbench/issues/19) before it can be applied through a documented repository command. The model declaration also ensures the index is created for fresh schemas using SQLAlchemy metadata.
 
 The SQLite create_all startup behavior should not be confused with a versioned migration process.
 

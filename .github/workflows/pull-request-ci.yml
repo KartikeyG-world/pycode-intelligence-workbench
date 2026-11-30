@@ -131,7 +131,7 @@ jobs:
                   """
               ).fetchone()
 
-          assert revision == "d8912ef54321", revision
+          assert revision == "f18aacd99f4e", revision
           assert expected_tables <= tables, expected_tables - tables
           assert col_info is not None, "comparison_snapshot column missing from analysis_results"
           assert col_info[0] == "json", f"Expected comparison_snapshot data_type 'json', got {col_info[0]}"

@@ -68,6 +68,10 @@ def pytest_unconfigure(config):
 
 
 from app.core.config import settings
+
+# Protected API routes use the explicit local identity only in test runs.
+settings.ENVIRONMENT = "test"
+settings.AUTH_LOCAL_DEV_ENABLED = True
 # Guarantee settings uses test database URL even if cached
 settings.DATABASE_URL = f"sqlite+pysqlite:///{TEST_DB_FILE}"
 

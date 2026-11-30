@@ -1,4 +1,4 @@
-from typing import List
+from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from sqlalchemy import desc
@@ -6,7 +6,13 @@ from sqlalchemy import desc
 from app.core.security import get_current_user
 from app.db.database import get_db
 from app.models.models import AnalysisResult, CodeSubmission, User
-from app.schemas.project import HistoryItemResponse, HistoryDetailResponse
+from app.schemas.project import (
+    HistoryItemResponse,
+    HistoryDetailResponse,
+    HistoryCompareRequest,
+    HistoryComparisonResponse,
+)
+from app.services.comparison_service import ComparisonService
 
 router = APIRouter(prefix="/history", tags=["History"])
 
@@ -34,6 +40,54 @@ def get_history(limit: int = 20, db: Session = Depends(get_db),
     return items
 
 
+@router.post("/compare", response_model=HistoryComparisonResponse, summary="Compare two historical analysis runs")
+def compare_history_records(
+    request: HistoryCompareRequest,
+    db: Session = Depends(get_db),
+):
+    base_result = (
+        db.query(AnalysisResult)
+        .filter(AnalysisResult.submission_id == request.base_submission_id)
+        .first()
+    )
+    if not base_result:
+        base_result = db.query(AnalysisResult).filter(AnalysisResult.id == request.base_submission_id).first()
+
+    if not base_result:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Base analysis record '{request.base_submission_id}' not found.",
+        )
+
+    target_result = (
+        db.query(AnalysisResult)
+        .filter(AnalysisResult.submission_id == request.target_submission_id)
+        .first()
+    )
+    if not target_result:
+        target_result = db.query(AnalysisResult).filter(AnalysisResult.id == request.target_submission_id).first()
+
+    if not target_result:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Target analysis record '{request.target_submission_id}' not found.",
+        )
+
+    return ComparisonService.compare_records(base_result, target_result)
+
+
+@router.get("/compare", response_model=HistoryComparisonResponse, summary="Compare two historical analysis runs via query parameters")
+def compare_history_records_get(
+    base_id: str,
+    target_id: str,
+    db: Session = Depends(get_db),
+):
+    return compare_history_records(
+        HistoryCompareRequest(base_submission_id=base_id, target_submission_id=target_id),
+        db=db,
+    )
+
+
 @router.get("/{submission_id}", response_model=HistoryDetailResponse, summary="Retrieve detailed past analysis")
 def get_history_detail(submission_id: str, db: Session = Depends(get_db),
                        current_user: User = Depends(get_current_user)):
@@ -53,7 +107,9 @@ def get_history_detail(submission_id: str, db: Session = Depends(get_db),
         confidence=result.confidence, complexity_reasoning=result.complexity_reasoning,
         statistics=result.statistics, structure=result.structure, graph_data=result.graph_data,
         detected_patterns=result.detected_patterns,
-        optimization_suggestions=result.optimization_suggestions, created_at=result.created_at,
+        optimization_suggestions=result.optimization_suggestions,
+        comparison_snapshot=result.comparison_snapshot,
+        created_at=result.created_at,
     )
 
 

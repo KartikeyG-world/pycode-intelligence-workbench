@@ -19,9 +19,9 @@ Returns recent persisted analysis records.
 
 | Parameter | Type | Default | Description |
 |---|---|---:|---|
-| limit | Integer | 20 | Maximum number of records requested by the current query |
-
-The current route does not define explicit minimum or maximum validation constraints for limit. Validation and bounded history limits are tracked in issue #15.
+| limit | Integer | 20 | Page size; minimum 1 and maximum 100 (HTTP 422 outside this range) |
+| paginated | Boolean | false | Set to true to opt in to the cursor response envelope |
+| cursor | String | — | Opaque cursor from the previous page; supplying it also enables paginated output |
 
 
 ### Query behavior
@@ -59,6 +59,10 @@ Example structure (illustrative values):
 ```
 
 
+
+### Cursor-paginated response
+
+Request `GET /api/history?paginated=true&limit=20`. The response is `{ items: [...], next_cursor: "opaque-token-or-null" }`. Pass the returned cursor unchanged to fetch the next older page using the same limit. The cursor represents the last returned `(created_at, id)` pair; the next page applies a strict less-than comparison on that composite key, preventing duplicates or skips for equal timestamps. Newer records inserted after the first page do not shift subsequent pages. Malformed cursors or limits outside 1–100 return HTTP 422. `next_cursor: null` marks the end of the list. Clients omitting `paginated=true` retain the original array response.
 
 ## 3. History Detail
 

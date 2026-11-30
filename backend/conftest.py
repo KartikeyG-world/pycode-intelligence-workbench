@@ -254,6 +254,17 @@ def db_session():
 
 
 @pytest.fixture
+def test_user(db_session):
+    """Persist the same isolated local identity used by authenticated API tests."""
+    from app.models.models import User
+
+    user = User(oidc_issuer="urn:local-development", oidc_subject="local-developer")
+    db_session.add(user)
+    db_session.commit()
+    db_session.refresh(user)
+    return user
+
+@pytest.fixture
 def client():
     """Provide a TestClient with proper FastAPI lifespan lifecycle management."""
     with TestClient(app) as test_client:

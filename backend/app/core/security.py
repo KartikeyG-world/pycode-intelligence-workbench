@@ -33,7 +33,7 @@ def get_current_user(
 ) -> User:
     """Validate a provider-issued JWT and resolve the stable (issuer, subject) user."""
     if credentials is None:
-        if settings.AUTH_LOCAL_DEV_ENABLED and settings.ENVIRONMENT.strip().lower() not in {"prod", "production"}:
+        if settings.AUTH_LOCAL_DEV_ENABLED and settings.ENVIRONMENT.strip().lower() in {"local", "development", "test"}:
             issuer, subject, email = "urn:local-development", "local-developer", None
         else:
             raise _unauthorized()

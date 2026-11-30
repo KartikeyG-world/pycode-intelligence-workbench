@@ -1,7 +1,12 @@
+import base64
+import binascii
+import json
+from datetime import datetime, timezone
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import and_, desc, or_
 from sqlalchemy.orm import Session
-from sqlalchemy import desc
 
 from app.db.database import get_db
 from app.models.models import AnalysisResult, CodeSubmission
@@ -10,40 +15,50 @@ from app.schemas.project import (
     HistoryDetailResponse,
     HistoryCompareRequest,
     HistoryComparisonResponse,
+    HistoryPageResponse,
 )
 from app.services.comparison_service import ComparisonService
 
 router = APIRouter(prefix="/history", tags=["History"])
 
 
-@router.get("", response_model=List[HistoryItemResponse], summary="Retrieve analysis history")
-def get_history(limit: int = 20, db: Session = Depends(get_db)):
-    results = (
-        db.query(AnalysisResult)
-        .join(CodeSubmission, AnalysisResult.submission_id == CodeSubmission.id)
-        .order_by(desc(AnalysisResult.created_at))
-        .limit(limit)
-        .all()
-    )
+def _encode_history_cursor(created_at: datetime, record_id: str) -> str:
+    payload = json.dumps({"created_at": created_at.astimezone(timezone.utc).isoformat(), "id": record_id}, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
 
-    items = []
-    for r in results:
-        sub = r.submission
-        snippet = (sub.code[:120] + "...") if sub and len(sub.code) > 120 else (sub.code if sub else "")
-        items.append(
-            HistoryItemResponse(
-                id=r.id,
-                submission_id=r.submission_id,
-                title=sub.title if sub else "Untitled",
-                code_snippet=snippet,
-                time_complexity=r.time_complexity,
-                space_complexity=r.space_complexity,
-                confidence=r.confidence,
-                created_at=r.created_at,
-            )
-        )
-    return items
+def _decode_history_cursor(cursor: str) -> tuple[datetime, str]:
+    try:
+        if not cursor or len(cursor) > 2048: raise ValueError("Invalid cursor length")
+        padded = cursor + ("=" * (-len(cursor) % 4))
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+        if not isinstance(payload, dict) or set(payload) != {"created_at", "id"}: raise ValueError("Invalid cursor payload")
+        created_at = datetime.fromisoformat(payload["created_at"])
+        record_id = payload["id"]
+        if created_at.tzinfo is None or not isinstance(record_id, str) or not record_id: raise ValueError("Invalid cursor values")
+        return created_at.astimezone(timezone.utc), record_id
+    except (ValueError, TypeError, KeyError, UnicodeError, binascii.Error, json.JSONDecodeError):
+        raise HTTPException(status_code=422, detail="Invalid history cursor.")
 
+def _history_item(result: AnalysisResult) -> HistoryItemResponse:
+    submission = result.submission
+    code = submission.code if submission else ""
+    snippet = (code[:120] + "...") if len(code) > 120 else code
+    return HistoryItemResponse(id=result.id, submission_id=result.submission_id, title=submission.title if submission else "Untitled", code_snippet=snippet, time_complexity=result.time_complexity, space_complexity=result.space_complexity, confidence=result.confidence, created_at=result.created_at)
+
+@router.get("", summary="Retrieve analysis history")
+def get_history(limit: int = Query(default=20, ge=1, le=100), cursor: Optional[str] = Query(default=None), paginated: bool = Query(default=False), db: Session = Depends(get_db)):
+    """Return legacy array output or a bounded cursor page."""
+    query = db.query(AnalysisResult).join(CodeSubmission, AnalysisResult.submission_id == CodeSubmission.id)
+    if cursor is not None:
+        cursor_created_at, cursor_id = _decode_history_cursor(cursor)
+        query = query.filter(or_(AnalysisResult.created_at < cursor_created_at, and_(AnalysisResult.created_at == cursor_created_at, AnalysisResult.id < cursor_id)))
+    page_mode = paginated or cursor is not None
+    results = query.order_by(desc(AnalysisResult.created_at), desc(AnalysisResult.id)).limit(limit + 1 if page_mode else limit).all()
+    if not page_mode: return [_history_item(result) for result in results]
+    has_more = len(results) > limit
+    page_results = results[:limit]
+    next_cursor = _encode_history_cursor(page_results[-1].created_at, page_results[-1].id) if has_more and page_results else None
+    return HistoryPageResponse(items=[_history_item(result) for result in page_results], next_cursor=next_cursor)
 
 @router.post("/compare", response_model=HistoryComparisonResponse, summary="Compare two historical analysis runs")
 def compare_history_records(

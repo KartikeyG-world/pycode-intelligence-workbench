@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from "react";
 import { HistoryItem, HistoryComparisonResponse } from "@/types/analysis";
-import { getHistory, compareHistory } from "@/lib/api";
+import { getHistoryPage, compareHistory } from "@/lib/api";
 import { History, X, Clock, ArrowRight, RefreshCw, GitCompare, CheckSquare, Square } from "lucide-react";
 import { CompareModal } from "@/components/CompareModal";
 
@@ -19,6 +19,8 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
 }) => {
   const [historyItems, setHistoryItems] = useState<HistoryItem[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // Compare mode state
@@ -30,18 +32,25 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
   const [compareError, setCompareError] = useState<string | null>(null);
 
   const loadHistory = React.useCallback(async () => {
-    setIsLoading(true);
-    setError(null);
-    try {
-      const items = await getHistory();
-      setHistoryItems(items);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Failed to load history";
-      setError(msg);
-    } finally {
-      setIsLoading(false);
-    }
+    setIsLoading(true); setError(null);
+    try { const page = await getHistoryPage(); setHistoryItems(page.items); setNextCursor(page.next_cursor); }
+    catch (err: unknown) { setError(err instanceof Error ? err.message : "Failed to load history"); }
+    finally { setIsLoading(false); }
   }, []);
+
+  const loadMoreHistory = async () => {
+    if (!nextCursor || isLoadingMore) return;
+    setIsLoadingMore(true); setError(null);
+    try {
+      const page = await getHistoryPage(20, nextCursor);
+      setHistoryItems((current) => {
+        const knownIds = new Set(current.map((item) => item.id));
+        return [...current, ...page.items.filter((item) => !knownIds.has(item.id))];
+      });
+      setNextCursor(page.next_cursor);
+    } catch (err: unknown) { setError(err instanceof Error ? err.message : "Failed to load more history"); }
+    finally { setIsLoadingMore(false); }
+  };
 
   useEffect(() => {
     if (!isOpen) return;
@@ -269,6 +278,11 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                   </div>
                 );
               })
+            )}
+            {historyItems.length > 0 && nextCursor && !isLoading && (
+              <button type="button" onClick={loadMoreHistory} disabled={isLoadingMore} className="w-full py-2.5 text-xs font-medium text-emerald-300 border border-zinc-800 rounded-lg hover:bg-zinc-800/60 disabled:opacity-50 disabled:cursor-not-allowed transition">
+                {isLoadingMore ? "Loading older records..." : "Load more history"}
+              </button>
             )}
           </div>
         </div>

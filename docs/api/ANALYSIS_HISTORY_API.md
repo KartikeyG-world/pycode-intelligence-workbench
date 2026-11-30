@@ -26,13 +26,7 @@ Returns recent persisted analysis records.
 
 ### Query behavior
 
-The route:
-
-1. Queries AnalysisResult records.
-2. Joins each result to its associated CodeSubmission.
-3. Orders results by AnalysisResult.created_at in descending order.
-4. Applies the requested limit.
-5. Constructs a HistoryItemResponse for each result.
+The route joins each AnalysisResult to its CodeSubmission and orders records by the composite key `(created_at DESC, id DESC)`. The unique analysis-result ID is the tie-breaker when timestamps are identical. Cursor requests apply a strict less-than predicate to this composite key and fetch at most `limit + 1` rows to determine whether another page exists. The model defines a matching composite index to support the ordered lookup.
 
 Because the list query uses an inner join to CodeSubmission, returned records normally have a matching submission. The code_snippet contains the first 120 characters of the associated submission's code, followed by ... when the source is longer. The response-building code also defines fallback values (Untitled and an empty snippet) if the submission relationship is unavailable, although an orphaned result would ordinarily be excluded by the inner join.
 
@@ -282,7 +276,7 @@ Clients should not assume that every history timestamp includes an explicit UTC 
 
 ## 11. Test Coverage
 
-The inspected backend test suite includes history-list endpoint tests in `backend/tests/test_api.py` and dedicated persistence-reporting tests in `backend/tests/test_persistence_reporting.py`.
+The backend test suite includes history-list endpoint tests in `backend/tests/test_api.py`, cursor-pagination regression tests in `backend/tests/test_history_pagination.py`, and dedicated persistence-reporting tests in `backend/tests/test_persistence_reporting.py`.
 
 The existing tests verify:
 

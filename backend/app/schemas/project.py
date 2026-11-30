@@ -31,6 +31,11 @@ class HistoryItemResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class HistoryPageResponse(BaseModel):
+    items: List[HistoryItemResponse]
+    next_cursor: Optional[str] = None
+
+
 class HistoryDetailResponse(BaseModel):
     id: str
     submission_id: str

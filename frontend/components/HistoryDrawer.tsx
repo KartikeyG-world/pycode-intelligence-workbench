@@ -22,6 +22,7 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
 
   // Compare mode state
   const [isCompareMode, setIsCompareMode] = useState(false);
@@ -40,7 +41,7 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
 
   const loadMoreHistory = async () => {
     if (!nextCursor || isLoadingMore) return;
-    setIsLoadingMore(true); setError(null);
+    setIsLoadingMore(true); setLoadMoreError(null);
     try {
       const page = await getHistoryPage(20, nextCursor);
       setHistoryItems((current) => {
@@ -48,7 +49,7 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
         return [...current, ...page.items.filter((item) => !knownIds.has(item.id))];
       });
       setNextCursor(page.next_cursor);
-    } catch (err: unknown) { setError(err instanceof Error ? err.message : "Failed to load more history"); }
+    } catch (err: unknown) { setLoadMoreError(err instanceof Error ? err.message : "Failed to load more history"); }
     finally { setIsLoadingMore(false); }
   };
 
@@ -279,6 +280,7 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                 );
               })
             )}
+            {loadMoreError && <p className="text-xs text-rose-300">{loadMoreError}</p>}
             {historyItems.length > 0 && nextCursor && !isLoading && (
               <button type="button" onClick={loadMoreHistory} disabled={isLoadingMore} className="w-full py-2.5 text-xs font-medium text-emerald-300 border border-zinc-800 rounded-lg hover:bg-zinc-800/60 disabled:opacity-50 disabled:cursor-not-allowed transition">
                 {isLoadingMore ? "Loading older records..." : "Load more history"}

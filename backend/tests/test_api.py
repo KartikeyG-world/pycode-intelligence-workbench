@@ -106,7 +106,7 @@ def test_submission_rejects_another_users_project(client: TestClient, db_session
 
     response = client.post("/api/analyze", json={
         "title": "Cross-user attempt",
-        "code": "def sample():\\n    return 1",
+        "code": "def sample():\n    return 1",
         "project_id": project.id,
     })
     assert response.status_code == 404

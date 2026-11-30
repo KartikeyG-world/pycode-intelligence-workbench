@@ -16,6 +16,7 @@ import json
 import sys
 import pytest
 from unittest.mock import MagicMock
+from types import SimpleNamespace
 
 from app.analyzers.ast_parser import SafeASTParser
 from app.analyzers.complexity_analyzer import ComplexityAnalyzer
@@ -580,7 +581,7 @@ class TestGroupFAPIResponseAndPersistence:
         service = AnalysisService()
         req = AnalyzeRequest(code="def add(a, b): return a + b\n")
 
-        resp = service.analyze_code(req, db=mock_db)
+        resp = service.analyze_code(req, db=mock_db, user=SimpleNamespace(id="test-user"))
         assert resp.success is True
 
         # Verify that AnalysisResult instantiated and added to db does not contain scope_metrics

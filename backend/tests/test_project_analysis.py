@@ -175,7 +175,7 @@ def test_project_endpoint_accepts_empty_package_initializer(client: TestClient):
         "project_id": "empty-package-init",
         "files": [
             {"path": "pkg/__init__.py", "code": ""},
-            {"path": "pkg/main.py", "code": "def run():\\n    return 1\\n"},
+            {"path": "pkg/main.py", "code": "def run():\n    return 1\n"},
         ],
     })
 
@@ -188,7 +188,7 @@ def test_project_endpoint_accepts_empty_package_initializer(client: TestClient):
 def test_project_endpoint_rejects_empty_non_initializer_files(client: TestClient, path: str):
     response = client.post("/api/analyze/project", json={
         "project_id": "empty-source",
-        "files": [{"path": path, "code": "  \\n"}],
+        "files": [{"path": path, "code": "  \n"}],
     })
 
     assert response.status_code == 422

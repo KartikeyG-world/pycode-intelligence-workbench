@@ -63,11 +63,11 @@ Protected analysis and history API calls require a bearer access token. Set thes
 OIDC_ISSUER=https://your-provider.example/issuer
 OIDC_AUDIENCE=your-api-audience
 OIDC_JWKS_URL=https://your-provider.example/.well-known/jwks.json
-ENVIRONMENT=development
+ENVIRONMENT=local
 AUTH_LOCAL_DEV_ENABLED=false
 ```
 
-Replace the example issuer, audience, and JWKS URL with values from the selected identity provider. Do not use example values in a deployed environment. Local identity mode is opt-in and only permitted for explicitly enabled `local`, `development`, or `test` environments; never enable it in staging or production.
+Replace the example issuer, audience, and JWKS URL with values from the selected identity provider. Do not use example values in a deployed environment. Local identity mode is opt-in and only permitted when explicitly enabled in the `local` or `test` environment. The `development`, staging, and production environments are not permitted.
 
 The frontend API client exposes `setAccessTokenProvider(async () => token)` from `frontend/lib/api.ts`. The host application's OIDC SDK must register its access-token getter during application initialization, before protected analysis/history calls. No OIDC vendor SDK is selected or registered by this repository, so this remains a host-application integration requirement; protected calls fail closed if no provider has been registered. The maintainer must explicitly accept this integration boundary before the PR can be considered fully integrated.
 

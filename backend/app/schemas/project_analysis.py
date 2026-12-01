@@ -1,12 +1,20 @@
+from pathlib import PurePosixPath
 from typing import Any
-from pydantic import BaseModel, ConfigDict, Field
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ProjectFileInput(BaseModel):
     path: str = Field(..., min_length=1, max_length=512)
-    code: str = Field(..., min_length=1)
+    code: str
 
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def validate_source_content(self):
+        if not self.code.strip() and PurePosixPath(self.path).name != "__init__.py":
+            raise ValueError("Source file cannot be empty unless it is a package initializer (__init__.py).")
+        return self
 
 
 class ProjectAnalyzeRequest(BaseModel):

@@ -54,10 +54,12 @@ export async function compareHistory(
   baseSubmissionId: string,
   targetSubmissionId: string
 ): Promise<HistoryComparisonResponse> {
+  const auth = await authHeaders();
   const response = await fetch(`${API_BASE}/history/compare`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
+      ...auth,
     },
     body: JSON.stringify({
       base_submission_id: baseSubmissionId,

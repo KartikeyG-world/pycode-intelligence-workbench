@@ -121,3 +121,50 @@ def test_history_list_detail_and_delete_are_scoped_to_authenticated_owner(
         CodeSubmission.id == foreign_id,
         CodeSubmission.user_id == foreign_user.id,
     ).first() is not None
+
+
+def test_history_routes_require_authentication(client: TestClient, monkeypatch):
+    monkeypatch.setattr(settings, "AUTH_LOCAL_DEV_ENABLED", False)
+
+    assert client.get("/api/history").status_code == 401
+    assert client.get("/api/history/unknown-submission").status_code == 401
+    assert client.delete("/api/history/unknown-submission").status_code == 401
+
+
+def test_analysis_rejects_another_users_project(
+    db_session, test_user
+):
+    from fastapi import HTTPException
+
+    from app.models.models import Project
+
+    foreign_user = User(
+        oidc_issuer="https://issuer.example.test/",
+        oidc_subject="project-owner",
+        email="project-owner@example.test",
+    )
+    db_session.add(foreign_user)
+    db_session.commit()
+    db_session.refresh(foreign_user)
+
+    foreign_project = Project(
+        user_id=foreign_user.id,
+        name="Private project",
+        description="Owned by another account",
+    )
+    db_session.add(foreign_project)
+    db_session.commit()
+    db_session.refresh(foreign_project)
+
+    with pytest.raises(HTTPException) as error:
+        AnalysisService().analyze_code(
+            AnalyzeRequest(
+                code="def safe_function():\n    return 1\n",
+                title="Spoofed project association",
+                project_id=foreign_project.id,
+            ),
+            db=db_session,
+            user=test_user,
+        )
+
+    assert error.value.status_code == 404

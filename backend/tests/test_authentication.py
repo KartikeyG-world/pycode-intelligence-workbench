@@ -87,3 +87,29 @@ def test_invalid_oidc_tokens_are_rejected(
 
     # The auth dependency intentionally normalizes token-validation failures to 401.
     assert getattr(error.value, "status_code", None) == 401
+
+
+@pytest.mark.parametrize("environment", ["development", "staging", "production"])
+def test_local_identity_is_rejected_outside_explicit_local_and_test_environments(
+    db_session, monkeypatch, environment
+):
+    monkeypatch.setattr(settings, "AUTH_LOCAL_DEV_ENABLED", True)
+    monkeypatch.setattr(settings, "ENVIRONMENT", environment)
+
+    with pytest.raises(Exception) as error:
+        get_current_user(credentials=None, db=db_session)
+
+    assert getattr(error.value, "status_code", None) == 401
+
+
+@pytest.mark.parametrize("environment", ["local", "test"])
+def test_local_identity_requires_explicit_opt_in_in_allowed_environments(
+    db_session, monkeypatch, environment
+):
+    monkeypatch.setattr(settings, "AUTH_LOCAL_DEV_ENABLED", True)
+    monkeypatch.setattr(settings, "ENVIRONMENT", environment)
+
+    user = get_current_user(credentials=None, db=db_session)
+
+    assert user.oidc_issuer == "urn:local-development"
+    assert user.oidc_subject == "local-developer"

@@ -21,6 +21,7 @@ def test_resolves_relative_from_import_and_cross_module_call():
 
 def test_resolves_package_module_import_and_attribute_call():
     result = analyze([
+        {"path": "app/__init__.py", "code": ""},
         {"path": "app/main.py", "code": "import app.helpers as helpers\ndef run(x):\n    return helpers.work(x)\n"},
         {"path": "app/helpers.py", "code": "def work(x):\n    return x\n"},
     ])
@@ -29,6 +30,7 @@ def test_resolves_package_module_import_and_attribute_call():
 
 def test_resolves_unaliased_dotted_module_import():
     result = analyze([
+        {"path": "pkg/__init__.py", "code": ""},
         {"path": "pkg/main.py", "code": "import pkg.helpers\ndef run(x):\n    return pkg.helpers.work(x)\n"},
         {"path": "pkg/helpers.py", "code": "def work(x):\n    return x\n"},
     ])
@@ -156,3 +158,12 @@ def test_dynamic_imports_are_reported_as_unresolved():
         {"path": "main.py", "code": "import importlib\nmod = importlib.import_module('plugin')\nother = __import__('plugin')\n"}
     ])
     assert any(item["reason"] == "dynamic_import" for item in result["unresolved"])
+
+
+def test_namespace_package_imports_remain_unresolved():
+    result = analyze([
+        {"path": "namespace/main.py", "code": "import namespace.helpers\n"},
+        {"path": "namespace/helpers.py", "code": "def work():\n    return 1\n"},
+    ])
+    assert result["imports"][0]["resolution"] == "external_or_missing"
+    assert result["unresolved"][0]["reason"] == "namespace_package_unresolved"

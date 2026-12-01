@@ -88,3 +88,36 @@ def test_comparison_endpoints_reject_cross_user_records(
 
     # A 404 deliberately avoids disclosing whether another user's record exists.
     assert response.status_code == 404
+
+
+def test_history_list_detail_and_delete_are_scoped_to_authenticated_owner(
+    client: TestClient, db_session, test_user
+):
+    from app.models.models import AnalysisResult, CodeSubmission
+
+    own_id = _analyze(db_session, test_user, "VisibleRecord")
+    foreign_user = User(
+        oidc_issuer="https://issuer.example.test/",
+        oidc_subject="history-foreign-user",
+        email="history-foreign@example.test",
+    )
+    db_session.add(foreign_user)
+    db_session.commit()
+    db_session.refresh(foreign_user)
+    foreign_id = _analyze(db_session, foreign_user, "HiddenRecord")
+
+    history_response = client.get("/api/history")
+    assert history_response.status_code == 200
+    visible_ids = {item["submission_id"] for item in history_response.json()}
+    assert own_id in visible_ids
+    assert foreign_id not in visible_ids
+
+    assert client.get(f"/api/history/{own_id}").status_code == 200
+    assert client.get(f"/api/history/{foreign_id}").status_code == 404
+    assert client.delete(f"/api/history/{foreign_id}").status_code == 404
+
+    # A rejected cross-user delete must leave the foreign record intact.
+    assert db_session.query(CodeSubmission).filter(
+        CodeSubmission.id == foreign_id,
+        CodeSubmission.user_id == foreign_user.id,
+    ).first() is not None

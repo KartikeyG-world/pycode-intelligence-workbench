@@ -21,6 +21,7 @@ router = APIRouter(prefix="/history", tags=["History"])
 def get_history(
     limit: int = Query(default=20, ge=1, le=100),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     results = (
         db.query(AnalysisResult)
@@ -42,39 +43,40 @@ def get_history(
     return items
 
 
+def _get_owned_analysis(
+    db: Session, identifier: str, user_id: str, record_label: str
+) -> AnalysisResult:
+    """Resolve a comparison identifier only when its submission belongs to the caller."""
+    result = (
+        db.query(AnalysisResult)
+        .join(CodeSubmission, AnalysisResult.submission_id == CodeSubmission.id)
+        .filter(
+            CodeSubmission.user_id == user_id,
+            (AnalysisResult.submission_id == identifier) | (AnalysisResult.id == identifier),
+        )
+        .first()
+    )
+    if result is None:
+        # Do not reveal whether an inaccessible record exists.
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"{record_label} analysis record not found.",
+        )
+    return result
+
+
 @router.post("/compare", response_model=HistoryComparisonResponse, summary="Compare two historical analysis runs")
 def compare_history_records(
     request: HistoryCompareRequest,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    base_result = (
-        db.query(AnalysisResult)
-        .filter(AnalysisResult.submission_id == request.base_submission_id)
-        .first()
+    base_result = _get_owned_analysis(
+        db, request.base_submission_id, current_user.id, "Base"
     )
-    if not base_result:
-        base_result = db.query(AnalysisResult).filter(AnalysisResult.id == request.base_submission_id).first()
-
-    if not base_result:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Base analysis record '{request.base_submission_id}' not found.",
-        )
-
-    target_result = (
-        db.query(AnalysisResult)
-        .filter(AnalysisResult.submission_id == request.target_submission_id)
-        .first()
+    target_result = _get_owned_analysis(
+        db, request.target_submission_id, current_user.id, "Target"
     )
-    if not target_result:
-        target_result = db.query(AnalysisResult).filter(AnalysisResult.id == request.target_submission_id).first()
-
-    if not target_result:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Target analysis record '{request.target_submission_id}' not found.",
-        )
-
     return ComparisonService.compare_records(base_result, target_result)
 
 
@@ -83,10 +85,12 @@ def compare_history_records_get(
     base_id: str,
     target_id: str,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     return compare_history_records(
         HistoryCompareRequest(base_submission_id=base_id, target_submission_id=target_id),
         db=db,
+        current_user=current_user,
     )
 
 

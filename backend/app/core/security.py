@@ -33,7 +33,11 @@ def get_current_user(
 ) -> User:
     """Validate a provider-issued JWT and resolve the stable (issuer, subject) user."""
     if credentials is None:
-        if settings.AUTH_LOCAL_DEV_ENABLED and settings.ENVIRONMENT.strip().lower() in {"local", "development", "test"}:
+        # Shared local identity is permitted only in explicitly opted-in local/test
+        # environments. In particular, "development" is not an allowed deployment
+        # environment because it is also commonly used by hosted preview systems.
+        environment = settings.ENVIRONMENT.strip().lower()
+        if settings.AUTH_LOCAL_DEV_ENABLED and environment in {"local", "test"}:
             issuer, subject, email = "urn:local-development", "local-developer", None
         else:
             raise _unauthorized()

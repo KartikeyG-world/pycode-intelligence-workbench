@@ -106,6 +106,20 @@ class ProjectAnalyzer:
         for path in trees:
             module_paths.setdefault(_module_name(path), []).append(path)
         modules = {name: paths[0] for name, paths in module_paths.items() if len(paths) == 1}
+        package_modules = {
+            _module_name(path) for path in trees
+            if PurePosixPath(path).name == "__init__.py"
+        }
+
+        def has_regular_package(module_name: str) -> bool:
+            parents = module_name.split(".")[:-1]
+            return all(".".join(parents[:index]) in package_modules
+                       for index in range(1, len(parents) + 1))
+
+        def resolve_local_module(module_name: str) -> str | None:
+            if module_name not in modules or not has_regular_package(module_name):
+                return None
+            return modules[module_name]
 
         exports: dict[str, dict[str, list[str]]] = {}
         functions: set[tuple[str, str]] = set()
@@ -139,12 +153,18 @@ class ProjectAnalyzer:
                 if isinstance(node, ast.Import):
                     for alias in node.names:
                         target = alias.name
-                        local = target if target in modules else None
+                        local_path = resolve_local_module(target)
                         imports.append({
                             "source": module, "target": target, "kind": "import",
-                            "resolution": "internal" if local else "external_or_missing",
-                            "path": modules.get(local) if local else None,
+                            "resolution": "internal" if local_path else "external_or_missing",
+                            "reason": (
+                                "namespace_package_unresolved"
+                                if target in modules and local_path is None
+                                else None
+                            ),
+                            "path": local_path,
                         })
+                        local = target if local_path else None
                         if local:
                             bound = alias.asname or target.split(".")[0]
                             aliases[bound] = (local if alias.asname else target.split(".")[0], None)
@@ -156,11 +176,17 @@ class ProjectAnalyzer:
                         )
                         if node.level else (node.module or "")
                     )
-                    local_target = target if target in modules else None
+                    local_path = resolve_local_module(target) if target else None
+                    local_target = target if local_path else None
                     imports.append({
                         "source": module, "target": target or node.module or "",
                         "kind": "from", "resolution": "internal" if local_target else "external_or_missing",
-                        "path": modules.get(local_target) if local_target else None,
+                        "reason": (
+                            "namespace_package_unresolved"
+                            if target in modules and local_path is None
+                            else None
+                        ),
+                        "path": local_path,
                     })
                     for alias in node.names:
                         if alias.name == "*":
@@ -236,7 +262,7 @@ class ProjectAnalyzer:
         })
         unresolved.extend({
             "module": item["source"], "target": item["target"],
-            "reason": "external_or_missing_import",
+            "reason": item.get("reason") or "external_or_missing_import",
         } for item in imports if item["resolution"] != "internal")
 
         complete = not unresolved

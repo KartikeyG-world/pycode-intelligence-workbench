@@ -10,7 +10,7 @@ Configure the backend with these environment variables:
 - `OIDC_AUDIENCE`: expected API audience in the token's `aud` claim.
 - `OIDC_JWKS_URL`: provider JWKS endpoint used to verify JWT signatures.
 - `ENVIRONMENT`: use `production` in production.
-- `AUTH_LOCAL_DEV_ENABLED`: defaults to `false`; only opt in when `ENVIRONMENT` is exactly `local`, `development`, or `test`. Staging and production are not permitted.
+- `AUTH_LOCAL_DEV_ENABLED`: defaults to `false`; only opt in when `ENVIRONMENT` is exactly `local` or `test`. `development`, staging and production are not permitted.
 
 The API verifies JWT signatures against the configured JWKS and validates the
 issuer, audience, expiration, issued-at timestamp, and required claims. Accounts

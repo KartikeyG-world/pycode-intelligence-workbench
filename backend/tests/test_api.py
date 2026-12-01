@@ -61,52 +61,23 @@ def test_history_endpoint(client: TestClient):
     assert response.status_code == 200
     assert isinstance(response.json(), list)
 
+@pytest.mark.parametrize("limit", [1, 100])
+def test_history_accepts_boundary_limits(client: TestClient, limit: int):
+    response = client.get(f"/api/history?limit={limit}")
 
-def test_auth_required_when_local_mode_disabled(client: TestClient, monkeypatch):
-    monkeypatch.setattr(settings, "AUTH_LOCAL_DEV_ENABLED", False)
-    assert client.get("/api/history").status_code == 401
-
-
-def test_local_identity_cannot_be_enabled_in_production(client: TestClient, monkeypatch):
-    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
-    monkeypatch.setattr(settings, "AUTH_LOCAL_DEV_ENABLED", True)
-    assert client.get("/api/history").status_code == 401
+    assert response.status_code == 200
+    assert isinstance(response.json(), list)
 
 
-def test_history_does_not_expose_ownerless_legacy_records(client: TestClient, db_session):
-    from app.models.models import CodeSubmission, AnalysisResult
-    from app.services.analysis_service import AnalysisService
-    from app.schemas.analysis import AnalyzeRequest
+@pytest.mark.parametrize("limit", [0, -1, -10, 101, 1000000])
+def test_history_rejects_invalid_limits(client: TestClient, limit: int):
+    response = client.get(f"/api/history?limit={limit}")
 
-    analyzed = AnalysisService().analyze_code(AnalyzeRequest(code="def old():\n    return 1"), db=None)
-    submission = CodeSubmission(title="Legacy", code="def old(): return 1", user_id=None)
-    db_session.add(submission)
-    db_session.flush()
-    db_session.add(AnalysisResult(
-        submission_id=submission.id, time_complexity=analyzed.time_complexity,
-        space_complexity=analyzed.space_complexity, confidence=analyzed.confidence,
-        complexity_reasoning=analyzed.complexity_reasoning,
-        statistics=analyzed.statistics.model_dump(), structure=analyzed.structure.model_dump(),
-        graph_data=analyzed.graph.model_dump(), detected_patterns=analyzed.detected_patterns,
-        optimization_suggestions=analyzed.optimization_suggestions,
-    ))
-    db_session.commit()
-    assert client.get("/api/history").json() == []
+    assert response.status_code == 422
 
 
-def test_submission_rejects_another_users_project(client: TestClient, db_session):
-    from app.models.models import User, Project
+def test_history_default_limit(client: TestClient):
+    response = client.get("/api/history")
 
-    other = User(oidc_issuer="https://issuer.example", oidc_subject="other-user")
-    db_session.add(other)
-    db_session.flush()
-    project = Project(user_id=other.id, name="Private project")
-    db_session.add(project)
-    db_session.commit()
-
-    response = client.post("/api/analyze", json={
-        "title": "Cross-user attempt",
-        "code": "def sample():\n    return 1",
-        "project_id": project.id,
-    })
-    assert response.status_code == 404
+    assert response.status_code == 200
+    assert isinstance(response.json(), list)

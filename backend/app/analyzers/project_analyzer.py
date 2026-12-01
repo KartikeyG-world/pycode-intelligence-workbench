@@ -73,7 +73,8 @@ class ProjectAnalyzer:
             if path in sources:
                 raise ProjectInputError(f"Duplicate project path: {path}")
             code = item["code"]
-            if not code.strip():
+            # Empty __init__.py files are valid regular-package markers.
+            if not code.strip() and PurePosixPath(path).name != "__init__.py":
                 raise ProjectInputError(f"Source file is empty: {path}")
             sources[path] = code
             total_bytes += len(code.encode("utf-8"))

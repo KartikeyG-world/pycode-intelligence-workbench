@@ -1,6 +1,7 @@
 import builtins
 
 import pytest
+from fastapi.testclient import TestClient
 
 from app.analyzers.project_analyzer import ProjectAnalyzer, ProjectInputError
 
@@ -167,3 +168,52 @@ def test_namespace_package_imports_remain_unresolved():
     ])
     assert result["imports"][0]["resolution"] == "external_or_missing"
     assert result["unresolved"][0]["reason"] == "namespace_package_unresolved"
+
+
+def test_project_endpoint_accepts_empty_package_initializer(client: TestClient):
+    response = client.post("/api/analyze/project", json={
+        "project_id": "empty-package-init",
+        "files": [
+            {"path": "pkg/__init__.py", "code": ""},
+            {"path": "pkg/main.py", "code": "def run():\\n    return 1\\n"},
+        ],
+    })
+
+    assert response.status_code == 200
+    assert response.json()["success"] is True
+    assert response.json()["file_count"] == 2
+
+
+@pytest.mark.parametrize("path", ["main.py", "pkg/module.py", "pkg/__init__.py/child.py"])
+def test_project_endpoint_rejects_empty_non_initializer_files(client: TestClient, path: str):
+    response = client.post("/api/analyze/project", json={
+        "project_id": "empty-source",
+        "files": [{"path": path, "code": "  \\n"}],
+    })
+
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("path", [
+    "../escape.py", "/absolute.py", "folder\\\\escape.py", "folder/a.txt",
+    "C:/escape.py", "./main.py", "folder//main.py",
+])
+def test_project_endpoint_rejects_unsafe_paths(client: TestClient, path: str):
+    response = client.post("/api/analyze/project", json={
+        "project_id": "unsafe-path",
+        "files": [{"path": path, "code": "x = 1"}],
+    })
+
+    assert response.status_code == 422
+
+
+def test_project_endpoint_rejects_file_count_over_limit(client: TestClient):
+    response = client.post("/api/analyze/project", json={
+        "project_id": "too-many-files",
+        "files": [
+            {"path": f"module_{index}.py", "code": "x = 1"}
+            for index in range(51)
+        ],
+    })
+
+    assert response.status_code == 422

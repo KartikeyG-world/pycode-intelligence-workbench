@@ -1,5 +1,10 @@
+import base64
+import json
+from datetime import datetime
 from typing import List, Optional
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import and_, desc, or_
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
@@ -16,17 +21,45 @@ from app.services.comparison_service import ComparisonService
 router = APIRouter(prefix="/history", tags=["History"])
 
 
-@router.get("", response_model=List[HistoryItemResponse], summary="Retrieve analysis history")
-def get_history(
-    limit: int = Query(default=20, ge=1, le=100),
-    db: Session = Depends(get_db),
-):
-    results = (
-        db.query(AnalysisResult)
-        .join(CodeSubmission, AnalysisResult.submission_id == CodeSubmission.id)
-        .order_by(desc(AnalysisResult.created_at))
-        .limit(limit)
-        .all()
+def _encode_history_cursor(created_at: datetime, record_id: str) -> str:
+    payload = json.dumps([created_at.isoformat(), record_id], separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def _decode_history_cursor(cursor: str) -> tuple[datetime, str]:
+    try:
+        padded_cursor = cursor + "=" * (-len(cursor) % 4)
+        payload = base64.b64decode(padded_cursor, altchars=b"-_", validate=True)
+        decoded = json.loads(payload.decode("utf-8"))
+        if (
+            not isinstance(decoded, list)
+            or len(decoded) != 2
+            or not isinstance(decoded[0], str)
+            or not isinstance(decoded[1], str)
+            or not decoded[1]
+        ):
+            raise ValueError("Invalid cursor payload")
+        created_at = datetime.fromisoformat(decoded[0])
+        if created_at.tzinfo is None or created_at.utcoffset() is None:
+            raise ValueError("Cursor timestamp must include a timezone")
+        return created_at, decoded[1]
+    except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
+        raise HTTPException(status_code=422, detail="Invalid history cursor.") from None
+
+
+def _history_item(result: AnalysisResult) -> HistoryItemResponse:
+    submission = result.submission
+    code = submission.code if submission else ""
+    snippet = code[:120] + "..." if len(code) > 120 else code
+    return HistoryItemResponse(
+        id=result.id,
+        submission_id=result.submission_id,
+        title=submission.title if submission else "Untitled",
+        code_snippet=snippet,
+        time_complexity=result.time_complexity,
+        space_complexity=result.space_complexity,
+        confidence=result.confidence,
+        created_at=result.created_at,
     )
 
 
@@ -74,6 +107,7 @@ def get_history(
         items=[_history_item(result) for result in page_results],
         next_cursor=next_cursor,
     )
+
 
 @router.post("/compare", response_model=HistoryComparisonResponse, summary="Compare two historical analysis runs")
 def compare_history_records(

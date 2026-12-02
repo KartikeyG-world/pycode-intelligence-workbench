@@ -16,13 +16,14 @@ class StructureAnalyzer:
         self.edge_id_counter = 0
         self.nodes: List[CodeStructureNode] = []
         self.edges: List[CodeStructureEdge] = []
+        self.unsupported_patterns: List[str] = []
 
     def analyze(self, tree: ast.AST, recursion_detected: bool = False, recursion_count: int = 0) -> tuple[CodeStatistics, CodeStructureData]:
         self.node_id_counter = 0
         self.edge_id_counter = 0
         self.nodes = []
         self.edges = []
-
+        self.unsupported_patterns = []
         stats = CodeStatistics()
         stats.recursion_detected = recursion_detected
         stats.recursion_count = recursion_count
@@ -359,3 +360,10 @@ class StructureAnalyzer:
                     details="Function call / statement"
                 )
                 self._create_edge(parent_id, cur_id, label="call")
+            elif isinstance(child, ast.stmt):
+                node_name = type(child).__name__
+                line = getattr(child, "lineno", "unknown")
+                diagnostic = f"Unsupported construct: {node_name} at line {line}"
+
+                if diagnostic not in self.unsupported_patterns:
+                    self.unsupported_patterns.append(diagnostic)

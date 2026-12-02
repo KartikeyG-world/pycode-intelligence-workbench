@@ -630,3 +630,19 @@ def check(value):
     assert any(n.node_type == "case" and "case 1" in n.label for n in hierarchy.nodes)
     assert any(n.node_type == "case" and "case _" in n.label for n in hierarchy.nodes)
     assert any(e.label == "case" for e in hierarchy.edges)
+def test_unsupported_construct_is_reported():
+    """Unsupported class statements are reported in analysis diagnostics."""
+    code = """
+def example():
+    class Inner:
+        pass
+"""
+    tree = ast.parse(code)
+
+    analyzer = ComplexityAnalyzer()
+    result = analyzer.analyze(tree)
+
+    assert any(
+        "ClassDef" in pattern
+        for pattern in result.unsupported_patterns
+    )

@@ -575,6 +575,25 @@ def process(value):
     assert any(n.node_type == "handler" and "except ValueError" in n.label for n in hierarchy.nodes)
     assert any(e.label == "except" for e in hierarchy.edges)
 
+def test_structure_analyzer_try_star_except():
+    """StructureAnalyzer distinguishes except* handlers."""
+    code = """
+def process(errors):
+    try:
+        raise ExceptionGroup("errors", errors)
+    except* ValueError:
+        pass
+"""
+    tree = ast.parse(code)
+    struct_analyzer = StructureAnalyzer()
+    stats, hierarchy = struct_analyzer.analyze(tree)
+
+    assert any(
+        n.node_type == "handler" and n.label.startswith("except* ValueError")
+        for n in hierarchy.nodes
+    )
+    assert any(e.label == "except*" for e in hierarchy.edges)
+
 
 def test_structure_analyzer_with():
     """StructureAnalyzer creates a context manager node for with statements."""
@@ -611,7 +630,6 @@ async def process(resource):
     )
     assert any(e.label == "context" for e in hierarchy.edges)
 
-
 def test_structure_analyzer_match_case():
     """StructureAnalyzer creates match and case nodes."""
     code = """
@@ -630,6 +648,8 @@ def check(value):
     assert any(n.node_type == "case" and "case 1" in n.label for n in hierarchy.nodes)
     assert any(n.node_type == "case" and "case _" in n.label for n in hierarchy.nodes)
     assert any(e.label == "case" for e in hierarchy.edges)
+
+
 def test_unsupported_construct_is_reported():
     """Unsupported class statements are reported in analysis diagnostics."""
     code = """

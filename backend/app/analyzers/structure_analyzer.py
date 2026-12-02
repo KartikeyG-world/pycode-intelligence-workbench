@@ -224,18 +224,19 @@ class StructureAnalyzer:
 
                 # Handle exception handlers
                 for handler in child.handlers:
+                    handler_prefix = "except*" if isinstance(child, ast.TryStar) else "except"
                     exception_name = (
                         ast.unparse(handler.type)
                         if handler.type and hasattr(ast, "unparse")
                         else "Exception"
                     )
                     handler_id = self._create_node(
-                        label=f"except {exception_name}",
+                        label=f"{handler_prefix} {exception_name}",
                         node_type="handler",
                         line=handler.lineno,
-                        details=f"Exception handler: {exception_name}"
+                        details=f"{handler_prefix} handler: {exception_name}"
                     )
-                    self._create_edge(cur_id, handler_id, label="except")
+                    self._create_edge(cur_id, handler_id, label=handler_prefix)
 
                     for stmt in handler.body:
                         self._build_flow_hierarchy(

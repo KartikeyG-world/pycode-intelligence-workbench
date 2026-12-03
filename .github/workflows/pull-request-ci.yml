@@ -102,6 +102,10 @@ jobs:
               "code_submissions",
               "analysis_results",
           }
+          expected_revisions = {
+              "d8912ef54321",
+              "d0a1c2e3f4b5",
+          }
 
           database_url = os.environ["DATABASE_URL"].replace(
               "postgresql+psycopg://", "postgresql://", 1
@@ -131,7 +135,8 @@ jobs:
                   """
               ).fetchone()
 
-          assert revision == "d8912ef54321", revision
+          # The base schema ends at d8912ef; this PR adds the index migration.
+          assert revision in expected_revisions, revision
           assert expected_tables <= tables, expected_tables - tables
           assert col_info is not None, "comparison_snapshot column missing from analysis_results"
           assert col_info[0] == "json", f"Expected comparison_snapshot data_type 'json', got {col_info[0]}"

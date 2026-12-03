@@ -19,20 +19,14 @@ Returns recent persisted analysis records.
 
 | Parameter | Type | Default | Description |
 |---|---|---:|---|
-| limit | Integer | 20 | Maximum number of records requested by the current query |
-
-The current route does not define explicit minimum or maximum validation constraints for limit. Validation and bounded history limits are tracked in issue #15.
+| limit | Integer | 20 | Page size; minimum 1 and maximum 100 (HTTP 422 outside this range) |
+| paginated | Boolean | false | Set to true to opt in to the cursor response envelope |
+| cursor | String | — | Opaque cursor from the previous page; supplying it also enables paginated output |
 
 
 ### Query behavior
 
-The route:
-
-1. Queries AnalysisResult records.
-2. Joins each result to its associated CodeSubmission.
-3. Orders results by AnalysisResult.created_at in descending order.
-4. Applies the requested limit.
-5. Constructs a HistoryItemResponse for each result.
+The route joins each AnalysisResult to its CodeSubmission and orders records by the composite key `(created_at DESC, id DESC)`. The unique analysis-result ID is the tie-breaker when timestamps are identical. Cursor requests apply a strict less-than predicate to this composite key and fetch at most `limit + 1` rows to determine whether another page exists. The model defines a matching composite index to support the ordered lookup.
 
 Because the list query uses an inner join to CodeSubmission, returned records normally have a matching submission. The code_snippet contains the first 120 characters of the associated submission's code, followed by ... when the source is longer. The response-building code also defines fallback values (Untitled and an empty snippet) if the submission relationship is unavailable, although an orphaned result would ordinarily be excluded by the inner join.
 
@@ -59,6 +53,10 @@ Example structure (illustrative values):
 ```
 
 
+
+### Cursor-paginated response
+
+Request `GET /api/history?paginated=true&limit=20`. The response is `{ items: [...], next_cursor: "opaque-token-or-null" }`. Pass the returned cursor unchanged to fetch the next older page using the same limit. The cursor represents the last returned `(created_at, id)` pair; the next page applies a strict less-than comparison on that composite key, preventing duplicates or skips for equal timestamps. Newer records inserted after the first page do not shift subsequent pages. Malformed cursors or limits outside 1–100 return HTTP 422. `next_cursor: null` marks the end of the list. Clients omitting `paginated=true` retain the original array response.
 
 ## 3. History Detail
 
@@ -262,7 +260,7 @@ During application startup, backend/app/main.py performs a database connectivity
 - The repository contains an initial Alembic migration at backend/alembic/versions/c79742664bb5_initial_schema.py.
 - The migration environment reads the database URL from application settings.
 
-The inspected backend directory does not contain an alembic.ini configuration file. Therefore, a complete, executable Alembic migration workflow is not established by the current repository setup. Do not assume that PostgreSQL schema migrations can be applied through a ready-to-use command. See [issue #19](https://github.com/KartikeyG-world/pycode-intelligence-workbench/issues/19) for the tracked migration-workflow correction.
+The inspected backend directory does not contain an alembic.ini configuration file. Therefore, a complete, executable Alembic migration workflow is not established by the current repository setup. The cursor-index revision is included for environments that run the repository's migration chain, but the project still needs the configuration work tracked in [issue #19](https://github.com/KartikeyG-world/pycode-intelligence-workbench/issues/19) before it can be applied through a documented repository command. The model declaration also ensures the index is created for fresh schemas using SQLAlchemy metadata.
 
 The SQLite create_all startup behavior should not be confused with a versioned migration process.
 
@@ -278,7 +276,7 @@ Clients should not assume that every history timestamp includes an explicit UTC 
 
 ## 11. Test Coverage
 
-The inspected backend test suite includes history-list endpoint tests in `backend/tests/test_api.py` and dedicated persistence-reporting tests in `backend/tests/test_persistence_reporting.py`.
+The backend test suite includes history-list endpoint tests in `backend/tests/test_api.py`, cursor-pagination regression tests in `backend/tests/test_history_pagination.py`, and dedicated persistence-reporting tests in `backend/tests/test_persistence_reporting.py`.
 
 The existing tests verify:
 

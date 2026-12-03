@@ -7,6 +7,7 @@ from sqlalchemy import (
     ForeignKey,
     JSON,
     Integer,
+    Index,
 )
 from sqlalchemy.orm import relationship
 from app.db.database import Base
@@ -60,6 +61,7 @@ class CodeSubmission(Base):
 
 class AnalysisResult(Base):
     __tablename__ = "analysis_results"
+    __table_args__ = (Index("ix_analysis_results_created_at_id", "created_at", "id"),)
 
     id = Column(String(36), primary_key=True, default=generate_uuid)
     submission_id = Column(String(36), ForeignKey("code_submissions.id", ondelete="CASCADE"), nullable=True, index=True)

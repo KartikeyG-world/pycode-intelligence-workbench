@@ -341,6 +341,11 @@ export interface HistoryItem {
   created_at: string;
 }
 
+export interface HistoryPage {
+  items: HistoryItem[];
+  next_cursor: string | null;
+}
+
 export interface HistoryDetail extends HistoryItem {
   code: string;
   complexity_reasoning: string;

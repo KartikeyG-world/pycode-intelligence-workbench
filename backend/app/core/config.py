@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     # Limits
     MAX_CODE_LENGTH_BYTES: int = 100_000  # ~100KB
     MAX_CODE_LINES: int = 3_000
+    MAX_BRACKET_NESTING_DEPTH: int = 128
 
     model_config = SettingsConfigDict(
         env_file=".env",

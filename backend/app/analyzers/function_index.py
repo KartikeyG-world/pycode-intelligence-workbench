@@ -356,12 +356,40 @@ class FunctionInfo:
         }
 
 
+class ClassInfo:
+    """Represents a statically indexed Python class definition."""
+
+    def __init__(
+        self,
+        class_id: str,
+        name: str,
+        qualified_name: str,
+        node: ast.ClassDef,
+        lineno: int,
+        parent_scope_id: Optional[str] = None,
+        is_conditional: bool = False,
+    ):
+        self.class_id = class_id
+        self.name = name
+        self.qualified_name = qualified_name
+        self.node = node
+        self.lineno = lineno
+        self.parent_scope_id = parent_scope_id
+        self.is_conditional = is_conditional
+        self.rebound_attributes: Set[str] = set()
+
+
 class FunctionIndex:
     """Indexes functions, classes, and scopes from a Python AST and resolves call targets."""
 
     def __init__(self):
         self.functions: Dict[str, FunctionInfo] = {}
         self.name_to_funcs: Dict[str, List[FunctionInfo]] = {}
+        self.classes: Dict[str, ClassInfo] = {}
+        self.name_to_classes: Dict[str, List[ClassInfo]] = {}
+        self.class_methods: Dict[Tuple[str, str], List[FunctionInfo]] = {}
+        self._module_rebound_names: Set[str] = set()
+        self._mi_affected_classes: Set[str] = set()
         self.module_statements: List[ast.stmt] = []
         self.has_executable_module_code: bool = False
         self.module_func: Optional[FunctionInfo] = None
@@ -453,14 +481,21 @@ class FunctionIndex:
             parent_scope_type="module"
         )
 
-        # 4. Map short names to function infos for scope lookups
+        # 4. Map short names to function infos and class methods for scope lookups
         for func_info in self.functions.values():
             if func_info.func_id == "<module>":
                 continue
             self.name_to_funcs.setdefault(func_info.name, []).append(func_info)
+            if func_info.parent_scope_id and func_info.parent_scope_id.startswith("class:"):
+                self.class_methods.setdefault(
+                    (func_info.parent_scope_id, func_info.name), []
+                ).append(func_info)
 
-        # 5. Detect local variables and shadowed function names
+        # 5. Detect local variables, shadowed function names, and class-body attribute rebindings
         self._detect_locals_and_shadowing()
+        self._collect_class_rebound_attributes()
+        self._module_rebound_names = self._collect_module_rebound_names()
+        self._mi_affected_classes = self._classes_with_multiple_inheritance_ancestors()
 
         for func in self.functions.values():
             parent = func.parent_scope_id or ""
@@ -783,6 +818,17 @@ class FunctionIndex:
                 class_name = stmt.name
                 class_qualname = f"{parent_qualname}.{class_name}" if parent_qualname else class_name
                 class_id = f"class:{class_qualname}@{stmt.lineno}"
+                class_info = ClassInfo(
+                    class_id=class_id,
+                    name=class_name,
+                    qualified_name=class_qualname,
+                    node=stmt,
+                    lineno=stmt.lineno,
+                    parent_scope_id=parent_id,
+                    is_conditional=conditional,
+                )
+                self.classes[class_id] = class_info
+                self.name_to_classes.setdefault(class_name, []).append(class_info)
                 # Recurse for methods inside class
                 self._index_scope(
                     body=stmt.body,
@@ -837,26 +883,299 @@ class FunctionIndex:
                         if target in known_function_names:
                             func_info.shadowed_names.add(target)
 
+    @staticmethod
+    def _extract_target_names(target: ast.AST) -> List[str]:
+        """Extracts bound variable names from simple or unpacked assignment/delete targets."""
+        names: List[str] = []
+        stack = [target]
+        while stack:
+            curr = stack.pop()
+            if isinstance(curr, ast.Name):
+                names.append(curr.id)
+            elif isinstance(curr, (ast.Tuple, ast.List)):
+                stack.extend(reversed(curr.elts))
+            elif isinstance(curr, ast.Starred):
+                stack.append(curr.value)
+        return names
+
     def _extract_assignment_targets(self, node: ast.AST) -> List[str]:
         targets: List[str] = []
         if isinstance(node, ast.Assign):
             for t in node.targets:
-                if isinstance(t, ast.Name):
-                    targets.append(t.id)
+                targets.extend(self._extract_target_names(t))
         elif isinstance(node, ast.AnnAssign):
-            if isinstance(node.target, ast.Name):
-                targets.append(node.target.id)
+            targets.extend(self._extract_target_names(node.target))
         elif isinstance(node, ast.AugAssign):
-            if isinstance(node.target, ast.Name):
-                targets.append(node.target.id)
+            targets.extend(self._extract_target_names(node.target))
         elif isinstance(node, (ast.For, ast.AsyncFor)):
-            if isinstance(node.target, ast.Name):
-                targets.append(node.target.id)
-            elif isinstance(node.target, ast.Tuple):
-                for elt in node.target.elts:
-                    if isinstance(elt, ast.Name):
-                        targets.append(elt.id)
+            targets.extend(self._extract_target_names(node.target))
         return targets
+
+    def _collect_module_rebound_names(self) -> Set[str]:
+        """Collects names bound or deleted anywhere in module execution scope (including compound suites)."""
+        rebound: Set[str] = set()
+        for child in iter_scope_nodes(self.module_statements):
+            if isinstance(child, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
+                rebound.update(self._extract_assignment_targets(child))
+            elif isinstance(child, ast.Delete):
+                for target in child.targets:
+                    rebound.update(self._extract_target_names(target))
+        return rebound
+
+    def _collect_class_rebound_attributes(self):
+        """Records class-body attribute assignments or deletions that can overwrite methods."""
+        for class_info in self.classes.values():
+            for child in iter_scope_nodes(class_info.node.body):
+                if isinstance(child, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
+                    for target in self._extract_assignment_targets(child):
+                        class_info.rebound_attributes.add(target)
+                elif isinstance(child, ast.Delete):
+                    for target in child.targets:
+                        class_info.rebound_attributes.update(self._extract_target_names(target))
+
+    @staticmethod
+    def is_canonical_super_receiver(expr: ast.AST) -> bool:
+        """True when ``expr`` is the canonical zero-argument ``super()`` expression."""
+        return (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id == "super"
+            and not expr.args
+            and not expr.keywords
+        )
+
+    @classmethod
+    def is_canonical_super_call(cls, call_node: ast.Call) -> Optional[str]:
+        """Returns the attribute name if ``call_node`` has the canonical ``super().method(...)`` form."""
+        func = call_node.func
+        if not isinstance(func, ast.Attribute):
+            return None
+        if cls.is_canonical_super_receiver(func.value):
+            return func.attr
+        return None
+
+    def is_canonical_builtin_super_receiver(self, caller_id: str, expr: ast.AST) -> bool:
+        """True when ``expr`` is canonical ``super()`` and ``super`` is not shadowed in ``caller_id``."""
+        if not self.is_canonical_super_receiver(expr):
+            return False
+        caller = self.functions.get(caller_id)
+        if caller is None:
+            return False
+        return self._is_builtin_super_in_scope(caller)
+
+    def is_canonical_builtin_super_call(self, caller_id: str, call_node: ast.Call) -> bool:
+        """True when ``call_node`` is canonical ``super().method(...)`` and ``super`` is not shadowed."""
+        if self.is_canonical_super_call(call_node) is None:
+            return False
+        caller = self.functions.get(caller_id)
+        if caller is None:
+            return False
+        return self._is_builtin_super_in_scope(caller)
+
+    def _is_builtin_super_in_scope(self, caller: FunctionInfo) -> bool:
+        """Checks whether ``super`` refers to the Python built-in inside ``caller``'s lexical scope."""
+        if "super" in caller.local_variables:
+            return False
+        if "super" in self.name_to_funcs or "super" in self.name_to_classes:
+            return False
+        if "super" in self._module_rebound_names or (
+            self.module_func and "super" in self.module_func.local_variables
+        ):
+            return False
+        if self._is_reassigned("builtins.super"):
+            return False
+        origins = self.name_origins.get("super", set())
+        if any(o != _SOURCE_BINDING for o in origins):
+            return False
+
+        scope_id = caller.parent_scope_id
+        while scope_id and scope_id != "<module>":
+            if scope_id.startswith("class:"):
+                cls_info = self.classes.get(scope_id)
+                scope_id = cls_info.parent_scope_id if cls_info else None
+            else:
+                fn_info = self.functions.get(scope_id)
+                if fn_info and "super" in fn_info.local_variables:
+                    return False
+                scope_id = fn_info.parent_scope_id if fn_info else None
+        return True
+
+    def _has_custom_metaclass(self, class_info: ClassInfo) -> bool:
+        for kw in class_info.node.keywords:
+            if kw.arg is None:
+                return True
+            if kw.arg == "metaclass" and self.resolve_origin(kw.value) not in KNOWN_METACLASSES:
+                return True
+        return False
+
+    def _resolve_lexically_visible_classes(
+        self, owner_class: ClassInfo, base_name: str, *, check_shadowing: bool = False
+    ) -> Tuple[Optional[str], List[ClassInfo]]:
+        """Finds classes named ``base_name`` in the nearest enclosing non-class scope.
+
+        Returns ``(matched_scope_id, candidates)``. When ``check_shadowing`` is
+        True, returns ``(None, [])`` if an enclosing function scope binds
+        ``base_name`` as a local variable/parameter.
+        """
+        scope_id = owner_class.parent_scope_id
+        while scope_id is not None:
+            if scope_id.startswith("class:"):
+                enclosing_cls = self.classes.get(scope_id)
+                scope_id = enclosing_cls.parent_scope_id if enclosing_cls else None
+                continue
+
+            if check_shadowing and scope_id != "<module>":
+                enclosing_fn = self.functions.get(scope_id)
+                if enclosing_fn and base_name in enclosing_fn.local_variables:
+                    return None, []
+
+            candidates = [
+                c for c in self.name_to_classes.get(base_name, [])
+                if c.parent_scope_id == scope_id
+            ]
+            if candidates:
+                return scope_id, candidates
+
+            if scope_id == "<module>":
+                break
+            enclosing_fn = self.functions.get(scope_id)
+            scope_id = enclosing_fn.parent_scope_id if enclosing_fn else None
+
+        return None, []
+
+    def _resolve_single_local_base(
+        self, owner_class: ClassInfo, *, allow_custom_metaclass: bool = False
+    ) -> Optional[ClassInfo]:
+        """Resolves the unique statically known local base class for single-inheritance ``owner_class``."""
+        if owner_class.is_conditional or (not allow_custom_metaclass and self._has_custom_metaclass(owner_class)):
+            return None
+        if len(owner_class.node.bases) != 1:
+            return None
+
+        base_expr = owner_class.node.bases[0]
+        if not isinstance(base_expr, ast.Name):
+            return None
+
+        base_name = base_expr.id
+        origins = self.name_origins.get(base_name, set())
+        if any(o != _SOURCE_BINDING for o in origins):
+            return None
+        if base_name in self.name_to_funcs:
+            return None
+        if base_name in self._module_rebound_names or (
+            self.module_func and base_name in self.module_func.local_variables
+        ):
+            return None
+
+        matched_scope_id, candidates = self._resolve_lexically_visible_classes(
+            owner_class, base_name, check_shadowing=True
+        )
+        if len(candidates) != 1:
+            return None
+        candidate = candidates[0]
+        if candidate.is_conditional or (not allow_custom_metaclass and self._has_custom_metaclass(candidate)):
+            return None
+        if candidate.class_id == owner_class.class_id:
+            return None
+        if matched_scope_id == owner_class.parent_scope_id and candidate.lineno >= owner_class.lineno:
+            return None
+        return candidate
+
+    def _classes_with_multiple_inheritance_ancestors(self) -> Set[str]:
+        """Returns class IDs that use multiple inheritance or appear as bases of any MI class.
+
+        In Python, a single-inheritance class ``Left(Base)`` participating in a
+        multiple-inheritance hierarchy ``Child(Left, Right)`` can have ``super()``
+        dispatched to a sibling (``Right``) rather than ``Base``. Keeping those
+        ancestors marked ambiguous prevents unsound static resolution.
+        """
+        mi_affected: Set[str] = set()
+        queue: deque = deque()
+
+        for cls in self.classes.values():
+            if len(cls.node.bases) > 1 or any(isinstance(b, ast.Starred) for b in cls.node.bases):
+                mi_affected.add(cls.class_id)
+                queue.append(cls)
+
+        while queue:
+            curr = queue.popleft()
+            for base_expr in curr.node.bases:
+                base_names: List[str] = []
+                if isinstance(base_expr, ast.Name):
+                    base_names.append(base_expr.id)
+                elif isinstance(base_expr, ast.Starred) and isinstance(base_expr.value, ast.Name):
+                    base_names.append(base_expr.value.id)
+                for bname in base_names:
+                    _, candidates = self._resolve_lexically_visible_classes(curr, bname)
+                    for cand in candidates:
+                        if cand.class_id not in mi_affected:
+                            mi_affected.add(cand.class_id)
+                            queue.append(cand)
+        return mi_affected
+
+    def _has_ancestor_custom_metaclass(self, start_class: ClassInfo) -> bool:
+        """True if ``start_class`` or any statically resolvable ancestor declares a custom metaclass."""
+        if self._has_custom_metaclass(start_class):
+            return True
+        visited: Set[str] = {start_class.class_id}
+        curr: Optional[ClassInfo] = start_class
+        while curr is not None:
+            next_base = self._resolve_single_local_base(curr, allow_custom_metaclass=True)
+            if next_base is None or next_base.class_id in visited:
+                break
+            if self._has_custom_metaclass(next_base):
+                return True
+            visited.add(next_base.class_id)
+            curr = next_base
+        return False
+
+    def _resolve_super_method(self, caller: FunctionInfo, attr_name: str) -> Optional[FunctionInfo]:
+        """Safely resolves canonical ``super().method(...)`` in ``caller`` when statically unambiguous."""
+        if not caller.parent_scope_id or not caller.parent_scope_id.startswith("class:"):
+            return None
+        if caller.func_type == "static_method":
+            return None
+        if not self._is_builtin_super_in_scope(caller):
+            return None
+
+        current_class = self.classes.get(caller.parent_scope_id)
+        if current_class is None:
+            return None
+
+        if current_class.class_id in self._mi_affected_classes:
+            return None
+        if self._has_ancestor_custom_metaclass(current_class):
+            return None
+
+        visited: Set[str] = {current_class.class_id}
+        curr: Optional[ClassInfo] = current_class
+
+        while curr is not None:
+            next_base = self._resolve_single_local_base(curr)
+            if (
+                next_base is None
+                or next_base.class_id in visited
+                or next_base.class_id in self._mi_affected_classes
+                or self._has_custom_metaclass(next_base)
+            ):
+                return None
+            visited.add(next_base.class_id)
+
+            if attr_name in next_base.rebound_attributes:
+                return None
+
+            matches = self.class_methods.get((next_base.class_id, attr_name), [])
+            if len(matches) == 1:
+                target = matches[0]
+                if target.is_conditional or target.func_type == "property":
+                    return None
+                return target
+            if len(matches) > 1:
+                return None
+
+            curr = next_base
+
+        return None
 
     def resolve_call(
         self, caller_id: str, call_node: ast.Call
@@ -908,7 +1227,7 @@ class FunctionIndex:
 
             return None, f"unresolved_external:{callee_name}"
 
-        # Case 2: Method call: self.method(...) or cls.method(...)
+        # Case 2: Method call: self.method(...), cls.method(...), or canonical super().method(...)
         elif isinstance(call_node.func, ast.Attribute):
             attr_name = call_node.func.attr
             if isinstance(call_node.func.value, ast.Name) and call_node.func.value.id in ("self", "cls"):
@@ -918,6 +1237,12 @@ class FunctionIndex:
                         if candidate.parent_scope_id == caller.parent_scope_id and candidate.name == attr_name:
                             return candidate, None
                 return None, f"unresolved_method:{attr_name}"
+
+            if self.is_canonical_super_call(call_node) is not None:
+                target = self._resolve_super_method(caller, attr_name)
+                if target is not None:
+                    return target, None
+                return None, f"dynamic_dispatch:{attr_name}"
 
             return None, f"dynamic_dispatch:{attr_name}"
 

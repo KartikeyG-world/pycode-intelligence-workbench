@@ -55,6 +55,23 @@ The default database URL uses SQLite. PostgreSQL can be selected through `DATABA
 
 The frontend requires its own runtime configuration only where the frontend API client expects it. Inspect the current frontend API client before introducing or documenting additional environment variables; do not invent variable names.
 
+### OIDC authentication configuration
+
+Protected analysis and history API calls require a bearer access token. Set these backend variables in `backend/.env` for a real OIDC provider:
+
+```dotenv
+OIDC_ISSUER=https://your-provider.example/issuer
+OIDC_AUDIENCE=your-api-audience
+OIDC_JWKS_URL=https://your-provider.example/.well-known/jwks.json
+ENVIRONMENT=local
+AUTH_LOCAL_DEV_ENABLED=false
+```
+
+Replace the example issuer, audience, and JWKS URL with values from the selected identity provider. Do not use example values in a deployed environment. Local identity mode is opt-in and only permitted when explicitly enabled in the `local` or `test` environment. The `development`, staging, and production environments are not permitted.
+
+The frontend API client exposes `setAccessTokenProvider(async () => token)` from `frontend/lib/api.ts`. The host application's OIDC SDK must register its access-token getter during application initialization, before protected analysis/history calls. No OIDC vendor SDK is selected or registered by this repository, so this remains a host-application integration requirement; protected calls fail closed if no provider has been registered. The maintainer must explicitly accept this integration boundary before the PR can be considered fully integrated.
+
+
 ## 4. Backend setup
 
 From the repository root:
@@ -101,7 +118,7 @@ uv run alembic upgrade head
 uv run alembic current
 ```
 
-The current initial revision is `c79742664bb5`. For a fresh database, the migration creates the `users`, `projects`, `code_submissions`, and `analysis_results` tables, plus Alembic's `alembic_version` tracking table.
+The migration chain starts at `c79742664bb5` and includes the OIDC ownership migration plus the comparison-snapshot merge revision. For a fresh database, `uv run alembic upgrade head` creates the application schema and applies the latest ownership and comparison-snapshot changes. The current expected head is `f18aacd99f4e`.
 
 To verify the database directly, connect with your PostgreSQL client and run:
 
@@ -120,7 +137,7 @@ WHERE table_schema = 'public'
 ORDER BY table_name;
 ```
 
-The version query should return `c79742664bb5`, and the table query should return all four application tables. Run this verification against a newly created, empty database to confirm the initial migration path. Do not run the initial migration against a database that already contains these tables unless its schema and Alembic revision state have first been reviewed.
+The version query should return the current Alembic head `f18aacd99f4e`, and the table query should return all four application tables. Run this verification against a newly created, empty database to confirm the initial migration path. Do not run the initial migration against a database that already contains these tables unless its schema and Alembic revision state have first been reviewed.
 
 The FastAPI startup lifecycle continues to perform a connectivity check only for PostgreSQL. The existing SQLite development path remains unchanged: when the configured URL uses SQLite, startup creates tables through SQLAlchemy `Base.metadata.create_all()`. Do not treat that SQLite convenience behavior as a substitute for PostgreSQL migrations.
 

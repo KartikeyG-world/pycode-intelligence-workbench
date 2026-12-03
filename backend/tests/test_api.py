@@ -1,6 +1,13 @@
 import pytest
 from fastapi.testclient import TestClient
 from app.main import app
+from app.core.config import settings
+
+
+@pytest.fixture(autouse=True)
+def local_test_identity(monkeypatch):
+    monkeypatch.setattr(settings, "ENVIRONMENT", "test")
+    monkeypatch.setattr(settings, "AUTH_LOCAL_DEV_ENABLED", True)
 
 
 def test_health_endpoint(client: TestClient):
@@ -12,16 +19,13 @@ def test_health_endpoint(client: TestClient):
 
 
 def test_analyze_valid_code(client: TestClient):
-    payload = {
-        "title": "Pair Finder",
-        "code": """def find_pairs(arr):
+    payload = {"title": "Pair Finder", "code": """def find_pairs(arr):
     n = len(arr)
     for i in range(n):
         for j in range(i + 1, n):
             print(arr[i], arr[j])
     return True
-"""
-    }
+"""}
     response = client.post("/api/analyze", json=payload)
     assert response.status_code == 200
     data = response.json()
@@ -37,11 +41,9 @@ def test_analyze_valid_code(client: TestClient):
 
 
 def test_analyze_syntax_error(client: TestClient):
-    payload = {
-        "title": "Syntax Bug",
-        "code": "def foo(\n   print('missing parenthesis'"
-    }
-    response = client.post("/api/analyze", json=payload)
+    response = client.post("/api/analyze", json={
+        "title": "Syntax Bug", "code": "def foo(\n   print('missing parenthesis'"
+    })
     assert response.status_code == 200
     data = response.json()
     assert data["success"] is False
@@ -50,11 +52,7 @@ def test_analyze_syntax_error(client: TestClient):
 
 
 def test_analyze_empty_code(client: TestClient):
-    payload = {
-        "title": "Empty Code",
-        "code": "   "
-    }
-    response = client.post("/api/analyze", json=payload)
+    response = client.post("/api/analyze", json={"title": "Empty Code", "code": "   "})
     assert response.status_code == 400
 
 

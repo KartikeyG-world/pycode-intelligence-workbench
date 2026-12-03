@@ -1,13 +1,13 @@
 """
 Structural AST Metrics Engine for Phase 1B.2.
-
 Calculates AST structural metrics, statement counts, control nesting depths,
 and syntax properties independently for every discovered ScopeDefinition.
 Strictly implements the Stage 0.7 specification and Stage 1.0.2 architecture contract.
 """
 
-from typing import Dict, List, Optional, Sequence, Tuple, Set, Iterator
 import ast
+from collections import deque
+from typing import Dict, List, Optional, Sequence, Tuple, Set, Iterator
 
 from app.schemas.metrics import ScopeStructuralMetrics
 from app.analyzers.scope_discovery import ScopeDefinition
@@ -116,13 +116,15 @@ class StructuralMetricsAnalyzer:
         """
         count = 0
         max_depth = 1
-        queue: List[Tuple[ast.AST, int, bool]] = [(root, 1, True)]
+        queue: deque[Tuple[ast.AST, int, bool]] = deque([(root, 1, True)])
 
         while queue:
-            node, depth, is_root = queue.pop(0)
+            node, depth, is_root = queue.popleft()
             count += 1
+
             if depth > max_depth:
                 max_depth = depth
+
             for child in self._get_scope_children(node, is_root, scope_type):
                 queue.append((child, depth + 1, False))
 
@@ -147,12 +149,16 @@ class StructuralMetricsAnalyzer:
         max_nesting = 0
 
         # Iterative suite queue: (suite_statements, current_nesting_depth)
-        queue: List[Tuple[List[ast.stmt], int]] = [(top_level_stmts, 0)]
+        queue: deque[Tuple[List[ast.stmt], int]] = deque(
+            [(top_level_stmts, 0)]
+        )
 
         while queue:
-            suite, current_nesting = queue.pop(0)
+            suite, current_nesting = queue.popleft()
+
             for stmt in suite:
                 statement_count += 1
+
                 if current_nesting > max_nesting:
                     max_nesting = current_nesting
 
@@ -162,11 +168,13 @@ class StructuralMetricsAnalyzer:
 
                 if isinstance(stmt, ast.If):
                     queue.append((stmt.body, current_nesting + 1))
+
                     if stmt.orelse:
                         if len(stmt.orelse) == 1 and isinstance(stmt.orelse[0], ast.If):
                             inner_if = stmt.orelse[0]
                             outer_col = getattr(stmt, "col_offset", None)
                             inner_col = getattr(inner_if, "col_offset", None)
+
                             if (
                                 outer_col is None
                                 or inner_col is None
@@ -180,38 +188,53 @@ class StructuralMetricsAnalyzer:
                                     diagnostics.append(
                                         "MISSING_COORDINATES_FALLBACK_NESTED"
                                     )
+
                                 # Fallback: treat inner If as nested else: if
                                 queue.append(([inner_if], current_nesting + 1))
+
                             elif inner_col == outer_col:
                                 # Flat elif transition: preserves current nesting
                                 queue.append(([inner_if], current_nesting))
+
                             else:
                                 # Nested else: if: increment nesting
                                 queue.append(([inner_if], current_nesting + 1))
                         else:
                             queue.append((stmt.orelse, current_nesting + 1))
+
                 elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
                     queue.append((stmt.body, current_nesting + 1))
+
                     if stmt.orelse:
                         queue.append((stmt.orelse, current_nesting + 1))
+
                 elif isinstance(stmt, (ast.With, ast.AsyncWith)):
                     queue.append((stmt.body, current_nesting + 1))
+
                 elif isinstance(stmt, ast.Try):
                     queue.append((stmt.body, current_nesting + 1))
+
                     for handler in stmt.handlers:
                         queue.append((handler.body, current_nesting + 1))
+
                     if stmt.orelse:
                         queue.append((stmt.orelse, current_nesting + 1))
+
                     if stmt.finalbody:
                         queue.append((stmt.finalbody, current_nesting + 1))
+
                 elif hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar):
                     queue.append((stmt.body, current_nesting + 1))
+
                     for handler in stmt.handlers:
                         queue.append((handler.body, current_nesting + 1))
+
                     if stmt.orelse:
                         queue.append((stmt.orelse, current_nesting + 1))
+
                     if stmt.finalbody:
                         queue.append((stmt.finalbody, current_nesting + 1))
+
                 elif isinstance(stmt, ast.Match):
                     for case in stmt.cases:
                         queue.append((case.body, current_nesting + 1))
@@ -227,6 +250,7 @@ class StructuralMetricsAnalyzer:
         stmt_count, top_stmt_count, nesting, diags = (
             self._analyze_statements_and_nesting(root, scope_type)
         )
+
         ast_count, ast_depth = self._compute_ast_node_count_and_depth(
             root, scope_type
         )
@@ -243,20 +267,26 @@ class StructuralMetricsAnalyzer:
         if scope_type in ("function", "method"):
             return_count = 0
             param_count = 0
+
             if hasattr(root, "args") and root.args is not None:
                 args = root.args
                 param_count += len(getattr(args, "posonlyargs", []))
                 param_count += len(getattr(args, "args", []))
+
                 if getattr(args, "vararg", None) is not None:
                     param_count += 1
+
                 param_count += len(getattr(args, "kwonlyargs", []))
+
                 if getattr(args, "kwarg", None) is not None:
                     param_count += 1
 
         # Iterative traversal of owned nodes to compute specific constructs
-        queue: List[Tuple[ast.AST, bool]] = [(root, True)]
+        queue: deque[Tuple[ast.AST, bool]] = deque([(root, True)])
+
         while queue:
-            node, is_root = queue.pop(0)
+            node, is_root = queue.popleft()
+
             if not is_root:
                 if isinstance(node, ast.If):
                     if_stmt_count += 1

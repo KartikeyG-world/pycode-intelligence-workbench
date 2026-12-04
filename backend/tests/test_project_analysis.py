@@ -170,12 +170,26 @@ def test_namespace_package_imports_remain_unresolved():
     assert result["unresolved"][0]["reason"] == "namespace_package_unresolved"
 
 
-def test_project_endpoint_accepts_empty_package_initializer(client: TestClient):
+
+def _create_owned_project(db_session, user, name="Project analysis test"):
+    from app.models.models import Project
+
+    project = Project(user_id=user.id, name=name)
+    db_session.add(project)
+    db_session.commit()
+    db_session.refresh(project)
+    return project
+
+
+def test_project_endpoint_accepts_empty_package_initializer(
+    client: TestClient, db_session, test_user
+):
+    project = _create_owned_project(db_session, test_user)
     response = client.post("/api/analyze/project", json={
-        "project_id": "empty-package-init",
+        "project_id": project.id,
         "files": [
             {"path": "pkg/__init__.py", "code": ""},
-            {"path": "pkg/main.py", "code": "def run():\n    return 1\n"},
+            {"path": "pkg/main.py", "code": "def run():\\n    return 1\\n"},
         ],
     })
 
@@ -184,13 +198,59 @@ def test_project_endpoint_accepts_empty_package_initializer(client: TestClient):
     assert response.json()["file_count"] == 2
 
 
-@pytest.mark.parametrize("path", ["main.py", "pkg/module.py", "pkg/__init__.py/child.py"])
-def test_project_endpoint_rejects_empty_non_initializer_files(client: TestClient, path: str):
-    response = client.post("/api/analyze/project", json={
-        "project_id": "empty-source",
-        "files": [{"path": path, "code": "  \n"}],
-    })
+def test_project_endpoint_rejects_unauthenticated_requests(client: TestClient, monkeypatch):
+    from app.core.config import settings
 
+    monkeypatch.setattr(settings, "AUTH_LOCAL_DEV_ENABLED", False)
+    response = client.post("/api/analyze/project", json={
+        "project_id": "not-visible",
+        "files": [{"path": "main.py", "code": "x = 1"}],
+    })
+    assert response.status_code == 401
+
+
+def test_project_endpoint_rejects_cross_user_project_association(
+    client: TestClient, db_session, test_user
+):
+    from app.models.models import Project, User
+
+    foreign_user = User(
+        oidc_issuer="https://issuer.example.test/",
+        oidc_subject="project-analysis-foreign-owner",
+        email="foreign-project-owner@example.test",
+    )
+    db_session.add(foreign_user)
+    db_session.commit()
+    db_session.refresh(foreign_user)
+    foreign_project = Project(user_id=foreign_user.id, name="Private project")
+    db_session.add(foreign_project)
+    db_session.commit()
+    db_session.refresh(foreign_project)
+
+    response = client.post("/api/analyze/project", json={
+        "project_id": foreign_project.id,
+        "files": [{"path": "main.py", "code": "def run():\\n    return 1\\n"}],
+    })
+    assert response.status_code == 404
+
+
+def test_project_endpoint_rejects_unknown_project(client: TestClient, test_user):
+    response = client.post("/api/analyze/project", json={
+        "project_id": "00000000-0000-0000-0000-000000000000",
+        "files": [{"path": "main.py", "code": "x = 1"}],
+    })
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize("path", ["main.py", "pkg/module.py", "pkg/__init__.py/child.py"])
+def test_project_endpoint_rejects_empty_non_initializer_files(
+    client: TestClient, db_session, test_user, path: str
+):
+    project = _create_owned_project(db_session, test_user)
+    response = client.post("/api/analyze/project", json={
+        "project_id": project.id,
+        "files": [{"path": path, "code": "  \\n"}],
+    })
     assert response.status_code == 422
 
 
@@ -198,22 +258,26 @@ def test_project_endpoint_rejects_empty_non_initializer_files(client: TestClient
     "../escape.py", "/absolute.py", "folder\\\\escape.py", "folder/a.txt",
     "C:/escape.py", "./main.py", "folder//main.py",
 ])
-def test_project_endpoint_rejects_unsafe_paths(client: TestClient, path: str):
+def test_project_endpoint_rejects_unsafe_paths(
+    client: TestClient, db_session, test_user, path: str
+):
+    project = _create_owned_project(db_session, test_user)
     response = client.post("/api/analyze/project", json={
-        "project_id": "unsafe-path",
+        "project_id": project.id,
         "files": [{"path": path, "code": "x = 1"}],
     })
-
     assert response.status_code == 422
 
 
-def test_project_endpoint_rejects_file_count_over_limit(client: TestClient):
+def test_project_endpoint_rejects_file_count_over_limit(
+    client: TestClient, db_session, test_user
+):
+    project = _create_owned_project(db_session, test_user)
     response = client.post("/api/analyze/project", json={
-        "project_id": "too-many-files",
+        "project_id": project.id,
         "files": [
             {"path": f"module_{index}.py", "code": "x = 1"}
             for index in range(51)
         ],
     })
-
     assert response.status_code == 422

@@ -440,6 +440,7 @@ class LoopAnalyzer:
         is_doubling = False
         is_binary_search = False
         target_var = None
+        cond_vars = {n.id for n in ast.walk(while_node.test) if isinstance(n, ast.Name)}
 
         has_mid_calc = False
         updates_low_or_high = False
@@ -460,22 +461,26 @@ class LoopAnalyzer:
                         if isinstance(body_node.value, ast.BinOp):
                             if isinstance(body_node.value.op, (ast.FloorDiv, ast.Div, ast.RShift)):
                                 if isinstance(body_node.value.left, ast.Name) and body_node.value.left.id == name:
-                                    is_halving = True
-                                    target_var = name
+                                    if name in cond_vars:
+                                        is_halving = True
+                                        target_var = name
                             elif isinstance(body_node.value.op, (ast.Mult, ast.LShift)):
                                 if isinstance(body_node.value.left, ast.Name) and body_node.value.left.id == name:
-                                    is_doubling = True
-                                    target_var = name
+                                    if name in cond_vars:
+                                        is_doubling = True
+                                        target_var = name
 
             elif isinstance(body_node, ast.AugAssign):
                 if isinstance(body_node.target, ast.Name):
                     name = body_node.target.id
                     if isinstance(body_node.op, (ast.FloorDiv, ast.Div, ast.RShift)):
-                        is_halving = True
-                        target_var = name
+                        if name in cond_vars:
+                            is_halving = True
+                            target_var = name
                     elif isinstance(body_node.op, (ast.Mult, ast.LShift)):
-                        is_doubling = True
-                        target_var = name
+                        if name in cond_vars:
+                            is_doubling = True
+                            target_var = name
                     elif name in ("low", "high", "left", "right"):
                         updates_low_or_high = True
 

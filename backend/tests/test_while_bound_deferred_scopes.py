@@ -204,3 +204,14 @@ def test_direct_break_is_still_detected():
                     break
     """)
     assert loop.has_break is True
+
+
+def test_unrelated_condition_variable_is_not_logarithmic():
+    source = """
+        def run(flag, n):
+            while flag:
+                n //= 2
+    """
+    loop = _loop(source, func="run")
+    assert loop.is_halving is False
+    assert loop.complexity_class != "O(log n)"

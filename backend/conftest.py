@@ -68,6 +68,10 @@ def pytest_unconfigure(config):
 
 
 from app.core.config import settings
+
+# Protected API routes use the explicit local identity only in test runs.
+settings.ENVIRONMENT = "test"
+settings.AUTH_LOCAL_DEV_ENABLED = True
 # Guarantee settings uses test database URL even if cached
 settings.DATABASE_URL = f"sqlite+pysqlite:///{TEST_DB_FILE}"
 
@@ -248,6 +252,17 @@ def db_session():
         session.rollback()
         session.close()
 
+
+@pytest.fixture
+def test_user(db_session):
+    """Persist the same isolated local identity used by authenticated API tests."""
+    from app.models.models import User
+
+    user = User(oidc_issuer="urn:local-development", oidc_subject="local-developer")
+    db_session.add(user)
+    db_session.commit()
+    db_session.refresh(user)
+    return user
 
 @pytest.fixture
 def client():

@@ -189,7 +189,7 @@ def test_project_endpoint_accepts_empty_package_initializer(
         "project_id": project.id,
         "files": [
             {"path": "pkg/__init__.py", "code": ""},
-            {"path": "pkg/main.py", "code": "def run():\\n    return 1\\n"},
+            {"path": "pkg/main.py", "code": "def run():\n    return 1\n"},
         ],
     })
 
@@ -229,7 +229,7 @@ def test_project_endpoint_rejects_cross_user_project_association(
 
     response = client.post("/api/analyze/project", json={
         "project_id": foreign_project.id,
-        "files": [{"path": "main.py", "code": "def run():\\n    return 1\\n"}],
+        "files": [{"path": "main.py", "code": "def run():\n    return 1\n"}],
     })
     assert response.status_code == 404
 
@@ -249,7 +249,7 @@ def test_project_endpoint_rejects_empty_non_initializer_files(
     project = _create_owned_project(db_session, test_user)
     response = client.post("/api/analyze/project", json={
         "project_id": project.id,
-        "files": [{"path": path, "code": "  \\n"}],
+        "files": [{"path": path, "code": "  \n"}],
     })
     assert response.status_code == 422
 

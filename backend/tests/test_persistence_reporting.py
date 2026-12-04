@@ -30,11 +30,11 @@ def test_service_persistence_skipped_when_db_is_none():
     assert res.persistence_warning is None
 
 
-def test_service_persistence_success(db_session: Session):
+def test_service_persistence_success(db_session: Session, test_user):
     service = AnalysisService()
     req = AnalyzeRequest(title="Saved Snippet", code=SAMPLE_CODE)
 
-    res = service.analyze_code(req, db=db_session)
+    res = service.analyze_code(req, db=db_session, user=test_user)
 
     assert res.success is True
     assert res.submission_id is not None
@@ -60,7 +60,7 @@ def test_service_persistence_success(db_session: Session):
     assert saved_result.confidence == res.confidence
 
 
-def test_service_flush_failure_rolls_back_and_reports_warning(db_session: Session, caplog):
+def test_service_flush_failure_rolls_back_and_reports_warning(db_session: Session, test_user, caplog):
     service = AnalysisService()
     req = AnalyzeRequest(title="Flush Failure", code=SAMPLE_CODE)
 
@@ -69,7 +69,7 @@ def test_service_flush_failure_rolls_back_and_reports_warning(db_session: Sessio
         patch.object(db_session, "rollback", wraps=db_session.rollback) as rollback_spy,
         caplog.at_level(logging.ERROR, logger="app.services.analysis_service"),
     ):
-        res = service.analyze_code(req, db=db_session)
+        res = service.analyze_code(req, db=db_session, user=test_user)
 
     assert rollback_spy.called
     assert res.success is True
@@ -82,7 +82,7 @@ def test_service_flush_failure_rolls_back_and_reports_warning(db_session: Sessio
     assert "secret_internal_flush_detail" in caplog.text
 
 
-def test_service_commit_failure_rolls_back_submission(db_session: Session, caplog):
+def test_service_commit_failure_rolls_back_submission(db_session: Session, test_user, caplog):
     service = AnalysisService()
     req = AnalyzeRequest(title="Commit Failure", code=SAMPLE_CODE)
     initial_submissions = db_session.query(CodeSubmission).count()
@@ -93,7 +93,7 @@ def test_service_commit_failure_rolls_back_submission(db_session: Session, caplo
         patch.object(db_session, "rollback", wraps=db_session.rollback) as rollback_spy,
         caplog.at_level(logging.ERROR, logger="app.services.analysis_service"),
     ):
-        res = service.analyze_code(req, db=db_session)
+        res = service.analyze_code(req, db=db_session, user=test_user)
 
     assert rollback_spy.called
     assert res.success is True

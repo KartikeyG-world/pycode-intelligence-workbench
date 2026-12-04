@@ -17,14 +17,19 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from app.db.database import SessionLocal
-from app.models.models import AnalysisResult, CodeSubmission
+from app.models.models import AnalysisResult, CodeSubmission, User
 
 
 def _make_submission_and_result(created_at=None):
     """Insert one submission + result pair and return their ids."""
     db = SessionLocal()
     try:
-        submission = CodeSubmission(title="UTC check", code="x = 1\n")
+        user = db.query(User).filter_by(oidc_issuer="urn:local-development", oidc_subject="local-developer").first()
+        if user is None:
+            user = User(oidc_issuer="urn:local-development", oidc_subject="local-developer")
+            db.add(user)
+            db.flush()
+        submission = CodeSubmission(title="UTC check", code="x = 1\n", user_id=user.id)
         db.add(submission)
         db.flush()
         kwargs = dict(

@@ -42,12 +42,14 @@ For deployments that accept untrusted or hostile source, use defense in depth:
 
 ## Authentication and history authorization boundaries
 
-The current repository architecture does not implement authentication or authorization:
+Protected analysis and history operations require an OIDC bearer access token:
+`Authorization: Bearer <access-token>`. The backend verifies the JWT signature against the configured JWKS and validates issuer, audience, expiration, issued-at time, and required identity claims. User identity is keyed by the immutable `(iss, sub)` pair; email is profile metadata only.
 
-- **Unauthenticated History Operations:** The endpoints `GET /api/history`, `GET /api/history/{submission_id}`, and `DELETE /api/history/{submission_id}` operate without authentication (`Depends(get_current_user)` is absent).
-- **No Ownership Enforcement:** Although `User` and `Project` database models exist in `backend/app/models/models.py`, the analysis and history routes do not bind submissions to authenticated user identities, nor do they verify project or record-level ownership.
-- **Unrestricted Access:** Any client with HTTP access to the backend can retrieve all historical analysis snippets, inspect full past analysis graphs, or delete past submissions.
-- **Deployment Guidance:** Do not expose the current history API to untrusted clients or operate it as a multi-user service in its present state. An authenticating reverse proxy can provide a perimeter access gate for a controlled single-tenant deployment, but it does not establish per-user data isolation. Multi-user deployments require application-enforced authentication and authorization that propagates a trusted user identity and enforces submission and project ownership on every relevant read and delete operation.
+Every history list, detail, delete, and comparison operation is scoped to the authenticated user's submissions. Both records in a history comparison must belong to the caller. Missing and cross-user records return the same not-found response to avoid disclosing another user's record existence. Project association is checked against the authenticated owner. Legacy records without an owner remain inaccessible; migrations do not infer or backfill ownership.
+
+Configure `OIDC_ISSUER`, `OIDC_AUDIENCE`, and `OIDC_JWKS_URL` for deployed environments. Local identity mode is disabled by default and is accepted only when explicitly enabled in the `local` or `test` environment. The `development`, staging, and production environments are not permitted. The selected frontend OIDC client must register its asynchronous access-token getter with `setAccessTokenProvider` before calling protected API methods. Until a host OIDC client is wired into the application, protected frontend API calls intentionally fail closed rather than sending anonymous requests.
+
+For PostgreSQL deployments, apply the Alembic migration chain with `alembic upgrade head` before starting the application. The OIDC ownership migration adds nullable owner references and preserves existing ownerless data without assigning it to a user. See `DEVELOPMENT.md` and `backend/AUTHENTICATION.md` for configuration and migration steps.
 
 ## Internal exception disclosure risks
 

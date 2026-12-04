@@ -10,7 +10,7 @@ from app.services.analysis_service import AnalysisService
 from app.schemas.analysis import AnalyzeRequest
 
 
-def test_comparison_snapshot_persisted_by_analysis_service(client: TestClient, db_session: Session):
+def test_comparison_snapshot_persisted_by_analysis_service(client: TestClient, db_session: Session, test_user):
     """Verifies that AnalysisService persists comparison_snapshot in AnalysisResult when db is active."""
     service = AnalysisService()
     req = AnalyzeRequest(
@@ -22,7 +22,7 @@ def test_comparison_snapshot_persisted_by_analysis_service(client: TestClient, d
 """,
         title="Sum Calculator"
     )
-    res = service.analyze_code(req, db=db_session)
+    res = service.analyze_code(req, db=db_session, user=test_user)
     assert res.submission_id is not None
 
     record = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == res.submission_id).first()
@@ -35,7 +35,7 @@ def test_comparison_snapshot_persisted_by_analysis_service(client: TestClient, d
     assert len(snap["scope_metrics"]) >= 1
 
 
-def test_compare_identical_records(client: TestClient, db_session: Session):
+def test_compare_identical_records(client: TestClient, db_session: Session, test_user):
     """Verifies comparison of two identical analysis runs:
 
     headline and statistics are IDENTICAL, deltas are 0.0.
@@ -47,8 +47,8 @@ def test_compare_identical_records(client: TestClient, db_session: Session):
         result.append(x * x)
     return result
 """
-    res1 = service.analyze_code(AnalyzeRequest(code=code, title="Square V1"), db=db_session)
-    res2 = service.analyze_code(AnalyzeRequest(code=code, title="Square V2"), db=db_session)
+    res1 = service.analyze_code(AnalyzeRequest(code=code, title="Square V1"), db=db_session, user=test_user)
+    res2 = service.analyze_code(AnalyzeRequest(code=code, title="Square V2"), db=db_session, user=test_user)
 
     rec1 = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == res1.submission_id).first()
     rec2 = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == res2.submission_id).first()
@@ -71,7 +71,7 @@ def test_compare_identical_records(client: TestClient, db_session: Session):
         assert s_diff.cyclomatic_complexity.delta == 0.0
 
 
-def test_compare_changed_source_complexity_diff(client: TestClient, db_session: Session):
+def test_compare_changed_source_complexity_diff(client: TestClient, db_session: Session, test_user):
     """Verifies comparison between an O(n²) quadratic loop and an optimized O(n) loop."""
     service = AnalysisService()
 
@@ -90,8 +90,8 @@ def test_compare_changed_source_complexity_diff(client: TestClient, db_session: 
         seen.add(x)
     return False
 """
-    res1 = service.analyze_code(AnalyzeRequest(code=code_v1, title="Dup V1 Quadratic"), db=db_session)
-    res2 = service.analyze_code(AnalyzeRequest(code=code_v2, title="Dup V2 Linear"), db=db_session)
+    res1 = service.analyze_code(AnalyzeRequest(code=code_v1, title="Dup V1 Quadratic"), db=db_session, user=test_user)
+    res2 = service.analyze_code(AnalyzeRequest(code=code_v2, title="Dup V2 Linear"), db=db_session, user=test_user)
 
     rec1 = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == res1.submission_id).first()
     rec2 = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == res2.submission_id).first()
@@ -111,7 +111,7 @@ def test_compare_changed_source_complexity_diff(client: TestClient, db_session: 
     assert loop_stat.delta == -1.0
 
 
-def test_compare_added_and_removed_functions(client: TestClient, db_session: Session):
+def test_compare_added_and_removed_functions(client: TestClient, db_session: Session, test_user):
     """Verifies scope matching correctly tags added and removed procedural functions."""
     service = AnalysisService()
 
@@ -127,8 +127,8 @@ def beta():
 def gamma():
     return 30
 """
-    res1 = service.analyze_code(AnalyzeRequest(code=code_v1, title="Base Functions"), db=db_session)
-    res2 = service.analyze_code(AnalyzeRequest(code=code_v2, title="Target Functions"), db=db_session)
+    res1 = service.analyze_code(AnalyzeRequest(code=code_v1, title="Base Functions"), db=db_session, user=test_user)
+    res2 = service.analyze_code(AnalyzeRequest(code=code_v2, title="Target Functions"), db=db_session, user=test_user)
 
     rec1 = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == res1.submission_id).first()
     rec2 = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == res2.submission_id).first()
@@ -142,7 +142,7 @@ def gamma():
     assert scope_names_by_status.get("beta") in ("IDENTICAL", "CHANGED")
 
 
-def test_compare_legacy_records_without_snapshot(client: TestClient, db_session: Session):
+def test_compare_legacy_records_without_snapshot(client: TestClient, db_session: Session, test_user):
     """Verifies that legacy records (comparison_snapshot is None) are compared gracefully
 
     preserving null and unavailable states without coercing missing values to 0.
@@ -173,7 +173,7 @@ def test_compare_legacy_records_without_snapshot(client: TestClient, db_session:
     service = AnalysisService()
     modern_res = service.analyze_code(
         AnalyzeRequest(code="def modern_calc(x):\n    return x + 2\n", title="Modern Snippet"),
-        db=db_session
+        db=db_session, user=test_user
     )
     modern_rec = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == modern_res.submission_id).first()
 
@@ -197,11 +197,11 @@ def test_compare_legacy_records_without_snapshot(client: TestClient, db_session:
     assert diff.disclaimer != ""
 
 
-def test_api_history_compare_endpoints(client: TestClient, db_session: Session):
+def test_api_history_compare_endpoints(client: TestClient, db_session: Session, test_user):
     """Verifies both POST /api/history/compare and GET /api/history/compare HTTP endpoints."""
     service = AnalysisService()
-    res1 = service.analyze_code(AnalyzeRequest(code="def a(): pass\n", title="First"), db=db_session)
-    res2 = service.analyze_code(AnalyzeRequest(code="def b(): pass\n", title="Second"), db=db_session)
+    res1 = service.analyze_code(AnalyzeRequest(code="def a(): pass\n", title="First"), db=db_session, user=test_user)
+    res2 = service.analyze_code(AnalyzeRequest(code="def b(): pass\n", title="Second"), db=db_session, user=test_user)
 
     # 1. POST endpoint
     payload = {
@@ -232,7 +232,7 @@ def test_api_history_compare_endpoints(client: TestClient, db_session: Session):
     assert missing_resp.status_code == 404
 
 
-def test_legacy_baseline_vs_modern_target_scopes_remain_unavailable(db_session: Session):
+def test_legacy_baseline_vs_modern_target_scopes_remain_unavailable(db_session: Session, test_user):
     """Finding 1: Missing baseline scope data must not report every target scope as ADDED.
 
     All scopes must remain UNAVAILABLE.
@@ -260,7 +260,7 @@ def test_legacy_baseline_vs_modern_target_scopes_remain_unavailable(db_session: 
     service = AnalysisService()
     modern_res = service.analyze_code(
         AnalyzeRequest(code="def f1(): pass\ndef f2(): pass\ndef f3(): pass\n", title="Modern"),
-        db=db_session,
+        db=db_session, user=test_user,
     )
     modern_rec = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == modern_res.submission_id).first()
 
@@ -274,7 +274,7 @@ def test_legacy_baseline_vs_modern_target_scopes_remain_unavailable(db_session: 
         assert s.cyclomatic_complexity.delta is None
 
 
-def test_legacy_unresolved_costs_remain_unavailable(db_session: Session):
+def test_legacy_unresolved_costs_remain_unavailable(db_session: Session, test_user):
     """Finding 1: Missing legacy unresolved-cost data must NOT be treated as zero."""
     sub_legacy = CodeSubmission(title="Legacy", code="def compute(): pass\n")
     db_session.add(sub_legacy)
@@ -375,7 +375,7 @@ def test_missing_metrics_on_one_side_remain_unavailable():
     assert res2.delta is None
 
 
-def test_canonical_scope_matching_with_same_named_functions_in_different_classes(db_session: Session):
+def test_canonical_scope_matching_with_same_named_functions_in_different_classes(db_session: Session, test_user):
     """Finding 2: Methods with the same name in different classes remain distinct comparison entries."""
     code = """
 class UserValidator:
@@ -390,8 +390,8 @@ class OrderValidator:
         return True
 """
     service = AnalysisService()
-    res1 = service.analyze_code(AnalyzeRequest(code=code, title="Validators V1"), db=db_session)
-    res2 = service.analyze_code(AnalyzeRequest(code=code, title="Validators V2"), db=db_session)
+    res1 = service.analyze_code(AnalyzeRequest(code=code, title="Validators V1"), db=db_session, user=test_user)
+    res2 = service.analyze_code(AnalyzeRequest(code=code, title="Validators V2"), db=db_session, user=test_user)
 
     rec1 = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == res1.submission_id).first()
     rec2 = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == res2.submission_id).first()
@@ -481,7 +481,7 @@ def test_percentage_change_and_zero_baseline_handling():
     assert res4.percentage_change is None
 
 
-def test_canonical_scope_matching_with_same_named_functions_in_conditional_branches(db_session: Session):
+def test_canonical_scope_matching_with_same_named_functions_in_conditional_branches(db_session: Session, test_user):
     """Verifies that same-named functions under separate conditional branches of the same parent
 
     retain distinct canonical scope identities and compare the correct definition without collision.
@@ -513,8 +513,8 @@ def test_canonical_scope_matching_with_same_named_functions_in_conditional_branc
     return process
 """
     service = AnalysisService()
-    res1 = service.analyze_code(AnalyzeRequest(code=code_base, title="Build V1"), db=db_session)
-    res2 = service.analyze_code(AnalyzeRequest(code=code_target, title="Build V2"), db=db_session)
+    res1 = service.analyze_code(AnalyzeRequest(code=code_base, title="Build V1"), db=db_session, user=test_user)
+    res2 = service.analyze_code(AnalyzeRequest(code=code_target, title="Build V2"), db=db_session, user=test_user)
 
     rec1 = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == res1.submission_id).first()
     rec2 = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == res2.submission_id).first()
@@ -552,7 +552,7 @@ def test_canonical_scope_matching_with_same_named_functions_in_conditional_branc
     assert diff_by_id[second_branch_id].status == "IDENTICAL"
 
 
-def test_canonical_scope_matching_unique_scope_across_line_number_changes(db_session: Session):
+def test_canonical_scope_matching_unique_scope_across_line_number_changes(db_session: Session, test_user):
     """Verifies that a uniquely identifiable function matches across source line-number changes."""
     code_base = """def process(values):
     return values[0]
@@ -564,8 +564,8 @@ def process(values):
     return values[0]
 """
     service = AnalysisService()
-    res1 = service.analyze_code(AnalyzeRequest(code=code_base, title="Process V1"), db=db_session)
-    res2 = service.analyze_code(AnalyzeRequest(code=code_target, title="Process V2"), db=db_session)
+    res1 = service.analyze_code(AnalyzeRequest(code=code_base, title="Process V1"), db=db_session, user=test_user)
+    res2 = service.analyze_code(AnalyzeRequest(code=code_target, title="Process V2"), db=db_session, user=test_user)
 
     rec1 = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == res1.submission_id).first()
     rec2 = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == res2.submission_id).first()

@@ -571,3 +571,8 @@ When contributing new rules, adhere to the architectural layers:
 | New built-in or container cost | `backend/app/analyzers/cost_composer.py` | `backend/tests/test_interprocedural.py` |
 | New CFG branch or AST visitor | `backend/app/analyzers/cfg_builder.py` | `backend/tests/test_cfg_control_flow.py` |
 | New Halstead token categorization | `backend/app/analyzers/halstead_analyzer.py` | `backend/tests/test_halstead_metrics.py` |
+
+
+## Pre-Parse Bracket Nesting Guard
+
+`SafeASTParser` scans tokens before `ast.parse()` using `tokenize.generate_tokens` and enforces `MAX_BRACKET_NESTING_DEPTH` while ignoring string literals and comments, preserving static-only analysis without executing submitted code.

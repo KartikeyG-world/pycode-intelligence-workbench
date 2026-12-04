@@ -58,6 +58,38 @@ def find_pairs(arr):
     assert res.time_complexity == "O(n²)"
     assert res.confidence == "HIGH"
 
+def test_preparse_bracket_nesting_guard():
+    from app.analyzers.ast_parser import SafeASTParser
+
+    limit = SafeASTParser.MAX_BRACKET_NESTING_DEPTH
+    below_expr = "(" * (limit - 1) + "1" + ")" * (limit - 1)
+    at_expr = "(" * limit + "1" + ")" * limit
+    above_expr = "(" * (limit + 1) + "1" + ")" * (limit + 1)
+
+    tree_below, err_below = SafeASTParser.parse_code(f"x = {below_expr}\n")
+    assert err_below is None and tree_below is not None
+
+    tree_at, err_at = SafeASTParser.parse_code(f"x = {at_expr}\n")
+    assert err_at is None and tree_at is not None
+
+    tree_above, err_above = SafeASTParser.parse_code(f"x = {above_expr}\n")
+    assert tree_above is None and err_above is not None
+
+    literals_ok = (
+        "s1 = '(((((((((('\n"
+        's2 = "[[[[[[[[[["\n'
+        's3 = """{{{{{{{{{{\n'
+        "nested inside string\n"
+        '((((((((((("""\n'
+        "# ((((((((((((((\n"
+        "x = 1 + 2\n"
+    )
+    tree_lit, err_lit = SafeASTParser.parse_code(literals_ok)
+    assert err_lit is None and tree_lit is not None
+
+    _, err_unmatched = SafeASTParser.parse_code("x = (1 + 2\n")
+    assert err_unmatched is not None      
+
 
 def test_triple_nested_loops_cubic(analyzer, parser):
     code = """
@@ -185,3 +217,36 @@ def test_syntax_error_handling(parser):
     assert err is not None
     assert err.line == 1
     assert "syntax" in err.message.lower() or "expected" in err.message.lower()
+
+
+def test_preparse_bracket_nesting_guard():
+    from app.analyzers.ast_parser import SafeASTParser
+
+    limit = SafeASTParser.MAX_BRACKET_NESTING_DEPTH
+    below_expr = "(" * (limit - 1) + "1" + ")" * (limit - 1)
+    at_expr = "(" * limit + "1" + ")" * limit
+    above_expr = "(" * (limit + 1) + "1" + ")" * (limit + 1)
+
+    tree_below, err_below = SafeASTParser.parse_code(f"x = {below_expr}\n")
+    assert err_below is None and tree_below is not None
+
+    tree_at, err_at = SafeASTParser.parse_code(f"x = {at_expr}\n")
+    assert err_at is None and tree_at is not None
+
+    tree_above, err_above = SafeASTParser.parse_code(f"x = {above_expr}\n")
+    assert tree_above is None and err_above is not None
+
+    literals_ok = (
+        "s1 = '(((((((((('\n"
+        "s2 = \"[[[[[[[[[[\"\n"
+        "s3 = \"\"\"{{{{{{{{{{\n"
+        "nested inside string\n"
+        "(((((((((((\"\"\"\n"
+        "# ((((((((((((((\n"
+        "x = 1 + 2\n"
+    )
+    tree_lit, err_lit = SafeASTParser.parse_code(literals_ok)
+    assert err_lit is None and tree_lit is not None
+
+    _, err_unmatched = SafeASTParser.parse_code("x = (1 + 2\n")
+    assert err_unmatched is not None

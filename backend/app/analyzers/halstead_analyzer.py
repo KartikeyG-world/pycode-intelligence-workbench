@@ -340,6 +340,8 @@ class _HalsteadCollector:
             self.add_operator("op:fstring")
             for v in node.values:
                 if isinstance(v, ast.Constant):
+                    if isinstance(v.value, str) and v.value == "":
+                        continue
                     self.add_operand(self.format_literal(v.value))
                 elif isinstance(v, ast.FormattedValue):
                     self.visit_formatted_value(v)

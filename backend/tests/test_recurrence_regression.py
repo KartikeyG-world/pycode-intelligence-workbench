@@ -1,6 +1,8 @@
+import ast
 import pytest
 from app.analyzers.ast_parser import SafeASTParser
 from app.analyzers.complexity_analyzer import ComplexityAnalyzer
+from app.analyzers.recursion_analyzer import RecursionAnalyzer
 
 
 @pytest.fixture
@@ -400,3 +402,351 @@ def f(n):
     res2 = analyzer.analyze(parser.parse_code(halving_call)[0])
     assert res1.time_complexity == "O(n)"
     assert res2.time_complexity == "O(log n)"
+
+
+# ========================================================
+# LOOP-BODY VS ITER / TEST / ELSE / NESTED SCOPE (ISSUE #113)
+# ========================================================
+
+ISSUE_113_REPRO_SOURCE = """
+def descend(n):
+    if n <= 0:
+        return []
+    for _ in descend(n - 1):
+        pass
+    return []
+
+def descend_else(n):
+    if n <= 0:
+        return 0
+    for _ in range(0):
+        pass
+    else:
+        descend_else(n - 1)
+    return 0
+"""
+
+
+def test_for_iter_recursive_call_is_not_in_loop(analyzer, parser):
+    """Call in For.iter runs once before looping, not once per iteration."""
+    code = """
+def descend(n):
+    if n <= 0:
+        return []
+    for _ in descend(n - 1):
+        pass
+    return []
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    rels = RecursionAnalyzer().analyze(tree)
+    assert len(rels) == 1
+    assert rels[0].reduction_type == "linear_decrement"
+    assert rels[0].branching_factor == 1
+    assert rels[0].solved_complexity.big_o == "O(n²)"
+    assert rels[0].recurrence_str == "T(n) = T(n - 1) + O(n)"
+
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n²)"
+    assert res.recurrence.expression == "T(n) = T(n - 1) + O(n)"
+
+
+def test_for_else_recursive_call_is_not_in_loop(analyzer, parser):
+    """Call in For.orelse runs at most once after loop completion, not per iteration."""
+    code = """
+def descend_else(n):
+    if n <= 0:
+        return 0
+    for _ in range(0):
+        pass
+    else:
+        descend_else(n - 1)
+    return 0
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    rels = RecursionAnalyzer().analyze(tree)
+    assert len(rels) == 1
+    assert rels[0].reduction_type == "linear_decrement"
+    assert rels[0].branching_factor == 1
+    assert rels[0].solved_complexity.big_o == "O(n)"
+    assert rels[0].recurrence_str == "T(n) = T(n - 1) + Θ(1)"
+
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n)"
+    assert res.recurrence.expression == "T(n) = T(n - 1) + Θ(1)"
+
+
+def test_for_body_recursive_call_remains_in_loop(analyzer, parser):
+    """Only calls inside the repeated loop body multiply by the loop bound."""
+    code = """
+def descend_body(n):
+    if n <= 0:
+        return 0
+    for _ in range(n):
+        descend_body(n - 1)
+    return 0
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    rels = RecursionAnalyzer().analyze(tree)
+    assert len(rels) == 1
+    assert rels[0].reduction_type == "in_loop"
+    assert rels[0].solved_complexity.big_o == "O(n!)"
+
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n!)"
+
+
+def test_nested_function_inside_loop_body_is_not_repeated_recursion(analyzer, parser):
+    """An uncalled nested function inside a loop body does not make the outer loop recursive."""
+    deferred_only = """
+def outer(n):
+    if n <= 0:
+        return 0
+    for _ in range(n):
+        def helper():
+            return outer(n - 1)
+    return 0
+"""
+    tree1, err1 = parser.parse_code(deferred_only)
+    assert err1 is None
+    assert RecursionAnalyzer().analyze(tree1) == []
+    res1 = analyzer.analyze(tree1)
+    assert res1.time_complexity == "O(n)"
+    assert res1.recurrence.present is False
+
+    # Even when the outer function also recurses sequentially after the loop,
+    # the uncalled nested helper inside the loop body does not trigger O(n!).
+    with_outer_tail_call = """
+def outer(n):
+    if n <= 0:
+        return 0
+    for _ in range(n):
+        def helper():
+            return outer(n - 1)
+    return outer(n - 1)
+"""
+    tree2, err2 = parser.parse_code(with_outer_tail_call)
+    assert err2 is None
+    rels2 = RecursionAnalyzer().analyze(tree2)
+    assert len(rels2) == 1
+    assert rels2[0].reduction_type == "linear_decrement"
+    assert rels2[0].branching_factor == 1
+    assert rels2[0].solved_complexity.big_o == "O(n²)"
+
+    res2 = analyzer.analyze(tree2)
+    assert res2.time_complexity == "O(n²)"
+
+
+def test_while_condition_else_body_and_nested_function(analyzer, parser):
+    """While.test and While.body execute repeatedly; While.orelse and nested defs do not."""
+    while_cond = """
+def while_cond(n):
+    if n <= 0:
+        return False
+    while while_cond(n - 1):
+        pass
+    return False
+"""
+    cond_rels = RecursionAnalyzer().analyze(ast.parse(while_cond))
+    assert len(cond_rels) == 1
+    assert cond_rels[0].reduction_type == "in_loop"
+    assert cond_rels[0].solved_complexity.big_o == "O(n!)"
+    assert analyzer.analyze(ast.parse(while_cond)).time_complexity == "O(n!)"
+
+    while_body = """
+def while_body(n):
+    if n <= 0:
+        return 0
+    while n > 0:
+        while_body(n - 1)
+        n -= 1
+    return 0
+"""
+    body_rels = RecursionAnalyzer().analyze(ast.parse(while_body))
+    assert len(body_rels) == 1
+    assert body_rels[0].reduction_type == "in_loop"
+    assert body_rels[0].solved_complexity.big_o == "O(n!)"
+
+    while_else = """
+def while_else(n):
+    if n <= 0:
+        return 0
+    while False:
+        pass
+    else:
+        while_else(n - 1)
+    return 0
+"""
+    else_rels = RecursionAnalyzer().analyze(ast.parse(while_else))
+    assert len(else_rels) == 1
+    assert else_rels[0].reduction_type == "linear_decrement"
+    assert else_rels[0].branching_factor == 1
+    assert else_rels[0].solved_complexity.big_o == "O(n²)"
+    assert analyzer.analyze(ast.parse(while_else)).time_complexity == "O(n²)"
+
+    while_nested = """
+def while_nested(n):
+    if n <= 0:
+        return 0
+    while n > 0:
+        def helper():
+            return while_nested(n - 1)
+        n -= 1
+    return 0
+"""
+    assert RecursionAnalyzer().analyze(ast.parse(while_nested)) == []
+    assert analyzer.analyze(ast.parse(while_nested)).time_complexity == "O(n)"
+
+
+def test_async_for_iter_else_body_and_nested_function(analyzer, parser):
+    """AsyncFor.iter and AsyncFor.orelse are non-repeated; only AsyncFor.body is repeated."""
+    async_iter = """
+async def async_iter(n):
+    if n <= 0:
+        return []
+    async for _ in await async_iter(n - 1):
+        pass
+    return []
+"""
+    iter_rels = RecursionAnalyzer().analyze(ast.parse(async_iter))
+    assert len(iter_rels) == 1
+    assert iter_rels[0].reduction_type == "linear_decrement"
+    assert iter_rels[0].branching_factor == 1
+    iter_res = analyzer.analyze(ast.parse(async_iter))
+    assert "Unknown" in iter_res.time_complexity
+    assert iter_res.known_time_complexity == "O(1)"
+
+    async_else = """
+async def async_else(n, stream):
+    if n <= 0:
+        return 0
+    async for _ in stream:
+        pass
+    else:
+        await async_else(n - 1, stream)
+    return 0
+"""
+    else_rels = RecursionAnalyzer().analyze(ast.parse(async_else))
+    assert len(else_rels) == 1
+    assert else_rels[0].reduction_type == "linear_decrement"
+    assert else_rels[0].branching_factor == 1
+    else_res = analyzer.analyze(ast.parse(async_else))
+    assert "Unknown" in else_res.time_complexity
+    assert else_res.known_time_complexity == "O(1)"
+
+    async_body = """
+async def async_body(n, stream):
+    if n <= 0:
+        return 0
+    async for _ in stream:
+        await async_body(n - 1, stream)
+    return 0
+"""
+    body_rels = RecursionAnalyzer().analyze(ast.parse(async_body))
+    assert len(body_rels) == 1
+    assert body_rels[0].reduction_type == "in_loop"
+    assert body_rels[0].solved_complexity.big_o == "O(n!)"
+    body_res = analyzer.analyze(ast.parse(async_body))
+    assert "Unknown" in body_res.time_complexity
+    assert body_res.known_time_complexity == "O(n!)"
+
+    async_nested = """
+async def async_nested(n, stream):
+    if n <= 0:
+        return 0
+    async for _ in stream:
+        def helper():
+            return async_nested(n - 1, stream)
+    return 0
+"""
+    assert RecursionAnalyzer().analyze(ast.parse(async_nested)) == []
+    nested_res = analyzer.analyze(ast.parse(async_nested))
+    nested_fa = {fa["name"]: fa for fa in nested_res.function_analyses}
+    assert "Unknown" in nested_fa["async_nested"]["time_complexity"]
+    assert nested_fa["async_nested"]["is_recursive"] is False
+    assert nested_fa["helper"]["is_recursive"] is False
+
+    async_nested_with_outer = """
+async def async_nested_outer(n, stream):
+    if n <= 0:
+        return 0
+    async for _ in stream:
+        def helper():
+            return async_nested_outer(n - 1, stream)
+    return await async_nested_outer(n - 1, stream)
+"""
+    nested_outer_rels = RecursionAnalyzer().analyze(ast.parse(async_nested_with_outer))
+    assert len(nested_outer_rels) == 1
+    assert nested_outer_rels[0].reduction_type == "linear_decrement"
+    assert nested_outer_rels[0].branching_factor == 1
+    nested_outer_res = analyzer.analyze(ast.parse(async_nested_with_outer))
+    nested_outer_fa = {fa["name"]: fa for fa in nested_outer_res.function_analyses}
+    assert "Unknown" in nested_outer_fa["async_nested_outer"]["time_complexity"]
+    assert nested_outer_fa["async_nested_outer"]["known_time_complexity"] == "O(1)"
+
+
+def test_loop_branching_factor_counts_iter_and_orelse_paths(parser):
+    """Worst-case branching counts calls in iter and mutually exclusive branches in orelse."""
+    both_iter_and_else = """
+def both(n):
+    if n <= 0:
+        return []
+    for _ in both(n - 1):
+        pass
+    else:
+        both(n - 1)
+    return []
+"""
+    rels1 = RecursionAnalyzer().analyze(ast.parse(both_iter_and_else))
+    assert len(rels1) == 1
+    assert rels1[0].reduction_type == "linear_decrement"
+    assert rels1[0].branching_factor == 2
+    assert rels1[0].solved_complexity.big_o == "O(2^n)"
+
+    exclusive_in_else = """
+def branched_else(n, flag):
+    if n <= 0:
+        return 0
+    for _ in range(0):
+        pass
+    else:
+        if flag:
+            return branched_else(n - 1, flag)
+        else:
+            return branched_else(n - 1, flag)
+"""
+    rels2 = RecursionAnalyzer().analyze(ast.parse(exclusive_in_else))
+    assert len(rels2) == 1
+    assert rels2[0].reduction_type == "linear_decrement"
+    assert rels2[0].total_call_sites == 2
+    assert rels2[0].branching_factor == 1
+    assert rels2[0].solved_complexity.big_o == "O(n)"
+
+
+def test_issue_113_reproduction_via_analyze_endpoint():
+    """Confirm POST /api/analyze classifies descend and descend_else without factorial blowup."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    with TestClient(app) as client:
+        response = client.post("/api/analyze", json={"title": "Issue 113", "code": ISSUE_113_REPRO_SOURCE})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["success"] is True
+
+    by_func = {f["func_name"]: f for f in data["functions"]}
+    assert set(by_func) == {"descend", "descend_else"}
+    assert by_func["descend"]["reduction_type"] == "linear_decrement"
+    assert by_func["descend"]["solved_time"] == "O(n²)"
+    assert by_func["descend_else"]["reduction_type"] == "linear_decrement"
+    assert by_func["descend_else"]["solved_time"] == "O(n)"
+
+    fa_by_name = {fa["name"]: fa for fa in data["function_analyses"]}
+    assert fa_by_name["descend"]["time_complexity"] == "O(n²)"
+    assert fa_by_name["descend_else"]["time_complexity"] == "O(n)"
+    assert data["time_complexity"] == "O(n²)"

@@ -217,15 +217,29 @@ class _LoopContext:
 
 
 class _TryContext:
-    def __init__(self, handler_ids: List[str], finally_id: Optional[str] = None):
+    def __init__(
+        self,
+        handler_ids: List[str],
+        handlers: List[ast.ExceptHandler],
+        finally_id: Optional[str] = None,
+    ):
         self.handler_ids = handler_ids
+        self.handlers = handlers
         self.finally_id = finally_id
 
 
 class CFGBuilder:
     """Constructs control flow graphs with maximal straight-line basic block decomposition."""
 
-    def __init__(self, scope_id: str, name: str, scope_type: str, lineno: Optional[int] = None, end_lineno: Optional[int] = None):
+    def __init__(
+        self,
+        scope_id: str,
+        name: str,
+        scope_type: str,
+        lineno: Optional[int] = None,
+        end_lineno: Optional[int] = None,
+        exception_classes: Optional[Dict[str, List[str]]] = None,
+    ):
         self.scope_id = scope_id
         self.name = name
         self.scope_type = scope_type
@@ -258,6 +272,7 @@ class CFGBuilder:
         self.limitations: List[str] = []
         self.expr_temp_counter = 0
         self.scope_names: Set[str] = set()
+        self.exception_classes = exception_classes or {}
 
     def _collect_scope_names(self, body: List[ast.stmt]) -> Set[str]:
         names: Set[str] = set()
@@ -861,21 +876,179 @@ class CFGBuilder:
         self._add_edge(curr.block_id, self.exit_id, edge_type="return", label="return")
         return curr
 
+    def _is_known_local_exception(self, name: str, seen=None) -> bool:
+        import builtins
+
+        seen = seen or set()
+        if name in seen:
+            return False
+        seen.add(name)
+
+        for base_name in self.exception_classes.get(name, []):
+            if base_name in self.exception_classes:
+                if self._is_known_local_exception(base_name, seen):
+                    return True
+                continue
+
+            candidate = getattr(builtins, base_name, None)
+            if (
+                isinstance(candidate, type)
+                and issubclass(candidate, BaseException)
+            ):
+                return True
+
+        return False
+
+    def _resolve_exception_name(self, node: ast.AST):
+        import builtins
+
+        if not isinstance(node, ast.Name):
+            return None
+        if node.id in self.exception_classes:
+            return (
+                node.id
+                if self._is_known_local_exception(node.id)
+                else None
+            )
+        candidate = getattr(builtins, node.id, None)
+        if isinstance(candidate, type) and issubclass(candidate, BaseException):
+            return candidate
+        return None
+
+    def _resolve_explicit_exception_type(self, stmt: ast.Raise):
+        exc = stmt.exc
+        if isinstance(exc, ast.Call):
+            exc = exc.func
+        return self._resolve_exception_name(exc)
+
+    def _is_exception_subclass(self, child, parent, seen=None):
+
+        if isinstance(child, type) and isinstance(parent, type):
+            return issubclass(child, parent)
+        if isinstance(child, type) or isinstance(parent, type):
+            return False
+        if child == parent:
+            return True
+
+        seen = seen or set()
+        if child in seen:
+            return False
+        seen.add(child)
+
+        for base_name in self.exception_classes.get(child, []):
+            base = self._resolve_exception_name(ast.Name(id=base_name, ctx=ast.Load()))
+            if base is None:
+                continue
+            if isinstance(base, type) and isinstance(parent, type):
+                if issubclass(base, parent):
+                    return True
+            elif base == parent or self._is_exception_subclass(base, parent, seen):
+                return True
+        return False
+
+    def _handler_matches_exception(self, handler: ast.ExceptHandler, exception_type):
+        if handler.type is None:
+            return True
+
+        names = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+        for item in names:
+            candidate = self._resolve_exception_name(item)
+            if candidate is None:
+                return None
+            if self._is_exception_subclass(exception_type, candidate):
+                return True
+        return False
+
     def _handle_raise(self, stmt: ast.Raise, curr: BasicBlock) -> BasicBlock:
         self._inspect_statement_expressions(stmt)
         curr.add_statement(stmt)
         curr.terminator_type = "raise"
-        if self.try_stack:
-            try_ctx = self.try_stack[-1]
-            for h_id in try_ctx.handler_ids:
-                self._add_edge(curr.block_id, h_id, edge_type="except_dispatch", label="except_dispatch (candidate)")
-            if try_ctx.finally_id:
-                self._add_edge(curr.block_id, try_ctx.finally_id, edge_type="finally_cleanup", label="raise (unhandled)")
-            else:
-                self._add_edge(curr.block_id, self.exit_id, edge_type="raise", label="raise (unhandled)")
-            self._add_limitation("Exception flow does not represent all statement-level implicit exceptions")
-        else:
+
+        exception_type = self._resolve_explicit_exception_type(stmt)
+
+        if not self.try_stack:
             self._add_edge(curr.block_id, self.exit_id, edge_type="raise", label="raise")
+            return curr
+
+        # Search from the innermost try context outwards.
+        contexts = reversed(self.try_stack)
+
+        if exception_type is None:
+            for try_ctx in contexts:
+                for handler_id in try_ctx.handler_ids:
+                    self._add_edge(
+                        curr.block_id,
+                        handler_id,
+                        edge_type="except_dispatch",
+                        label="except_dispatch (candidate)",
+                    )
+
+            self._add_limitation(
+                "Explicit raise type could not be resolved statically"
+            )
+        else:
+            resolved = False
+
+            for try_ctx in contexts:
+                for index, (handler, handler_id) in enumerate(
+                    zip(try_ctx.handlers, try_ctx.handler_ids)
+                ):
+                    matches = self._handler_matches_exception(
+                        handler, exception_type
+                    )
+
+                    if matches is None:
+                        for candidate_id in try_ctx.handler_ids[index:]:
+                            self._add_edge(
+                                curr.block_id,
+                                candidate_id,
+                                edge_type="except_dispatch",
+                                label="except_dispatch (candidate)",
+                            )
+
+                        self._add_limitation(
+                            "Exception handler type could not be resolved statically"
+                        )
+                        resolved = True
+                        break
+
+                    if matches:
+                        self._add_edge(
+                            curr.block_id,
+                            handler_id,
+                            edge_type="except_dispatch",
+                            label=(
+                                f"raise {exception_type.__name__}"
+                                if isinstance(exception_type, type)
+                                else f"raise {exception_type}"
+                            ),
+                        )
+                        resolved = True
+                        break
+
+                if not resolved and try_ctx.finally_id:
+                    self._add_edge(
+                        curr.block_id,
+                        try_ctx.finally_id,
+                        edge_type="finally_cleanup",
+                        label="raise cleanup",
+                    )
+                    resolved = True
+
+                if resolved:
+                    break
+
+            if not resolved:
+                self._add_edge(
+                    curr.block_id,
+                    self.exit_id,
+                    edge_type="raise",
+                    label="raise (unhandled)",
+                )
+
+        self._add_limitation(
+            "Exception flow does not represent all statement-level implicit exceptions"
+        )
         return curr
 
     def _handle_break(self, stmt: ast.Break, curr: BasicBlock) -> BasicBlock:
@@ -1152,9 +1325,19 @@ class CFGBuilder:
             h_type_str = ast.unparse(h.type) if h.type else "Exception"
             h_block = self._create_block(block_type="except_handler", label=f"except {h_type_str}", lineno=h.lineno)
             handler_blocks.append(h_block)
-            self._add_edge(try_start.block_id, h_block.block_id, edge_type="except_dispatch", label="except")
 
-        self.try_stack.append(_TryContext([h.block_id for h in handler_blocks], finally_block.block_id if stmt.finalbody else None))
+        # Keep conservative handler candidates for non-raise statements,
+        # whose implicit exceptions are not modeled individually.
+        if any(not isinstance(item, ast.Raise) for item in stmt.body):
+            for h_block in handler_blocks:
+                self._add_edge(
+                    try_start.block_id,
+                    h_block.block_id,
+                    edge_type="except_dispatch",
+                    label="except (implicit candidate)",
+                )
+
+        self.try_stack.append(_TryContext([h.block_id for h in handler_blocks], stmt.handlers, finally_block.block_id if stmt.finalbody else None))
 
         try_final = self._build_statements(stmt.body, current_block=try_start)
         if stmt.orelse:
@@ -1313,6 +1496,15 @@ class CFGBuilder:
 
         cfgs: Dict[str, ControlFlowGraph] = {}
         index = FunctionIndex.from_ast(tree)
+        exception_classes: Dict[str, List[str]] = {}
+        for class_node in ast.walk(tree):
+            if isinstance(class_node, ast.ClassDef):
+                bases = [
+                    base.id for base in class_node.bases
+                    if isinstance(base, ast.Name)
+                ]
+                if bases:
+                    exception_classes[class_node.name] = bases
 
         # 1. Module-level CFG
         module_lineno = 1
@@ -1323,6 +1515,7 @@ class CFGBuilder:
             scope_type="module",
             lineno=module_lineno,
             end_lineno=module_end_lineno,
+            exception_classes=exception_classes,
         )
         cfgs["<module>"] = mod_builder.build_from_body(getattr(tree, "body", []))
 
@@ -1343,6 +1536,7 @@ class CFGBuilder:
                 scope_type=cfg_scope_type,
                 lineno=func_info.lineno,
                 end_lineno=func_info.end_lineno,
+                exception_classes=exception_classes,
             )
             cfgs[func_id] = f_builder.build_from_body(f_body)
 
@@ -1360,6 +1554,7 @@ class CFGBuilder:
                     scope_type="class_body",
                     lineno=node.lineno,
                     end_lineno=getattr(node, "end_lineno", node.lineno),
+                    exception_classes=exception_classes,
                 )
                 cfgs[class_scope_id] = cb_builder.build_from_body(class_body_stmts)
 

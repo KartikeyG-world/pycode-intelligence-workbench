@@ -127,3 +127,48 @@ def example():
         handlers["except ValueError"].block_id,
         handlers["except TypeError"].block_id,
     }
+
+def test_unmatched_inner_raise_reaches_outer_handler():
+    cfg = build_function_cfg(
+        """
+def example():
+    try:
+        try:
+            raise ValueError()
+        except TypeError:
+            pass
+    except ValueError:
+        pass
+""",
+        "example",
+    )
+
+    handlers = handler_blocks(cfg)
+
+    assert raise_dispatch_targets(cfg) == {
+        handlers["except ValueError"].block_id
+    }
+    assert handlers["except ValueError"].is_unreachable is False
+    assert handlers["except TypeError"].is_unreachable is True
+
+
+def test_inner_handler_takes_precedence_over_outer_handler():
+    cfg = build_function_cfg(
+        """
+def example():
+    try:
+        try:
+            raise ValueError()
+        except ValueError:
+            pass
+    except Exception:
+        pass
+""",
+        "example",
+    )
+
+    handlers = handler_blocks(cfg)
+
+    assert raise_dispatch_targets(cfg) == {
+        handlers["except ValueError"].block_id
+    }

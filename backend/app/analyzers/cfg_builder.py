@@ -964,53 +964,91 @@ class CFGBuilder:
         curr.add_statement(stmt)
         curr.terminator_type = "raise"
 
+        exception_type = self._resolve_explicit_exception_type(stmt)
+
         if not self.try_stack:
             self._add_edge(curr.block_id, self.exit_id, edge_type="raise", label="raise")
             return curr
 
-        try_ctx = self.try_stack[-1]
-        exception_type = self._resolve_explicit_exception_type(stmt)
+        # Search from the innermost try context outwards.
+        contexts = reversed(self.try_stack)
 
         if exception_type is None:
-            for h_id in try_ctx.handler_ids:
-                self._add_edge(
-                    curr.block_id, h_id,
-                    edge_type="except_dispatch",
-                    label="except_dispatch (candidate)",
-                )
-            self._add_limitation("Explicit raise type could not be resolved statically")
+            for try_ctx in contexts:
+                for handler_id in try_ctx.handler_ids:
+                    self._add_edge(
+                        curr.block_id,
+                        handler_id,
+                        edge_type="except_dispatch",
+                        label="except_dispatch (candidate)",
+                    )
+
+            self._add_limitation(
+                "Explicit raise type could not be resolved statically"
+            )
         else:
             resolved = False
-            for handler, handler_id in zip(try_ctx.handlers, try_ctx.handler_ids):
-                matches = self._handler_matches_exception(handler, exception_type)
-                if matches is None:
-                    for h_id in try_ctx.handler_ids[len(try_ctx.handler_ids[:try_ctx.handler_ids.index(handler_id)]):]:
-                        self._add_edge(
-                            curr.block_id, h_id,
-                            edge_type="except_dispatch",
-                            label="except_dispatch (candidate)",
+
+            for try_ctx in contexts:
+                for index, (handler, handler_id) in enumerate(
+                    zip(try_ctx.handlers, try_ctx.handler_ids)
+                ):
+                    matches = self._handler_matches_exception(
+                        handler, exception_type
+                    )
+
+                    if matches is None:
+                        for candidate_id in try_ctx.handler_ids[index:]:
+                            self._add_edge(
+                                curr.block_id,
+                                candidate_id,
+                                edge_type="except_dispatch",
+                                label="except_dispatch (candidate)",
+                            )
+
+                        self._add_limitation(
+                            "Exception handler type could not be resolved statically"
                         )
-                    self._add_limitation("Exception handler type could not be resolved statically")
-                    resolved = True
-                    break
-                if matches:
+                        resolved = True
+                        break
+
+                    if matches:
+                        self._add_edge(
+                            curr.block_id,
+                            handler_id,
+                            edge_type="except_dispatch",
+                            label=(
+                                f"raise {exception_type.__name__}"
+                                if isinstance(exception_type, type)
+                                else f"raise {exception_type}"
+                            ),
+                        )
+                        resolved = True
+                        break
+
+                if not resolved and try_ctx.finally_id:
                     self._add_edge(
-                        curr.block_id, handler_id,
-                        edge_type="except_dispatch",
-                        label=f"raise {exception_type.__name__ if isinstance(exception_type, type) else exception_type}",
+                        curr.block_id,
+                        try_ctx.finally_id,
+                        edge_type="finally_cleanup",
+                        label="raise cleanup",
                     )
                     resolved = True
+
+                if resolved:
                     break
 
             if not resolved:
                 self._add_edge(
                     curr.block_id,
-                    try_ctx.finally_id or self.exit_id,
-                    edge_type="finally_cleanup" if try_ctx.finally_id else "raise",
+                    self.exit_id,
+                    edge_type="raise",
                     label="raise (unhandled)",
                 )
 
-        self._add_limitation("Exception flow does not represent all statement-level implicit exceptions")
+        self._add_limitation(
+            "Exception flow does not represent all statement-level implicit exceptions"
+        )
         return curr
 
     def _handle_break(self, stmt: ast.Break, curr: BasicBlock) -> BasicBlock:

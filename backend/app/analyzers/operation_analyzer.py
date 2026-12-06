@@ -462,7 +462,23 @@ class OperationAnalyzer:
                             f"{comp_kind} comprehension creates a new collection sized proportionally to input, requiring O(n) auxiliary space."
                         )
 
-            elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            elif isinstance(node, (ast.BinOp, ast.JoinedStr)):
+                if self._is_input_sized_string_expression(node) and report.space_complexity_from_allocations != "O(n²)":
+                    snippet = ast.unparse(node) if hasattr(ast, "unparse") else "string construction"
+                    report.detected_allocations.append({
+                        "type": "Linear String Allocation",
+                        "complexity": "O(n)",
+                        "line": getattr(node, "lineno", 0),
+                        "snippet": snippet,
+                    })
+                    report.space_complexity_from_allocations = "O(n)"
+                    report.space_reasoning.append(
+                        "Input-sized string construction allocates a temporary string proportional to the input, requiring O(n) auxiliary space."
+                    )
+
+                if not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult)):
+                    continue
+
                 is_list_mult = False
                 var_operand = "n"
 
@@ -685,3 +701,40 @@ class OperationAnalyzer:
                 inspect_node_operations(stmt, env)
                 continue
             process_statement(stmt, env)
+
+    @staticmethod
+    def _is_input_sized_string_expression(node: ast.AST) -> bool:
+        """Conservative static detection of input-sized string construction."""
+        if isinstance(node, ast.JoinedStr):
+            return any(
+                isinstance(value, ast.FormattedValue)
+                and not (
+                    isinstance(value.value, ast.Constant)
+                    and isinstance(value.value.value, (str, int, float, bool))
+                )
+                for value in node.values
+            )
+
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            for string_operand, repeat_operand in ((node.left, node.right), (node.right, node.left)):
+                if isinstance(string_operand, ast.Constant) and isinstance(string_operand.value, str):
+                    if not _is_constant_int(repeat_operand):
+                        return True
+            return False
+
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left_is_string = (
+                isinstance(node.left, ast.Constant) and isinstance(node.left.value, str)
+            ) or isinstance(node.left, ast.JoinedStr)
+            right_is_string = (
+                isinstance(node.right, ast.Constant) and isinstance(node.right.value, str)
+            ) or isinstance(node.right, ast.JoinedStr)
+            if left_is_string:
+                return not isinstance(node.right, ast.Constant)
+            if right_is_string:
+                return not isinstance(node.left, ast.Constant)
+
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in ("str", "format"):
+                return bool(node.args)
+        return False

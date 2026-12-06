@@ -178,6 +178,52 @@ def create_grid(n):
     assert res.space_complexity == "O(n²)"
 
 
+def test_print_string_repetition_accounted(analyzer, parser):
+    code = '''
+def display(n):
+    print("x" * n)
+'''
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n)"
+    assert res.space_complexity == "O(n)"
+
+
+def test_print_string_concat_accounted(analyzer, parser):
+    code = """
+def display(text):
+    print(text + "!");
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n)"
+
+
+def test_print_dynamic_fstring_accounted(analyzer, parser):
+    code = '''
+def display(value):
+    print(f"value={value}")
+'''
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n)"
+    assert res.space_complexity == "O(n)"
+
+
+def test_print_constant_fstring_remains_constant(analyzer, parser):
+    code = '''
+def display():
+    print(f"value={42}")
+'''
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(1)"
+
+
 def test_syntax_error_handling(parser):
     invalid_code = "def broken_func(:\n    return 42"
     tree, err = parser.parse_code(invalid_code)

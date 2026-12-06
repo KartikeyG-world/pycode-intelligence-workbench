@@ -867,6 +867,36 @@ class CostComposer:
         max_arg_cost = ComplexityClass.constant()
         for arg in call_node.args:
             for child in ast.walk(arg):
+                if isinstance(child, ast.BinOp):
+                    if isinstance(child.op, ast.Mult):
+                        for string_operand, repeat_operand in ((child.left, child.right), (child.right, child.left)):
+                            if isinstance(string_operand, ast.Constant) and isinstance(string_operand.value, str):
+                                if not (
+                                    isinstance(repeat_operand, ast.Constant)
+                                    and isinstance(repeat_operand.value, int)
+                                    and not isinstance(repeat_operand.value, bool)
+                                ):
+                                    max_arg_cost = ComplexityClass.dominant_of(max_arg_cost, ComplexityClass.linear())
+                    if isinstance(child.op, ast.Add):
+                        left_is_string = (
+                            isinstance(child.left, ast.Constant) and isinstance(child.left.value, str)
+                        ) or isinstance(child.left, ast.JoinedStr)
+                        right_is_string = (
+                            isinstance(child.right, ast.Constant) and isinstance(child.right.value, str)
+                        ) or isinstance(child.right, ast.JoinedStr)
+                        if (left_is_string and not isinstance(child.right, ast.Constant)) or (
+                            right_is_string and not isinstance(child.left, ast.Constant)
+                        ):
+                            max_arg_cost = ComplexityClass.dominant_of(max_arg_cost, ComplexityClass.linear())
+
+                if isinstance(child, ast.JoinedStr):
+                    for value in child.values:
+                        if isinstance(value, ast.FormattedValue) and not (
+                            isinstance(value.value, ast.Constant)
+                            and isinstance(value.value.value, (str, int, float, bool))
+                        ):
+                            max_arg_cost = ComplexityClass.dominant_of(max_arg_cost, ComplexityClass.linear())
+
                 if isinstance(child, ast.Call):
                     cname = ""
                     if isinstance(child.func, ast.Name):
@@ -981,7 +1011,13 @@ class CostComposer:
                 )
 
             if has_container_arg:
-                return ComplexityClass.linear(), True, "print() formatting and stream write proportional to container size O(n) (assuming primitive element representation)"
+                arg_work, _, _ = self._evaluate_nested_call_args(call)
+                total_cost = ComplexityClass.dominant_of(ComplexityClass.linear(), arg_work)
+                return total_cost, True, "print() formatting and stream write proportional to container size O(n) (assuming primitive element representation); call arguments evaluated in " + arg_work.big_o
+
+            arg_work, _, _ = self._evaluate_nested_call_args(call)
+            if arg_work > ComplexityClass.constant():
+                return arg_work, True, f"print() call-argument construction evaluated in {arg_work.big_o}; bounded output stream write is O(1)"
             return ComplexityClass.constant(), True, "print() with scalar/constant arguments evaluates in O(1) (assuming bounded output stream write)"
 
         if fname == "len":

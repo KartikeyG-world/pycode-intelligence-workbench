@@ -1,6 +1,13 @@
 import ast
 from typing import Dict, Any, List, Optional, Tuple, Set
 from app.analyzers.complexity_classes import ComplexityClass
+from app.analyzers.function_index import (
+    _extract_parameters,
+    _function_annotations,
+    annotations_evaluated_eagerly,
+    iter_execution_nodes,
+    iter_scope_nodes,
+)
 from app.analyzers.recurrence_solver import RecurrenceRelation, RecurrenceSolver
 
 
@@ -50,15 +57,44 @@ class RecursionAnalyzer:
 
         return results
 
+    @staticmethod
+    def _is_recursive_call(node: ast.AST, func_name: str) -> bool:
+        return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == func_name
+
+    def _is_func_name_shadowed(self, func_node: ast.AST, func_name: str) -> bool:
+        """Returns True if func_name is rebound locally inside func_node's own lexical scope."""
+        if not isinstance(func_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        if func_name in _extract_parameters(func_node.args)["parameters"]:
+            return True
+        global_or_nonlocal: Set[str] = set()
+        bound_names: Set[str] = set()
+        for child in iter_scope_nodes(func_node.body):
+            if isinstance(child, (ast.Global, ast.Nonlocal)):
+                global_or_nonlocal.update(child.names)
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bound_names.add(child.name)
+            elif isinstance(child, (ast.Import, ast.ImportFrom)):
+                for alias in child.names:
+                    bound_names.add(alias.asname or alias.name)
+            else:
+                bound_names.update(self._extract_targets_from_node(child))
+        return func_name in (bound_names - global_or_nonlocal)
+
     def _analyze_function(
         self, func_node: ast.FunctionDef, func_name: str, module_node: Optional[ast.AST] = None
     ) -> Optional[RecurrenceRelation]:
-        # 1. Collect all recursive calls
-        recursive_calls: List[ast.Call] = []
-        for child in ast.walk(func_node):
-            if isinstance(child, ast.Call):
-                if isinstance(child.func, ast.Name) and child.func.id == func_name:
-                    recursive_calls.append(child)
+        if self._is_func_name_shadowed(func_node, func_name):
+            return None
+
+        eager = annotations_evaluated_eagerly(module_node) if isinstance(module_node, ast.Module) else True
+
+        # 1. Collect all recursive calls within this function's own execution scope
+        recursive_calls: List[ast.Call] = [
+            child
+            for child in iter_execution_nodes(func_node.body, scope="function", eager_annotations=eager)
+            if self._is_recursive_call(child, func_name)
+        ]
 
         if not recursive_calls:
             return None
@@ -67,21 +103,25 @@ class RecursionAnalyzer:
         total_call_sites = len(recursive_calls)
 
         # 2. Calculate worst-case branching factor along any single execution path
-        worst_case_branches = self._calculate_worst_case_branches(func_node.body, func_name)
+        worst_case_branches = self._calculate_worst_case_branches(
+            func_node.body, func_name, eager_annotations=eager
+        )
         if worst_case_branches == 0:
             worst_case_branches = total_call_sites
 
         # 3. Check for memoization (e.g. @cache, @lru_cache, or memo[key] dictionary usage)
         has_memoization, state_space, is_bounded_cache = self._detect_memoization(
-            func_node, param_names, worst_case_branches
+            func_node, param_names, worst_case_branches, eager_annotations=eager
         )
 
         # 4. Check if any recursive call is enclosed inside a loop (e.g. for i in range(n): f(n-1))
-        in_loop, loop_bound = self._check_recursion_in_loop(func_node, func_name)
+        in_loop, loop_bound = self._check_recursion_in_loop(
+            func_node, func_name, eager_annotations=eager
+        )
 
         # 5. Analyze argument transformations across recursive calls
         reduction_type, step_size = self._analyze_argument_transformations(
-            func_node, recursive_calls, param_names, worst_case_branches
+            func_node, recursive_calls, param_names, worst_case_branches, eager_annotations=eager
         )
 
         if in_loop:
@@ -89,7 +129,9 @@ class RecursionAnalyzer:
 
         # 6. Check for leaf output materialization and full output retention
         # e.g. result.append(list(current)) -> leaf output work O(n), retains all outputs
-        leaf_output_work, retains_all = self._inspect_leaf_and_output(func_node, param_names)
+        leaf_output_work, retains_all = self._inspect_leaf_and_output(
+            func_node, param_names, eager_annotations=eager
+        )
 
         # 7. Check local non-recursive work per frame (e.g. slicing, loop, etc.)
         local_work = self._inspect_local_work(func_node)
@@ -99,7 +141,7 @@ class RecursionAnalyzer:
 
         # 9. Check cache payload semantics (shared vs unique argument/return allocations)
         has_shared_arg, has_unique_arg, has_shared_ret, has_fresh_ret, has_cross_role_alias, arg_payload, ret_payload = (
-            self._inspect_cache_payload_semantics(func_node, param_names, func_name)
+            self._inspect_cache_payload_semantics(func_node, param_names, func_name, eager_annotations=eager)
         )
 
         # Canonical input size variable
@@ -143,22 +185,32 @@ class RecursionAnalyzer:
 
         return rel
 
-    def _calculate_worst_case_branches(self, stmts: List[ast.stmt], func_name: str) -> int:
+    def _calculate_worst_case_branches(
+        self, stmts: List[ast.stmt], func_name: str, eager_annotations: bool = True
+    ) -> int:
         """Computes the maximum number of recursive calls that execute along any single control-flow path."""
         calls_on_path = 0
 
         for stmt in stmts:
             if isinstance(stmt, ast.If):
                 # Count calls in the test condition (always evaluated)
-                test_calls = self._count_calls_in_expr(stmt.test, func_name)
+                test_calls = self._count_calls_in_expr(stmt.test, func_name, eager_annotations=eager_annotations)
                 # Either body executes OR orelse executes
-                body_calls = self._calculate_worst_case_branches(stmt.body, func_name)
-                orelse_calls = self._calculate_worst_case_branches(stmt.orelse, func_name) if stmt.orelse else 0
+                body_calls = self._calculate_worst_case_branches(
+                    stmt.body, func_name, eager_annotations=eager_annotations
+                )
+                orelse_calls = (
+                    self._calculate_worst_case_branches(stmt.orelse, func_name, eager_annotations=eager_annotations)
+                    if stmt.orelse
+                    else 0
+                )
                 calls_on_path += test_calls + max(body_calls, orelse_calls)
 
             elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
                 # If a loop has a recursive call, it will execute repeatedly per frame
-                loop_calls = self._calculate_worst_case_branches(stmt.body, func_name)
+                loop_calls = self._calculate_worst_case_branches(
+                    stmt.body, func_name, eager_annotations=eager_annotations
+                )
                 if loop_calls > 0:
                     # Enclosed in loop, will be handled by in_loop flag
                     calls_on_path += loop_calls
@@ -166,29 +218,62 @@ class RecursionAnalyzer:
                     calls_on_path += 0
 
             elif isinstance(stmt, (ast.Assign, ast.AugAssign)):
-                calls_on_path += self._count_calls_in_expr(stmt.value, func_name)
+                calls_on_path += self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
+
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                calls_on_path += self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
 
             elif isinstance(stmt, ast.Expr):
-                calls_on_path += self._count_calls_in_expr(stmt.value, func_name)
+                calls_on_path += self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
 
             elif isinstance(stmt, ast.Return):
                 if stmt.value:
-                    calls_on_path += self._count_calls_in_expr(stmt.value, func_name)
+                    calls_on_path += self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
+
+            elif isinstance(stmt, ast.ClassDef):
+                header_exprs = list(stmt.decorator_list) + list(stmt.bases) + [kw.value for kw in stmt.keywords]
+                calls_on_path += sum(
+                    self._count_calls_in_expr(expr, func_name, eager_annotations=eager_annotations)
+                    for expr in header_exprs
+                )
+                calls_on_path += self._calculate_worst_case_branches(
+                    stmt.body, func_name, eager_annotations=eager_annotations
+                )
+
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                def_exprs = (
+                    list(stmt.decorator_list)
+                    + list(stmt.args.defaults)
+                    + [d for d in stmt.args.kw_defaults if d is not None]
+                )
+                if eager_annotations:
+                    def_exprs += _function_annotations(stmt)
+                calls_on_path += sum(
+                    self._count_calls_in_expr(expr, func_name, eager_annotations=eager_annotations)
+                    for expr in def_exprs
+                )
 
         return calls_on_path
 
-    def _count_calls_in_expr(self, node: ast.AST, func_name: str) -> int:
+    def _count_calls_in_expr(self, node: ast.AST, func_name: str, eager_annotations: bool = True) -> int:
         count = 0
-        for child in ast.walk(node):
-            if isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id == func_name:
+        for child in iter_execution_nodes([node], scope="function", eager_annotations=eager_annotations):
+            if self._is_recursive_call(child, func_name):
                 count += 1
         return count
 
-    def _check_recursion_in_loop(self, func_node: ast.AST, func_name: str) -> Tuple[bool, Optional[str]]:
-        for node in ast.walk(func_node):
+    def _check_recursion_in_loop(
+        self, func_node: ast.AST, func_name: str, eager_annotations: bool = True
+    ) -> Tuple[bool, Optional[str]]:
+        roots = (
+            list(func_node.body)
+            if isinstance(func_node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module))
+            else [func_node]
+        )
+        for node in iter_execution_nodes(roots, scope="function", eager_annotations=eager_annotations):
             if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-                for child in ast.walk(node):
-                    if isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id == func_name:
+                for child in iter_execution_nodes([node], scope="function", eager_annotations=eager_annotations):
+                    if self._is_recursive_call(child, func_name):
                         # Extract loop bound
                         bound = "n"
                         if isinstance(node, (ast.For, ast.AsyncFor)) and isinstance(node.iter, ast.Call):
@@ -198,7 +283,11 @@ class RecursionAnalyzer:
         return False, None
 
     def _detect_memoization(
-        self, func_node: ast.FunctionDef, param_names: List[str], worst_case_branches: int = 1
+        self,
+        func_node: ast.FunctionDef,
+        param_names: List[str],
+        worst_case_branches: int = 1,
+        eager_annotations: bool = True,
     ) -> Tuple[bool, Optional[str], bool]:
         # Check decorators: @cache, @lru_cache
         for dec in func_node.decorator_list:
@@ -246,8 +335,8 @@ class RecursionAnalyzer:
                         state = f"Θ({p2})"
                     else:
                         rec_calls = [
-                            n for n in ast.walk(func_node)
-                            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == func_node.name
+                            n for n in iter_execution_nodes(func_node.body, scope="function", eager_annotations=eager_annotations)
+                            if self._is_recursive_call(n, func_node.name)
                         ]
                         p1_modified = False
                         p2_modified = False
@@ -294,7 +383,7 @@ class RecursionAnalyzer:
         has_dict_store = False
         has_key_tuple = False
 
-        for node in ast.walk(func_node):
+        for node in iter_execution_nodes(func_node.body, scope="function", eager_annotations=eager_annotations):
             if isinstance(node, ast.Subscript):
                 if isinstance(node.value, ast.Name) and any(kw in node.value.id.lower() for kw in ("memo", "cache", "dp")):
                     has_dict_lookup = True
@@ -314,7 +403,12 @@ class RecursionAnalyzer:
         return False, None, False
 
     def _analyze_argument_transformations(
-        self, func_node: ast.FunctionDef, recursive_calls: List[ast.Call], param_names: List[str], worst_case_branches: int = 1
+        self,
+        func_node: ast.FunctionDef,
+        recursive_calls: List[ast.Call],
+        param_names: List[str],
+        worst_case_branches: int = 1,
+        eager_annotations: bool = True,
     ) -> Tuple[str, float]:
         is_halving = False
         is_subtraction = False
@@ -323,7 +417,7 @@ class RecursionAnalyzer:
 
         # Detect local variables assigned from halving expressions (e.g. mid = (low + high) // 2)
         halving_vars: Set[str] = set()
-        for node in ast.walk(func_node):
+        for node in iter_execution_nodes(func_node.body, scope="function", eager_annotations=eager_annotations):
             if isinstance(node, ast.Assign):
                 if isinstance(node.value, ast.BinOp) and isinstance(node.value.op, (ast.FloorDiv, ast.Div, ast.RShift)):
                     for t in node.targets:
@@ -395,13 +489,13 @@ class RecursionAnalyzer:
         return "linear_decrement", 1.0
 
     def _inspect_leaf_and_output(
-        self, func_node: ast.FunctionDef, param_names: List[str]
+        self, func_node: ast.FunctionDef, param_names: List[str], eager_annotations: bool = True
     ) -> Tuple[Optional[ComplexityClass], bool]:
         """Detects if base case or body copies/materializes output items (e.g. list(current))."""
         has_list_copy = False
         retains_all = False
 
-        for node in ast.walk(func_node):
+        for node in iter_execution_nodes(func_node.body, scope="function", eager_annotations=eager_annotations):
             if isinstance(node, ast.Call):
                 # Check list(current) or copy.copy(current)
                 if isinstance(node.func, ast.Name) and node.func.id == "list":
@@ -448,6 +542,7 @@ class RecursionAnalyzer:
         shadowed_builtins, valid_sys, valid_sys_streams, is_redirected, is_uncertain = (
             self._collect_shadowed_builtins_and_sys(func_node, module_node)
         )
+        eager = annotations_evaluated_eagerly(module_node) if isinstance(module_node, ast.Module) else True
 
         for stmt in func_node.body:
             # 1. Explicit deletion: del x, y
@@ -512,7 +607,7 @@ class RecursionAnalyzer:
                         escaped_allocs.update(var_to_allocs[name])
 
             # 5. Method and external calls: container appends or unknown function invocations
-            for child in ast.walk(stmt):
+            for child in iter_execution_nodes([stmt], scope="function", eager_annotations=eager):
                 if isinstance(child, ast.Call):
                     if isinstance(child.func, ast.Attribute) and child.func.attr in ("append", "extend", "insert", "add", "update"):
                         for a in child.args:
@@ -585,7 +680,7 @@ class RecursionAnalyzer:
                                     escaped_allocs.update(var_to_allocs[sub.id])
 
         # 6. Check all return and yield statements across branches for returned allocations (which escape into caller/cache)
-        for node in ast.walk(func_node):
+        for node in iter_execution_nodes(func_node.body, scope="function", eager_annotations=eager):
             if isinstance(node, ast.Return) and node.value:
                 alloc_info = self._evaluate_allocation_node(node.value, func_name=func_name)
                 if alloc_info:
@@ -980,7 +1075,11 @@ class RecursionAnalyzer:
         return None
 
     def _inspect_cache_payload_semantics(
-        self, func_node: ast.FunctionDef, param_names: List[str], func_name: str
+        self,
+        func_node: ast.FunctionDef,
+        param_names: List[str],
+        func_name: str,
+        eager_annotations: bool = True,
     ) -> Tuple[bool, bool, bool, bool, bool, Optional[ComplexityClass], Optional[ComplexityClass]]:
         """Inspects whether a memoized/cached function exhibits:
         - has_shared_argument: argument payload passed unmodified across recursive calls.
@@ -1000,7 +1099,7 @@ class RecursionAnalyzer:
         }
 
         rec_calls = [
-            n for n in ast.walk(func_node)
+            n for n in iter_execution_nodes(func_node.body, scope="function", eager_annotations=eager_annotations)
             if isinstance(n, ast.Call) and (
                 (isinstance(n.func, ast.Name) and n.func.id == func_name)
                 or (isinstance(n.func, ast.Attribute) and n.func.attr == func_name)
@@ -1097,7 +1196,7 @@ class RecursionAnalyzer:
 
             return False, set(), False, None
 
-        for stmt in ast.walk(func_node):
+        for stmt in iter_execution_nodes(func_node.body, scope="function", eager_annotations=eager_annotations):
             if isinstance(stmt, ast.Assign):
                 targets = stmt.targets
                 val = stmt.value
@@ -1160,7 +1259,7 @@ class RecursionAnalyzer:
         return_payload_class: Optional[ComplexityClass] = None
         ret_shared_allocs: Set[str] = set()
 
-        for node in ast.walk(func_node):
+        for node in iter_execution_nodes(func_node.body, scope="function", eager_annotations=eager_annotations):
             if isinstance(node, ast.Return) and node.value:
                 val = node.value
                 if isinstance(val, ast.Call) and (

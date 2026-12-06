@@ -857,3 +857,67 @@ def read_unknown(obj):
     assert unknown_fn.call_sites[0].is_resolved is False
     assert unknown_fn.call_sites[0].unresolved_reason == "ambiguous_property:value"
 
+
+def test_property_getter_inheritance_self_assignment_and_unresolved(analyzer, parser):
+    """Property getter resolution walks class inheritance, tracks self and local
+    receiver assignments, and records unresolved call sites when a known receiver
+    has no matching property (issue #118).
+    """
+    code = """
+class Base:
+    @property
+    def value(self):
+        return 100
+
+class Child(Base):
+    def get_self_value(self):
+        return self.value
+
+class Other:
+    pass
+
+def read_inherited(obj: Child):
+    return obj.value
+
+def read_assigned():
+    local_child = Child()
+    return local_child.value
+
+def read_annotated_assign(raw):
+    local_child: Child = raw
+    return local_child.value
+
+def read_other(obj: Other):
+    return obj.value
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["read_inherited"]["time_complexity"] == "O(1)"
+    assert fa["read_annotated_assign"]["time_complexity"] == "O(1)"
+
+    index, _graph = _build_index_and_graph(code)
+
+    inherited_fn = _function_info(index, "read_inherited")
+    assert len(inherited_fn.call_sites) == 1
+    assert inherited_fn.call_sites[0].is_resolved is True
+    assert "Base.value" in inherited_fn.call_sites[0].callee_id
+
+    self_fn = _function_info(index, "get_self_value")
+    assert len(self_fn.call_sites) == 1
+    assert self_fn.call_sites[0].is_resolved is True
+    assert "Base.value" in self_fn.call_sites[0].callee_id
+
+    assigned_fn = _function_info(index, "read_assigned")
+    assert any(
+        cs.is_resolved and cs.callee_id and "Base.value" in cs.callee_id
+        for cs in assigned_fn.call_sites
+    )
+
+    other_fn = _function_info(index, "read_other")
+    assert len(other_fn.call_sites) == 1
+    assert other_fn.call_sites[0].is_resolved is False
+    assert other_fn.call_sites[0].unresolved_reason == "unresolved_property:Other.value"
+
+

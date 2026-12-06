@@ -116,8 +116,46 @@ class CallGraph:
         self.sccs: List[List[str]] = []
         self.recursion_components: List[RecursionComponent] = []
         self.func_to_scc: Dict[str, int] = {}
+        self.class_bases: Dict[str, List[str]] = self._collect_class_bases()
         self._build_graph()
         self._compute_sccs()
+
+    def _collect_class_bases(self) -> Dict[str, List[str]]:
+        bases_map: Dict[str, List[str]] = {}
+        roots: List[ast.AST] = list(self.index.module_statements)
+        for fid, finfo in self.index.functions.items():
+            if fid != "<module>" and finfo.node is not None:
+                roots.append(finfo.node)
+        for root in roots:
+            for node in ast.walk(root):
+                if isinstance(node, ast.ClassDef):
+                    base_names: List[str] = []
+                    for b in node.bases:
+                        if isinstance(b, ast.Name):
+                            base_names.append(b.id)
+                        elif isinstance(b, ast.Attribute):
+                            base_names.append(b.attr)
+                    if base_names:
+                        bases_map.setdefault(node.name, [])
+                        for bn in base_names:
+                            if bn not in bases_map[node.name]:
+                                bases_map[node.name].append(bn)
+        return bases_map
+
+    def _class_hierarchy(self, class_name: str) -> List[str]:
+        order: List[str] = []
+        visited: Set[str] = set()
+        queue: List[str] = [class_name]
+        while queue:
+            cur = queue.pop(0)
+            if cur in visited:
+                continue
+            visited.add(cur)
+            order.append(cur)
+            for base in self.class_bases.get(cur, []):
+                if base not in visited:
+                    queue.append(base)
+        return order
 
     def _build_graph(self):
         """Extracts call sites from each function (and module) body and links resolved edges."""
@@ -334,12 +372,38 @@ class CallGraph:
                         recv_class = _infer_receiver_class(node.value)
                         matched: List[Tuple[str, FunctionInfo]] = []
                         if recv_class:
-                            matched = [
-                                (fid, finfo)
-                                for fid, finfo in candidates
-                                if finfo.qualified_name == f"{recv_class}.{prop_name}"
-                                or finfo.qualified_name.endswith(f".{recv_class}.{prop_name}")
-                            ]
+                            for anc in self.outer._class_hierarchy(recv_class):
+                                anc_matches = [
+                                    (fid, finfo)
+                                    for fid, finfo in candidates
+                                    if finfo.qualified_name == f"{anc}.{prop_name}"
+                                    or finfo.qualified_name.endswith(f".{anc}.{prop_name}")
+                                ]
+                                if anc_matches:
+                                    matched = anc_matches
+                                    break
+                            if not matched:
+                                is_in_loop = len(loop_stack) > 0
+                                loop_depth = len(loop_stack)
+                                site = CallSite(
+                                    caller_id=caller_id,
+                                    callee_id=None,
+                                    callee_name=prop_name,
+                                    lineno=node.lineno,
+                                    col_offset=node.col_offset,
+                                    is_in_loop=is_in_loop,
+                                    loop_depth=loop_depth,
+                                    enclosing_loop_id=f"loop@{loop_stack[-1].lineno}" if loop_stack else None,
+                                    arg_descriptions=[],
+                                    arg_classifications=[],
+                                    is_resolved=False,
+                                    unresolved_reason=f"unresolved_property:{recv_class}.{prop_name}",
+                                    call_node=None,
+                                    is_builtin=False,
+                                )
+                                self.outer.call_sites.append(site)
+                                self.outer.unresolved_calls.append(site)
+                                self.outer.index.functions[caller_id].call_sites.append(site)
                         elif len(candidates) == 1:
                             matched = candidates
                         else:

@@ -1,6 +1,12 @@
 import ast
 from typing import Dict, Any, List, Optional, Tuple, Set
 from app.analyzers.complexity_classes import ComplexityClass
+from app.analyzers.function_index import (
+    _function_annotations,
+    _immediately_invoked_lambdas,
+    annotations_evaluated_eagerly,
+    iter_execution_nodes,
+)
 from app.analyzers.recurrence_solver import RecurrenceRelation, RecurrenceSolver
 
 
@@ -53,12 +59,14 @@ class RecursionAnalyzer:
     def _analyze_function(
         self, func_node: ast.FunctionDef, func_name: str, module_node: Optional[ast.AST] = None
     ) -> Optional[RecurrenceRelation]:
-        # 1. Collect all recursive calls
-        recursive_calls: List[ast.Call] = []
-        for child in ast.walk(func_node):
-            if isinstance(child, ast.Call):
-                if isinstance(child.func, ast.Name) and child.func.id == func_name:
-                    recursive_calls.append(child)
+        eager = annotations_evaluated_eagerly(module_node) if isinstance(module_node, ast.Module) else True
+
+        # 1. Collect all recursive calls in this function's own execution scope
+        recursive_calls: List[ast.Call] = [
+            child
+            for child in iter_execution_nodes(func_node.body, scope="function", eager_annotations=eager)
+            if isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id == func_name
+        ]
 
         if not recursive_calls:
             return None
@@ -67,9 +75,13 @@ class RecursionAnalyzer:
         total_call_sites = len(recursive_calls)
 
         # 2. Calculate worst-case branching factor along any single execution path
-        worst_case_branches = self._calculate_worst_case_branches(func_node.body, func_name)
+        worst_case_branches = self._calculate_worst_case_branches(
+            func_node.body, func_name, eager_annotations=eager
+        )
+        has_unmodeled_branch_fallback = False
         if worst_case_branches == 0:
             worst_case_branches = total_call_sites
+            has_unmodeled_branch_fallback = True
 
         # 3. Check for memoization (e.g. @cache, @lru_cache, or memo[key] dictionary usage)
         has_memoization, state_space, is_bounded_cache = self._detect_memoization(
@@ -86,6 +98,8 @@ class RecursionAnalyzer:
 
         if in_loop:
             reduction_type = "in_loop"
+        elif has_unmodeled_branch_fallback:
+            reduction_type = "unknown"
 
         # 6. Check for leaf output materialization and full output retention
         # e.g. result.append(list(current)) -> leaf output work O(n), retains all outputs
@@ -143,46 +157,286 @@ class RecursionAnalyzer:
 
         return rel
 
-    def _calculate_worst_case_branches(self, stmts: List[ast.stmt], func_name: str) -> int:
+    @staticmethod
+    def _max_opt(a: Optional[int], b: Optional[int]) -> Optional[int]:
+        if a is None:
+            return b
+        if b is None:
+            return a
+        return max(a, b)
+
+    @staticmethod
+    def _is_irrefutable_match_pattern(pattern: ast.AST) -> bool:
+        """Return whether a PEP 634 match pattern is statically irrefutable (wildcard/capture)."""
+        if hasattr(ast, "MatchAs") and isinstance(pattern, ast.MatchAs):
+            return pattern.pattern is None or RecursionAnalyzer._is_irrefutable_match_pattern(pattern.pattern)
+        if hasattr(ast, "MatchOr") and isinstance(pattern, ast.MatchOr):
+            return any(RecursionAnalyzer._is_irrefutable_match_pattern(p) for p in pattern.patterns)
+        return False
+
+    def _calculate_worst_case_branches(
+        self, stmts: List[ast.stmt], func_name: str, eager_annotations: bool = True
+    ) -> int:
         """Computes the maximum number of recursive calls that execute along any single control-flow path."""
-        calls_on_path = 0
+        terminated, fallthrough = self._analyze_path_calls(
+            stmts, func_name, eager_annotations=eager_annotations
+        )
+        return self._max_opt(terminated, fallthrough) or 0
+
+    def _analyze_path_calls(
+        self, stmts: List[ast.stmt], func_name: str, eager_annotations: bool = True
+    ) -> Tuple[Optional[int], Optional[int]]:
+        """Returns (max_terminated_calls, max_fallthrough_calls) over feasible paths through stmts."""
+        terminated: Optional[int] = None
+        fallthrough: Optional[int] = 0
+        try_star_cls = getattr(ast, "TryStar", None)
 
         for stmt in stmts:
+            if fallthrough is None:
+                break
+
+            stmt_term: Optional[int] = None
+            stmt_fall: Optional[int] = 0
+
             if isinstance(stmt, ast.If):
-                # Count calls in the test condition (always evaluated)
-                test_calls = self._count_calls_in_expr(stmt.test, func_name)
-                # Either body executes OR orelse executes
-                body_calls = self._calculate_worst_case_branches(stmt.body, func_name)
-                orelse_calls = self._calculate_worst_case_branches(stmt.orelse, func_name) if stmt.orelse else 0
-                calls_on_path += test_calls + max(body_calls, orelse_calls)
+                test_calls = self._count_calls_in_expr(stmt.test, func_name, eager_annotations=eager_annotations)
+                b_term, b_fall = self._analyze_path_calls(stmt.body, func_name, eager_annotations=eager_annotations)
+                if stmt.orelse:
+                    e_term, e_fall = self._analyze_path_calls(stmt.orelse, func_name, eager_annotations=eager_annotations)
+                else:
+                    e_term, e_fall = None, 0
+                raw_term = self._max_opt(b_term, e_term)
+                raw_fall = self._max_opt(b_fall, e_fall)
+                stmt_term = (test_calls + raw_term) if raw_term is not None else None
+                stmt_fall = (test_calls + raw_fall) if raw_fall is not None else None
+
+            elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                subj_calls = self._count_calls_in_expr(stmt.subject, func_name, eager_annotations=eager_annotations)
+                match_term: Optional[int] = None
+                match_fall: Optional[int] = None
+                accumulated_guard_calls = 0
+                is_exhaustive = False
+
+                for case in stmt.cases:
+                    guard_calls = (
+                        self._count_calls_in_expr(case.guard, func_name, eager_annotations=eager_annotations)
+                        if case.guard is not None
+                        else 0
+                    )
+                    c_term, c_fall = self._analyze_path_calls(
+                        case.body, func_name, eager_annotations=eager_annotations
+                    )
+                    case_prefix = accumulated_guard_calls + guard_calls
+                    if c_term is not None:
+                        match_term = self._max_opt(match_term, case_prefix + c_term)
+                    if c_fall is not None:
+                        match_fall = self._max_opt(match_fall, case_prefix + c_fall)
+
+                    accumulated_guard_calls += guard_calls
+                    if self._is_irrefutable_match_pattern(case.pattern) and case.guard is None:
+                        is_exhaustive = True
+                        break
+
+                if not is_exhaustive:
+                    match_fall = self._max_opt(match_fall, accumulated_guard_calls)
+
+                stmt_term = (subj_calls + match_term) if match_term is not None else None
+                stmt_fall = (subj_calls + match_fall) if match_fall is not None else None
+
+            elif isinstance(stmt, ast.Try) or (try_star_cls is not None and isinstance(stmt, try_star_cls)):
+                b_term, b_fall = self._analyze_path_calls(stmt.body, func_name, eager_annotations=eager_annotations)
+                if stmt.orelse and b_fall is not None:
+                    e_term, e_fall = self._analyze_path_calls(stmt.orelse, func_name, eager_annotations=eager_annotations)
+                    norm_term = self._max_opt(b_term, (b_fall + e_term) if e_term is not None else None)
+                    norm_fall = (b_fall + e_fall) if e_fall is not None else None
+                else:
+                    norm_term, norm_fall = b_term, b_fall
+
+                exc_term: Optional[int] = None
+                exc_fall: Optional[int] = None
+                if stmt.handlers:
+                    body_max = self._max_opt(b_term, b_fall) or 0
+                    if try_star_cls is not None and isinstance(stmt, try_star_cls):
+                        # In except*, multiple handlers can execute sequentially for one ExceptionGroup.
+                        star_calls = 0
+                        any_handler_raises = False
+                        for h in stmt.handlers:
+                            type_calls = (
+                                self._count_calls_in_expr(h.type, func_name, eager_annotations=eager_annotations)
+                                if h.type is not None
+                                else 0
+                            )
+                            h_term, h_fall = self._analyze_path_calls(
+                                h.body, func_name, eager_annotations=eager_annotations
+                            )
+                            if h_term is not None:
+                                any_handler_raises = True
+                            star_calls += type_calls + (self._max_opt(h_term, h_fall) or 0)
+                        exc_fall = body_max + star_calls
+                        if any_handler_raises:
+                            exc_term = body_max + star_calls
+                    else:
+                        # In try/except, at most one except handler executes.
+                        for h in stmt.handlers:
+                            type_calls = (
+                                self._count_calls_in_expr(h.type, func_name, eager_annotations=eager_annotations)
+                                if h.type is not None
+                                else 0
+                            )
+                            h_term, h_fall = self._analyze_path_calls(
+                                h.body, func_name, eager_annotations=eager_annotations
+                            )
+                            if h_term is not None:
+                                exc_term = self._max_opt(exc_term, body_max + type_calls + h_term)
+                            if h_fall is not None:
+                                exc_fall = self._max_opt(exc_fall, body_max + type_calls + h_fall)
+
+                pre_term = self._max_opt(norm_term, exc_term)
+                pre_fall = self._max_opt(norm_fall, exc_fall)
+
+                if stmt.finalbody:
+                    f_term, f_fall = self._analyze_path_calls(
+                        stmt.finalbody, func_name, eager_annotations=eager_annotations
+                    )
+                    fin_max = self._max_opt(f_term, f_fall) or 0
+                    stmt_term = (pre_term + fin_max) if pre_term is not None else None
+                    if pre_fall is not None:
+                        if f_term is not None:
+                            stmt_term = self._max_opt(stmt_term, pre_fall + f_term)
+                        stmt_fall = (pre_fall + f_fall) if f_fall is not None else None
+                    else:
+                        stmt_fall = None
+                else:
+                    stmt_term, stmt_fall = pre_term, pre_fall
 
             elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
-                # If a loop has a recursive call, it will execute repeatedly per frame
-                loop_calls = self._calculate_worst_case_branches(stmt.body, func_name)
-                if loop_calls > 0:
-                    # Enclosed in loop, will be handled by in_loop flag
-                    calls_on_path += loop_calls
+                prefix = (
+                    self._count_calls_in_expr(stmt.test, func_name, eager_annotations=eager_annotations)
+                    if isinstance(stmt, ast.While)
+                    else self._count_calls_in_expr(stmt.iter, func_name, eager_annotations=eager_annotations)
+                )
+                b_term, b_fall = self._analyze_path_calls(stmt.body, func_name, eager_annotations=eager_annotations)
+                loop_fall_calls = b_fall if b_fall is not None else 0
+                if stmt.orelse:
+                    e_term, e_fall = self._analyze_path_calls(stmt.orelse, func_name, eager_annotations=eager_annotations)
                 else:
-                    calls_on_path += 0
+                    e_term, e_fall = None, 0
 
-            elif isinstance(stmt, (ast.Assign, ast.AugAssign)):
-                calls_on_path += self._count_calls_in_expr(stmt.value, func_name)
+                stmt_term = self._max_opt(
+                    (prefix + b_term) if b_term is not None else None,
+                    (prefix + loop_fall_calls + e_term) if e_term is not None else None,
+                )
+                stmt_fall = (prefix + loop_fall_calls + e_fall) if e_fall is not None else None
 
-            elif isinstance(stmt, ast.Expr):
-                calls_on_path += self._count_calls_in_expr(stmt.value, func_name)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                ctx_calls = sum(
+                    self._count_calls_in_expr(item.context_expr, func_name, eager_annotations=eager_annotations)
+                    for item in stmt.items
+                )
+                b_term, b_fall = self._analyze_path_calls(stmt.body, func_name, eager_annotations=eager_annotations)
+                stmt_term = (ctx_calls + b_term) if b_term is not None else None
+                stmt_fall = (ctx_calls + b_fall) if b_fall is not None else None
 
             elif isinstance(stmt, ast.Return):
-                if stmt.value:
-                    calls_on_path += self._count_calls_in_expr(stmt.value, func_name)
+                calls = (
+                    self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
+                    if stmt.value is not None
+                    else 0
+                )
+                stmt_term, stmt_fall = calls, None
 
-        return calls_on_path
+            elif isinstance(stmt, ast.Raise):
+                calls = (
+                    self._count_calls_in_expr(stmt.exc, func_name, eager_annotations=eager_annotations)
+                    if stmt.exc is not None
+                    else 0
+                ) + (
+                    self._count_calls_in_expr(stmt.cause, func_name, eager_annotations=eager_annotations)
+                    if stmt.cause is not None
+                    else 0
+                )
+                stmt_term, stmt_fall = calls, None
 
-    def _count_calls_in_expr(self, node: ast.AST, func_name: str) -> int:
-        count = 0
-        for child in ast.walk(node):
-            if isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id == func_name:
-                count += 1
-        return count
+            elif isinstance(stmt, (ast.Assign, ast.AugAssign)):
+                stmt_fall = self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
+
+            elif isinstance(stmt, ast.AnnAssign):
+                if stmt.value is not None:
+                    stmt_fall = self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
+
+            elif isinstance(stmt, ast.Expr):
+                stmt_fall = self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
+
+            elif isinstance(stmt, ast.Assert):
+                stmt_fall = self._count_calls_in_expr(stmt.test, func_name, eager_annotations=eager_annotations) + (
+                    self._count_calls_in_expr(stmt.msg, func_name, eager_annotations=eager_annotations)
+                    if stmt.msg is not None
+                    else 0
+                )
+
+            elif isinstance(stmt, ast.Delete):
+                stmt_fall = sum(
+                    self._count_calls_in_expr(t, func_name, eager_annotations=eager_annotations) for t in stmt.targets
+                )
+
+            elif isinstance(stmt, ast.ClassDef):
+                header_exprs = list(stmt.decorator_list) + list(stmt.bases) + [kw.value for kw in stmt.keywords]
+                header_calls = sum(
+                    self._count_calls_in_expr(expr, func_name, eager_annotations=eager_annotations)
+                    for expr in header_exprs
+                )
+                b_term, b_fall = self._analyze_path_calls(stmt.body, func_name, eager_annotations=eager_annotations)
+                stmt_term = (header_calls + b_term) if b_term is not None else None
+                stmt_fall = (header_calls + b_fall) if b_fall is not None else None
+
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                def_exprs = (
+                    list(stmt.decorator_list)
+                    + list(stmt.args.defaults)
+                    + [d for d in stmt.args.kw_defaults if d is not None]
+                )
+                if eager_annotations:
+                    def_exprs += _function_annotations(stmt)
+                stmt_fall = sum(
+                    self._count_calls_in_expr(expr, func_name, eager_annotations=eager_annotations)
+                    for expr in def_exprs
+                )
+
+            if stmt_term is not None:
+                terminated = self._max_opt(terminated, fallthrough + stmt_term)
+            if stmt_fall is not None:
+                fallthrough = fallthrough + stmt_fall
+            else:
+                fallthrough = None
+
+        return terminated, fallthrough
+
+    def _count_calls_in_expr(self, node: ast.AST, func_name: str, eager_annotations: bool = True) -> int:
+        if isinstance(node, ast.IfExp):
+            return self._count_calls_in_expr(node.test, func_name, eager_annotations=eager_annotations) + max(
+                self._count_calls_in_expr(node.body, func_name, eager_annotations=eager_annotations),
+                self._count_calls_in_expr(node.orelse, func_name, eager_annotations=eager_annotations),
+            )
+        if isinstance(node, ast.Lambda):
+            return sum(
+                self._count_calls_in_expr(d, func_name, eager_annotations=eager_annotations)
+                for d in list(node.args.defaults) + [kd for kd in node.args.kw_defaults if kd is not None]
+            )
+        if isinstance(node, ast.Call):
+            total = 1 if (isinstance(node.func, ast.Name) and node.func.id == func_name) else 0
+            total += self._count_calls_in_expr(node.func, func_name, eager_annotations=eager_annotations)
+            total += sum(self._count_calls_in_expr(a, func_name, eager_annotations=eager_annotations) for a in node.args)
+            total += sum(
+                self._count_calls_in_expr(kw.value, func_name, eager_annotations=eager_annotations)
+                for kw in node.keywords
+            )
+            for lam in _immediately_invoked_lambdas(node):
+                total += self._count_calls_in_expr(lam.body, func_name, eager_annotations=eager_annotations)
+            return total
+        return sum(
+            self._count_calls_in_expr(child, func_name, eager_annotations=eager_annotations)
+            for child in ast.iter_child_nodes(node)
+        )
 
     def _check_recursion_in_loop(self, func_node: ast.AST, func_name: str) -> Tuple[bool, Optional[str]]:
         for node in ast.walk(func_node):

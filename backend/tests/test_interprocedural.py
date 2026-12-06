@@ -814,3 +814,46 @@ def fn(x: int, /, *args: str, k: float, **kwargs: bool) -> None:
         "k": "float",
         "kwargs": "bool",
     }
+
+
+def test_property_getter_uses_receiver_context_and_marks_ambiguous(analyzer, parser):
+    """Property getter resolution narrows candidates using receiver type annotations
+    and marks untyped multi-class property reads as ambiguous (issue #118).
+    """
+    code = """
+class Expensive:
+    @property
+    def value(self):
+        total = 0
+        for item in self.items:
+            total += item
+        return total
+
+class Cheap:
+    @property
+    def value(self):
+        return 1
+
+def read_cheap(obj: Cheap):
+    return obj.value
+
+def read_unknown(obj):
+    return obj.value
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["read_cheap"]["time_complexity"] == "O(1)"
+
+    index, graph = _build_index_and_graph(code)
+    cheap_fn = _function_info(index, "read_cheap")
+    assert len(cheap_fn.call_sites) == 1
+    assert cheap_fn.call_sites[0].is_resolved is True
+    assert "Cheap" in cheap_fn.call_sites[0].callee_id
+
+    unknown_fn = _function_info(index, "read_unknown")
+    assert len(unknown_fn.call_sites) == 1
+    assert unknown_fn.call_sites[0].is_resolved is False
+    assert unknown_fn.call_sites[0].unresolved_reason == "ambiguous_property:value"
+

@@ -149,6 +149,23 @@ class CallGraph:
 
         caller_info = self.index.functions.get(caller_id)
         caller_params = set(caller_info.parameters) if caller_info else set()
+        receiver_types: Dict[str, str] = dict(caller_info.param_annotations) if caller_info else {}
+        if caller_info and caller_info.parent_scope_id and caller_info.parent_scope_id.startswith("class:"):
+            own_class = caller_info.parent_scope_id.split("class:", 1)[1].rsplit("@", 1)[0]
+            receiver_types.setdefault("self", own_class)
+            receiver_types.setdefault("cls", own_class)
+
+        def _infer_receiver_class(expr: ast.AST) -> Optional[str]:
+            if isinstance(expr, ast.Name):
+                ann = receiver_types.get(expr.id)
+                if ann:
+                    return ann.split(".")[-1].strip()
+            elif isinstance(expr, ast.Call):
+                if isinstance(expr.func, ast.Name):
+                    return expr.func.id
+                if isinstance(expr.func, ast.Attribute):
+                    return expr.func.attr
+            return None
 
         class ScopeCallVisitor(ast.NodeVisitor):
             def __init__(self, outer: "CallGraph"):
@@ -280,12 +297,26 @@ class CallGraph:
                 if id(node) in immediate_lambdas:
                     self.visit(node.body)
 
+            def visit_Assign(self, node: ast.Assign):
+                inferred = _infer_receiver_class(node.value)
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        if inferred:
+                            receiver_types[target.id] = inferred
+                        else:
+                            receiver_types.pop(target.id, None)
+                self.generic_visit(node)
+
             def visit_AnnAssign(self, node: ast.AnnAssign):
                 self.visit(node.target)
                 # Local variable annotations never run; module- and class-level
                 # ones run unless annotations are postponed.
                 if (caller_id == "<module>" or class_depth[0]) and self.outer.index.eager_annotations:
                     self.visit(node.annotation)
+                if isinstance(node.target, ast.Name):
+                    ann_name = ast.unparse(node.annotation) if hasattr(ast, "unparse") else ""
+                    if ann_name:
+                        receiver_types[node.target.id] = ann_name.split(".")[-1].strip()
                 if node.value is not None:
                     self.visit(node.value)
 
@@ -294,8 +325,49 @@ class CallGraph:
                 is_call_func = len(parent_stack) >= 2 and isinstance(parent_stack[-2], ast.Call) and parent_stack[-2].func is node
                 if not is_call_func:
                     prop_name = node.attr
-                    for fid, finfo in self.outer.index.functions.items():
-                        if finfo.func_type == "property" and finfo.name == prop_name:
+                    candidates = [
+                        (fid, finfo)
+                        for fid, finfo in self.outer.index.functions.items()
+                        if finfo.func_type == "property" and finfo.name == prop_name
+                    ]
+                    if candidates:
+                        recv_class = _infer_receiver_class(node.value)
+                        matched: List[Tuple[str, FunctionInfo]] = []
+                        if recv_class:
+                            matched = [
+                                (fid, finfo)
+                                for fid, finfo in candidates
+                                if finfo.qualified_name == f"{recv_class}.{prop_name}"
+                                or finfo.qualified_name.endswith(f".{recv_class}.{prop_name}")
+                            ]
+                        elif len(candidates) == 1:
+                            matched = candidates
+                        else:
+                            # Multiple unrelated classes define this property and receiver type is unknown:
+                            # record as an unresolved/ambiguous property access instead of linking all getters.
+                            is_in_loop = len(loop_stack) > 0
+                            loop_depth = len(loop_stack)
+                            site = CallSite(
+                                caller_id=caller_id,
+                                callee_id=None,
+                                callee_name=prop_name,
+                                lineno=node.lineno,
+                                col_offset=node.col_offset,
+                                is_in_loop=is_in_loop,
+                                loop_depth=loop_depth,
+                                enclosing_loop_id=f"loop@{loop_stack[-1].lineno}" if loop_stack else None,
+                                arg_descriptions=[],
+                                arg_classifications=[],
+                                is_resolved=False,
+                                unresolved_reason=f"ambiguous_property:{prop_name}",
+                                call_node=None,
+                                is_builtin=False,
+                            )
+                            self.outer.call_sites.append(site)
+                            self.outer.unresolved_calls.append(site)
+                            self.outer.index.functions[caller_id].call_sites.append(site)
+
+                        for fid, finfo in matched:
                             is_in_loop = len(loop_stack) > 0
                             loop_depth = len(loop_stack)
                             site = CallSite(

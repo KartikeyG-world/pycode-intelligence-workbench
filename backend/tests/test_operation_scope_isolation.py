@@ -70,10 +70,14 @@ outer([3, 1, 2])
 
 def test_unused_nested_helper_does_not_charge_outer_or_module():
     result, fa = _analyses(UNUSED)
-    assert fa["outer"]["time_complexity"] == "O(1)"
+    # ``outer`` does no work of its own beyond ``len(values)``, whose receiver
+    # is an unannotated parameter and therefore unproven (issue #125): the
+    # known contribution stays constant and the total is left unresolved.
+    assert fa["outer"]["known_time_complexity"] == "O(1)"
+    assert fa["outer"]["time_complexity"].startswith("Unknown")
     assert not any("Sorting" in p for p in fa["outer"]["patterns"])
     assert result.analysis_scope == "module"
-    assert result.time_complexity == "O(1)"
+    assert result.known_time_complexity == "O(1)"
     assert not any("Sorting" in p for p in result.detected_patterns)
     # The helper itself is still analysed as its own scope.
     assert fa["unused_helper"]["time_complexity"] == "O(n log n)"
@@ -97,10 +101,13 @@ def test_issue_reproduction_via_analyze_endpoint():
         unused = client.post("/api/analyze", json={"title": "Issue 37 unused", "code": UNUSED}).json()
         called = client.post("/api/analyze", json={"title": "Issue 37 called", "code": CALLED}).json()
     assert unused["success"] is True and called["success"] is True
-    assert unused["time_complexity"] == "O(1)"
+    # ``unused`` reports a constant known contribution with an unresolved total
+    # because of ``len(values)`` on an unannotated parameter (issue #125).
+    assert unused["known_time_complexity"] == "O(1)"
+    assert unused["time_complexity"].startswith("Unknown")
     assert called["time_complexity"] == "O(n log n)"
     outer_unused = next(fa for fa in unused["function_analyses"] if fa["name"] == "outer")
-    assert outer_unused["time_complexity"] == "O(1)"
+    assert outer_unused["known_time_complexity"] == "O(1)"
 
 
 # ------------------------------------------------------------------------------
@@ -182,7 +189,9 @@ def test_nested_class_method_bodies_are_not_charged_to_enclosing():
     assert report.has_sorting is False
     assert report.space_complexity_from_allocations == "O(1)"
     _, fa = _analyses(ast.unparse(tree))
-    assert fa["outer"]["time_complexity"] == "O(1)"
+    # ``len(values)`` on an unannotated parameter keeps the total unresolved
+    # (issue #125); the class bodies still contribute nothing to ``outer``.
+    assert fa["outer"]["known_time_complexity"] == "O(1)"
 
 
 @pytest.mark.parametrize("wrapper", [
@@ -447,8 +456,9 @@ def test_uncalled_lambda_is_reported_conservatively():
     assert not any("sorted" in p or "Sorting" in p for p in outer["patterns"])
     assert outer["analysis_status"] == "PARTIAL"
     assert outer["cost_model_complete"] is False
-    [entry] = outer["unresolved_costs"]
-    assert entry["context"] == "deferred_callback"
+    # ``return len(values)`` adds its own unresolved entry for the unproven
+    # receiver (issue #125), so select the deferred-callback entry explicitly.
+    [entry] = [u for u in outer["unresolved_costs"] if u["context"] == "deferred_callback"]
     assert entry["line"] == 3
     assert "lambda on line 3 (sorted) is not invoked in a recognised way" in entry["reason"]
 
@@ -655,16 +665,19 @@ def test_expensive_sort_method_key_is_flagged():
     assert outer["analysis_status"] == "PARTIAL"
 
 
-@pytest.mark.parametrize("call", [
-    "sorted(rows, key=lambda row: row[0])",
-    "sorted(rows, key=lambda row: len(row))",
-    "min(rows, key=lambda row: abs(row))",
-    "max(rows, key=lambda row: -row)",
+@pytest.mark.parametrize("call, status", [
+    ("sorted(rows, key=lambda row: row[0])", "COMPLETE"),
+    # len() in the callback receives the lambda's own parameter, whose type is
+    # not established, so the length operation is unresolved (issue #125). The
+    # callback repetition is still not what makes the result partial.
+    ("sorted(rows, key=lambda row: len(row))", "PARTIAL"),
+    ("min(rows, key=lambda row: abs(row))", "COMPLETE"),
+    ("max(rows, key=lambda row: -row)", "COMPLETE"),
 ])
-def test_constant_key_callback_keeps_complete_result(call):
+def test_constant_key_callback_keeps_complete_result(call, status):
     """n invocations of O(1) work are O(n), dominated by the call itself."""
     _, outer = _outer(f"def outer(rows):\n    return {call}\n")
-    assert outer["analysis_status"] == "COMPLETE"
+    assert outer["analysis_status"] == status
     assert "callback_repetition" not in _contexts(outer)
 
 

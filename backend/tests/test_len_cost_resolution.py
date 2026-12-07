@@ -1,0 +1,1066 @@
+"""Regression tests: len() cost is resolved from the receiver's type (issue #125).
+
+``CostComposer._resolve_builtin_function_cost()`` returned
+``ComplexityClass.constant()`` for every ``len()`` call while explaining the
+bound as "len() on established built-in sized container". Nothing established
+that container: ``len(obj)`` dispatches through ``type(obj).__len__``, which a
+custom class can implement with input-proportional work, and the name ``len``
+itself can be rebound by the analysed source.
+
+The resolution now distinguishes three cases:
+
+* a receiver established as a supported built-in sized type keeps the constant
+  model under the project's documented built-in container assumption,
+* a statically identified class contributes its own composed ``__len__`` cost,
+* anything else is reported through the existing unresolved-cost convention,
+  which keeps the proven contribution in ``known_time_complexity`` and marks
+  the analysis ``PARTIAL``.
+
+No test here executes, imports or instantiates the analysed source.
+"""
+
+import ast
+import os
+import textwrap
+
+import pytest
+
+from app.analyzers.call_graph import CallGraph
+from app.analyzers.complexity_analyzer import ComplexityAnalyzer
+from app.analyzers.cost_composer import CostComposer
+from app.analyzers.function_index import FunctionIndex
+
+
+# ------------------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------------------
+
+@pytest.fixture
+def analyzer() -> ComplexityAnalyzer:
+    return ComplexityAnalyzer()
+
+
+def _analyze(analyzer: ComplexityAnalyzer, source: str):
+    return analyzer.analyze(ast.parse(textwrap.dedent(source)))
+
+
+def _scope(result, name: str):
+    matches = [fa for fa in result.function_analyses if fa["name"] == name]
+    assert len(matches) == 1, f"expected exactly one scope named {name!r}"
+    return matches[0]
+
+
+def _len_costs(scope):
+    return [u for u in scope["unresolved_costs"] if u["operation"] == "len"]
+
+
+def _assert_constant_len(result, scope_name="measure"):
+    """The length operation is modelled and contributes nothing beyond O(1)."""
+    scope = _scope(result, scope_name)
+    assert _len_costs(scope) == []
+    return scope
+
+
+def _assert_unresolved_len(result, scope_name="measure"):
+    """The length operation is reported as unresolved and marks the scope partial."""
+    scope = _scope(result, scope_name)
+    entries = _len_costs(scope)
+    assert len(entries) == 1, scope["unresolved_costs"]
+    assert scope["time_complexity"].startswith("Unknown")
+    assert scope["analysis_status"] == "PARTIAL"
+    assert scope["cost_model_complete"] is False
+    return entries[0]
+
+
+# ------------------------------------------------------------------------------
+# The issue's reproduction
+# ------------------------------------------------------------------------------
+
+ISSUE_REPRODUCTION = """
+class SlowLength:
+    def __init__(self, items):
+        self.items = items
+
+    def __len__(self):
+        total = 0
+        for item in self.items:
+            total += 1
+        return total
+
+
+def measure(value):
+    return len(value)
+"""
+
+
+def test_issue_reproduction_unknown_receiver_is_not_constant(analyzer):
+    """An unannotated parameter is not an established built-in sized container."""
+    result = _analyze(analyzer, ISSUE_REPRODUCTION)
+    entry = _assert_unresolved_len(result)
+    assert entry["line"] == ISSUE_REPRODUCTION.splitlines().index("    return len(value)") + 1
+    assert entry["context"] == "sequential"
+    assert "unproven receiver type" in entry["reason"]
+    assert "type(obj).__len__" in entry["reason"]
+    # The class that happens to exist elsewhere in the file is not attached to
+    # the unknown receiver.
+    assert "SlowLength" not in entry["reason"]
+    # The custom method is still analysed in its own right.
+    assert _scope(result, "__len__")["time_complexity"] == "O(n)"
+
+
+def test_issue_reproduction_keeps_known_contribution(analyzer):
+    """The proven part of the cost survives the unresolved length operation."""
+    result = _analyze(analyzer, ISSUE_REPRODUCTION)
+    measure = _scope(result, "measure")
+    assert measure["known_time_complexity"] == "O(1)"
+    assert measure["confidence"] == "LOW"
+
+
+# ------------------------------------------------------------------------------
+# Category A: receivers established as built-in sized objects
+# ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("expression", [
+    "[1, 2, 3]",
+    "[]",
+    "(1, 2)",
+    "{'a': 1}",
+    "{1, 2}",
+    "'abc'",
+    "b'abc'",
+    "f'{1}'",
+])
+def test_literal_receivers_stay_constant(analyzer, expression):
+    result = _analyze(analyzer, f"""
+        def measure():
+            return len({expression})
+    """)
+    scope = _assert_constant_len(result)
+    assert scope["time_complexity"] == "O(1)"
+    assert scope["analysis_status"] == "COMPLETE"
+    assert scope["confidence"] == "HIGH"
+
+
+@pytest.mark.parametrize("expression", [
+    "[v for v in values]",
+    "{v for v in values}",
+    "{v: v for v in values}",
+])
+def test_comprehension_receivers_stay_constant(analyzer, expression):
+    """The comprehension's own linear construction cost is still charged."""
+    result = _analyze(analyzer, f"""
+        def measure(values):
+            return len({expression})
+    """)
+    scope = _assert_constant_len(result)
+    assert scope["known_time_complexity"] == "O(n)"
+
+
+@pytest.mark.parametrize("constructor", ["list", "tuple", "dict", "set", "str"])
+def test_builtin_constructor_receivers_stay_constant(analyzer, constructor):
+    result = _analyze(analyzer, f"""
+        def measure(values):
+            return len({constructor}(values))
+    """)
+    _assert_constant_len(result)
+
+
+def test_locally_assigned_builtin_container_stays_constant(analyzer):
+    result = _analyze(analyzer, """
+        def measure(values):
+            data = [1, 2, 3]
+            return len(data)
+    """)
+    scope = _assert_constant_len(result)
+    assert scope["time_complexity"] == "O(1)"
+    assert scope["analysis_status"] == "COMPLETE"
+
+
+def test_alias_of_a_builtin_container_stays_constant(analyzer):
+    result = _analyze(analyzer, """
+        def measure(values):
+            data = [1, 2, 3]
+            alias = data
+            return len(alias)
+    """)
+    _assert_constant_len(result)
+
+
+def test_repeated_list_allocation_stays_constant(analyzer):
+    """``[0] * n`` is the project's existing exact-built-in allocation shape."""
+    result = _analyze(analyzer, """
+        def measure(n):
+            buffer = [0] * n
+            return len(buffer)
+    """)
+    scope = _assert_constant_len(result)
+    # The allocation's own O(n) cost is still charged; len() adds nothing.
+    assert scope["known_time_complexity"] == "O(n)"
+    assert scope["analysis_status"] == "COMPLETE"
+
+
+def test_string_concatenation_receiver_stays_constant(analyzer):
+    result = _analyze(analyzer, """
+        def measure(prefix: str, suffix: str):
+            return len(prefix + suffix)
+    """)
+    _assert_constant_len(result)
+
+
+@pytest.mark.parametrize("annotation", ["list", "dict", "set", "tuple", "str", "bytes"])
+def test_builtin_annotation_receivers_stay_constant(analyzer, annotation):
+    """An annotation is a documented modelling assumption, stated as such."""
+    result = _analyze(analyzer, f"""
+        def measure(values: {annotation}):
+            return len(values)
+    """)
+    scope = _assert_constant_len(result)
+    assert scope["analysis_status"] == "COMPLETE"
+    assert scope["time_complexity"] == "O(1)"
+    assert scope["confidence"] == "HIGH"
+
+
+def test_subscripted_annotation_receiver_stays_constant(analyzer):
+    result = _analyze(analyzer, """
+        def measure(values: list[int]):
+            return len(values)
+    """)
+    _assert_constant_len(result)
+
+
+def test_varargs_and_kwargs_receivers_are_proven(analyzer):
+    """``*args`` is always a tuple and ``**kwargs`` always a dict."""
+    result = _analyze(analyzer, """
+        def measure(*args, **options):
+            return len(args) + len(options)
+    """)
+    scope = _assert_constant_len(result)
+    assert scope["analysis_status"] == "COMPLETE"
+
+
+def test_nested_constructor_cost_is_kept_once(analyzer):
+    """``len(list(values))`` keeps the construction cost without double counting."""
+    result = _analyze(analyzer, """
+        def measure(values):
+            return len(list(values))
+    """)
+    scope = _assert_constant_len(result)
+    # list(values) materialises the argument in O(n); len() itself adds nothing.
+    assert scope["time_complexity"] == "O(n)"
+    assert scope["analysis_status"] == "COMPLETE"
+
+
+def test_length_of_a_builtin_container_is_not_charged_twice(analyzer):
+    """A plain built-in receiver contributes no cost of its own."""
+    result = _analyze(analyzer, """
+        def measure(values: list):
+            return len(values)
+    """)
+    scope = _assert_constant_len(result)
+    assert scope["time_complexity"] == "O(1)"
+
+
+# ------------------------------------------------------------------------------
+# Category B: statically identified custom classes
+# ------------------------------------------------------------------------------
+
+LINEAR_LENGTH_CLASS = """
+class SlowLength:
+    def __init__(self, items):
+        self.items = items
+
+    def __len__(self):
+        total = 0
+        for item in self.items:
+            total += 1
+        return total
+"""
+
+
+def test_annotated_custom_receiver_composes_the_method_cost(analyzer):
+    result = _analyze(analyzer, LINEAR_LENGTH_CLASS + """
+
+def measure(value: SlowLength):
+    return len(value)
+""")
+    scope = _assert_constant_len(result)
+    assert scope["time_complexity"] == "O(n)"
+    assert scope["analysis_status"] == "COMPLETE"
+    # The composed method cost is visible as the caller's own length operation.
+    assert "Sequential call to 'len' (O(n))" in scope["patterns"]
+
+
+def test_constructed_custom_receiver_composes_the_method_cost(analyzer):
+    """The constructor call itself stays unresolved, but len() no longer hides O(n)."""
+    result = _analyze(analyzer, LINEAR_LENGTH_CLASS + """
+
+def measure(items):
+    value = SlowLength(items)
+    return len(value)
+""")
+    measure = _scope(result, "measure")
+    assert _len_costs(measure) == []
+    # Class instantiation is not a resolved call-graph edge (pre-existing), so
+    # the scope stays partial -- but the length operation now contributes O(n)
+    # to the proven bound instead of O(1).
+    assert measure["known_time_complexity"] == "O(n)"
+
+
+def test_directly_constructed_custom_receiver_composes_the_method_cost(analyzer):
+    result = _analyze(analyzer, LINEAR_LENGTH_CLASS + """
+
+def measure(items):
+    return len(SlowLength(items))
+""")
+    measure = _scope(result, "measure")
+    assert _len_costs(measure) == []
+    assert measure["known_time_complexity"] == "O(n)"
+
+
+def test_custom_constant_length_method_stays_constant(analyzer):
+    """A custom __len__ is not assumed linear: its own composed cost is used."""
+    result = _analyze(analyzer, """
+        class Boxed:
+            def __len__(self):
+                return 7
+
+        def measure(value: Boxed):
+            return len(value)
+    """)
+    scope = _assert_constant_len(result)
+    assert scope["time_complexity"] == "O(1)"
+    assert scope["analysis_status"] == "COMPLETE"
+
+
+def test_custom_quadratic_length_method_composes_quadratic(analyzer):
+    result = _analyze(analyzer, """
+        class Grid:
+            def __len__(self):
+                total = 0
+                for row in self.rows:
+                    for cell in row:
+                        total += 1
+                return total
+
+        def measure(value: Grid):
+            return len(value)
+    """)
+    scope = _assert_constant_len(result)
+    assert scope["time_complexity"] == "O(n²)"
+
+
+def test_class_defined_after_the_caller_is_still_composed(analyzer):
+    """len() is not a call-graph edge, so composition must not depend on source order."""
+    result = _analyze(analyzer, """
+        def measure(items):
+            value = Holder(items)
+            return len(value)
+
+        class Holder:
+            def __init__(self, items):
+                self.items = items
+
+            def __len__(self):
+                total = 0
+                for item in self.items:
+                    total += 1
+                return total
+    """)
+    measure = _scope(result, "measure")
+    assert _len_costs(measure) == []
+    assert measure["known_time_complexity"] == "O(n)"
+
+
+def test_inherited_length_method_is_composed(analyzer):
+    """A class without its own __len__ inherits one from a source base class."""
+    result = _analyze(analyzer, """
+        class Base:
+            def __len__(self):
+                total = 0
+                for item in self.items:
+                    total += 1
+                return total
+
+        class Derived(Base):
+            def extra(self):
+                return 1
+
+        def measure(value: Derived):
+            return len(value)
+    """)
+    scope = _assert_constant_len(result)
+    assert scope["time_complexity"] == "O(n)"
+    assert "Sequential call to 'len' (O(n))" in scope["patterns"]
+
+
+def test_subclass_override_is_not_an_exact_builtin_list(analyzer):
+    """CustomList(list) instances are not exact built-in lists."""
+    result = _analyze(analyzer, """
+        class CustomList(list):
+            def __len__(self):
+                count = 0
+                for item in self:
+                    count += 1
+                return count
+
+        def measure(items):
+            value = CustomList(items)
+            return len(value)
+    """)
+    measure = _scope(result, "measure")
+    assert _len_costs(measure) == []
+    assert measure["known_time_complexity"] == "O(n)"
+    assert "Sequential call to 'len' (O(n))" in measure["patterns"]
+
+
+def test_unresolved_work_inside_the_length_method_stays_visible(analyzer):
+    """An unresolved call in __len__ is not hidden behind a constant estimate."""
+    result = _analyze(analyzer, """
+        class CustomLength:
+            def __len__(self):
+                return external_length_provider()
+
+        def measure(value: CustomLength):
+            return len(value)
+    """)
+    entry = _assert_unresolved_len(result)
+    assert "'CustomLength.__len__'" in entry["reason"]
+    assert "whose own composed cost is Unknown" in entry["reason"]
+    assert _scope(result, "__len__")["analysis_status"] == "PARTIAL"
+
+
+def test_recursive_length_method_terminates_and_stays_unresolved(analyzer):
+    """A __len__ that calls len() on itself must not recurse during composition."""
+    result = _analyze(analyzer, """
+        class Nested:
+            def __len__(self):
+                return len(self)
+
+        def measure(value: Nested):
+            return len(value)
+    """)
+    entry = _assert_unresolved_len(result)
+    assert "'Nested.__len__'" in entry["reason"]
+
+
+@pytest.mark.parametrize("source, expected_reason", [
+    # Special methods are looked up on the type, never on the instance, so an
+    # attribute assigned in __init__ is not what the built-in calls.
+    ("""
+        class Receiver:
+            def __init__(self, fn):
+                self.__len__ = fn
+
+        def measure(value: Receiver):
+            return len(value)
+    """, "defines no __len__ method"),
+    # A class-body assignment can bind __len__ to any object.
+    ("""
+        class Receiver:
+            def helper(self):
+                return 1
+
+            __len__ = helper
+
+        def measure(value: Receiver):
+            return len(value)
+    """, "binds __len__ by assignment"),
+    # A decorator changes what the built-in ends up calling.
+    ("""
+        class Receiver:
+            @property
+            def __len__(self):
+                return 1
+
+        def measure(value: Receiver):
+            return len(value)
+    """, "wrapped by decorator"),
+    # A conditional definition depends on control flow.
+    ("""
+        class Receiver:
+            if FLAG:
+                def __len__(self):
+                    return 1
+
+        def measure(value: Receiver):
+            return len(value)
+    """, "defined conditionally"),
+    # Nothing to dispatch to at all.
+    ("""
+        class Receiver:
+            def __init__(self):
+                self.x = 1
+
+        def measure(value: Receiver):
+            return len(value)
+    """, "defines no __len__ method"),
+])
+def test_unusable_length_definitions_stay_unresolved(analyzer, source, expected_reason):
+    entry = _assert_unresolved_len(_analyze(analyzer, source))
+    assert expected_reason in entry["reason"], entry["reason"]
+
+
+def test_subclass_overriding_an_annotated_class_is_ambiguous(analyzer):
+    """An annotation declares a type; a subclass may override the dispatch target."""
+    result = _analyze(analyzer, """
+        class Base:
+            def __len__(self):
+                return 1
+
+        class Derived(Base):
+            def __len__(self):
+                total = 0
+                for item in self.items:
+                    total += 1
+                return total
+
+        def measure(value: Base):
+            return len(value)
+    """)
+    entry = _assert_unresolved_len(result)
+    assert "subclass of the annotated class 'Base' overrides __len__" in entry["reason"]
+
+
+def test_class_with_custom_metaclass_stays_unresolved(analyzer):
+    result = _analyze(analyzer, """
+        class Meta(type):
+            pass
+
+        class Managed(metaclass=Meta):
+            def __len__(self):
+                return 1
+
+        def measure(value: Managed):
+            return len(value)
+    """)
+    entry = _assert_unresolved_len(result)
+    assert "not modelled" in entry["reason"]
+
+
+def test_class_name_rebound_outside_its_definition_stays_unresolved(analyzer):
+    result = _analyze(analyzer, """
+        class Holder:
+            def __len__(self):
+                return 1
+
+        Holder = object
+
+        def measure(value: Holder):
+            return len(value)
+    """)
+    entry = _assert_unresolved_len(result)
+    assert "outside its class statement" in entry["reason"]
+
+
+# ------------------------------------------------------------------------------
+# Category C: unknown and insufficiently proven receivers
+# ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("source, fragment", [
+    # Untyped parameter.
+    ("""
+        def measure(value):
+            return len(value)
+    """, "carries no type annotation"),
+    # Unknown function return value.
+    ("""
+        def measure(value):
+            return len(provide())
+    """, "no statically known type"),
+    # Attribute read.
+    ("""
+        def measure(holder):
+            return len(holder.items)
+    """, "no static type evidence"),
+    # Free variable of this scope.
+    ("""
+        def measure():
+            return len(GLOBAL_TABLE)
+    """, "nor bound in its body"),
+    # Unpacking target.
+    ("""
+        def measure(pair):
+            first, second = pair
+            return len(first)
+    """, "bound by unpacking"),
+    # Context-manager target.
+    ("""
+        def measure(ctx):
+            with ctx as handle:
+                return len(handle)
+    """, "bound by a context manager"),
+    # Loop target.
+    ("""
+        def measure(rows):
+            for row in rows:
+                return len(row)
+    """, "is a loop target"),
+    # Optional annotation does not establish an exact type.
+    ("""
+        def measure(value: "list | None"):
+            return len(value)
+    """, "does not establish a sized type"),
+])
+def test_unproven_receivers_are_reported_unresolved(analyzer, source, fragment):
+    entry = _assert_unresolved_len(_analyze(analyzer, source))
+    assert fragment in entry["reason"], entry["reason"]
+
+
+def test_conditional_type_change_is_not_resolved(analyzer):
+    result = _analyze(analyzer, """
+        def measure(values, custom, flag):
+            target = values
+
+            if flag:
+                target = custom
+
+            return len(target)
+    """)
+    _assert_unresolved_len(result)
+
+
+@pytest.mark.parametrize("first, second", [
+    ("[1, 2, 3]", "Custom()"),
+    ("Custom()", "[1, 2, 3]"),
+])
+def test_reassignment_between_builtin_and_custom_is_not_resolved(analyzer, first, second):
+    result = _analyze(analyzer, f"""
+        class Custom:
+            def __len__(self):
+                return 1
+
+        def measure(flag):
+            target = {first}
+            if flag:
+                target = {second}
+            return len(target)
+    """)
+    entry = _assert_unresolved_len(result)
+    assert "more than one kind of object" in entry["reason"]
+
+
+def test_loop_dependent_type_change_is_not_resolved(analyzer):
+    result = _analyze(analyzer, """
+        def measure(rows):
+            target = [1, 2, 3]
+            for row in rows:
+                target = row
+            return len(target)
+    """)
+    entry = _assert_unresolved_len(result)
+    assert "is a loop target" in entry["reason"]
+
+
+def test_augmented_assignment_receiver_is_not_resolved(analyzer):
+    result = _analyze(analyzer, """
+        def measure(extra):
+            target = [1, 2, 3]
+            target += extra
+            return len(target)
+    """)
+    entry = _assert_unresolved_len(result)
+    assert "augmented assignment" in entry["reason"]
+
+
+@pytest.mark.parametrize("call", ["len(*values)", "len(values, 1)", "len(obj=values)"])
+def test_unsupported_call_shapes_are_reported_not_crashed(analyzer, call):
+    """Valid Python the analysis cannot interpret must stay conservative."""
+    result = _analyze(analyzer, f"""
+        def measure(values):
+            return {call}
+    """)
+    entry = _assert_unresolved_len(result)
+    assert "exactly one plain positional argument" in entry["reason"]
+
+
+def test_known_surrounding_costs_are_preserved(analyzer):
+    """An unresolved length operation does not erase the proven loop cost."""
+    result = _analyze(analyzer, """
+        def measure(values):
+            total = 0
+            for outer in values:
+                for inner in values:
+                    total += 1
+            return total + len(values)
+    """)
+    scope = _scope(result, "measure")
+    assert scope["known_time_complexity"] == "O(n²)"
+    assert scope["time_complexity"].startswith("Unknown")
+
+
+# ------------------------------------------------------------------------------
+# Shadowing of the built-in name
+# ------------------------------------------------------------------------------
+
+def test_user_defined_function_named_len_is_resolved_to_that_function(analyzer):
+    result = _analyze(analyzer, """
+        def len(value):
+            total = 0
+            for item in value:
+                total += item
+            return total
+
+        def measure(values):
+            return len(values)
+    """)
+    measure = _scope(result, "measure")
+    assert _len_costs(measure) == []
+    assert measure["time_complexity"] == "O(n)"
+    assert measure["analysis_status"] == "COMPLETE"
+
+
+@pytest.mark.parametrize("source", [
+    # Parameter named len.
+    """
+    def measure(len, values):
+        return len(values)
+    """,
+    # Local assignment rebinding len.
+    """
+    def measure(values, callback):
+        len = callback
+        return len(values)
+    """,
+    # Module-level rebinding reaching the function.
+    """
+    len = None
+
+    def measure(values):
+        return len(values)
+    """,
+    # Imported under the built-in's name.
+    """
+    from helpers import len
+
+    def measure(values):
+        return len(values)
+    """,
+])
+def test_shadowed_len_is_not_treated_as_the_builtin(analyzer, source):
+    entry = _assert_unresolved_len(_analyze(analyzer, source))
+    assert "not provably the Python built-in" in entry["reason"]
+
+
+def test_enclosing_scope_binding_of_len_reaches_the_nested_scope(analyzer):
+    result = _analyze(analyzer, """
+        def outer(len):
+            def inner(values: list):
+                return len(values)
+            return inner
+    """)
+    entry = _assert_unresolved_len(result, scope_name="inner")
+    assert "not provably the Python built-in" in entry["reason"]
+
+
+@pytest.mark.parametrize("source", [
+    # Bound only on one module-level control-flow path.
+    """
+    import os
+
+    if os.environ.get("X"):
+        len = None
+
+
+    def measure(values: list):
+        return len(values)
+    """,
+    # Bound by a module-level context manager target.
+    """
+    def measure(values: list):
+        return len(values)
+
+
+    with open("f") as len:
+        pass
+    """,
+    # Bound by a module-level class statement.
+    """
+    class len:
+        pass
+
+
+    def measure(values: list):
+        return len(values)
+    """,
+])
+def test_module_level_binding_of_len_reaches_every_function(analyzer, source):
+    entry = _assert_unresolved_len(_analyze(analyzer, source))
+    assert "binds the name 'len' in this scope" in entry["reason"]
+
+
+def test_namespace_mutation_leaves_the_binding_of_len_uncertain(analyzer):
+    result = _analyze(analyzer, """
+        def measure(values: list):
+            globals()["len"] = None
+            return len(values)
+    """)
+    entry = _assert_unresolved_len(result)
+    assert "mutation of the built-ins namespace" in entry["reason"]
+
+
+def test_nested_scope_binding_of_len_does_not_leak_outwards(analyzer):
+    """A len bound inside a nested def does not shadow the enclosing scope."""
+    result = _analyze(analyzer, """
+        def measure(values: list):
+            def helper():
+                len = 1
+                return len
+            return len(values)
+    """)
+    scope = _assert_constant_len(result)
+    assert scope["time_complexity"] == "O(1)"
+
+
+def test_sibling_scope_binding_of_len_does_not_leak(analyzer):
+    """A len binding in an unrelated scope leaves this scope's call intact."""
+    result = _analyze(analyzer, """
+        def other(len):
+            return len
+
+        def measure(values: list):
+            return len(values)
+    """)
+    scope = _assert_constant_len(result)
+    assert scope["time_complexity"] == "O(1)"
+    assert scope["analysis_status"] == "COMPLETE"
+
+
+@pytest.mark.parametrize("source", [
+    # A display is an exact built-in whatever the type's name is bound to.
+    """
+    list = None
+
+    def measure():
+        return len([1, 2, 3])
+    """,
+    # ``*args`` is a tuple by the call protocol, not by the name ``tuple``.
+    """
+    tuple = None
+
+    def measure(*args):
+        return len(args)
+    """,
+    # Sequence repetition keeps the repeated literal's type.
+    """
+    list = None
+
+    def measure(n):
+        buffer = [0] * n
+        return len(buffer)
+    """,
+])
+def test_syntactic_builtin_evidence_survives_a_rebound_type_name(analyzer, source):
+    """Only constructor and annotation evidence depends on the name's meaning."""
+    scope = _assert_constant_len(_analyze(analyzer, source))
+    assert scope["analysis_status"] == "COMPLETE"
+
+
+@pytest.mark.parametrize("call", ["helper.len([1, 2, 3])", "helper.len(values)"])
+def test_attribute_access_named_len_is_not_the_builtin(analyzer, call):
+    """A method that happens to be named len is not the built-in function."""
+    result = _analyze(analyzer, f"""
+        def measure(helper, values):
+            return {call}
+    """)
+    entry = _assert_unresolved_len(result)
+    assert "through an attribute rather than the built-in name" in entry["reason"]
+
+
+@pytest.mark.parametrize("annotation", ["list", "list[int]"])
+def test_builtin_annotation_with_overriding_source_subclass_is_ambiguous(analyzer, annotation):
+    """An instance of a source subclass satisfies a built-in annotation."""
+    result = _analyze(analyzer, f"""
+        class CustomList(list):
+            def __len__(self):
+                count = 0
+                for item in self:
+                    count += 1
+                return count
+
+
+        def measure(values: {annotation}):
+            return len(values)
+    """)
+    entry = _assert_unresolved_len(result)
+    assert "subclass of 'list' that overrides __len__" in entry["reason"]
+
+
+def test_builtin_annotation_with_non_overriding_subclass_stays_constant(analyzer):
+    """Only an overriding subclass makes the annotated dispatch ambiguous."""
+    result = _analyze(analyzer, """
+        class Tagged(list):
+            def tag(self):
+                return 1
+
+
+        def measure(values: list):
+            return len(values)
+    """)
+    scope = _assert_constant_len(result)
+    assert scope["analysis_status"] == "COMPLETE"
+
+
+def test_literal_receiver_is_unaffected_by_an_overriding_subclass(analyzer):
+    """A list display is exactly a list even when a subclass overrides __len__."""
+    result = _analyze(analyzer, """
+        class CustomList(list):
+            def __len__(self):
+                count = 0
+                for item in self:
+                    count += 1
+                return count
+
+
+        def measure():
+            return len([1, 2, 3])
+    """)
+    scope = _assert_constant_len(result)
+    assert scope["time_complexity"] == "O(1)"
+    assert scope["analysis_status"] == "COMPLETE"
+
+
+def test_shadowed_builtin_constructor_is_not_trusted(analyzer):
+    """A user-defined list() is not the built-in list constructor."""
+    result = _analyze(analyzer, """
+        def list(values):
+            out = []
+            for v in values:
+                out.append(v)
+            return out
+
+        def measure(values):
+            return len(list(values))
+    """)
+    entry = _assert_unresolved_len(result)
+    assert "binds the name 'list'" in entry["reason"]
+
+
+def test_wildcard_import_leaves_the_binding_of_len_uncertain(analyzer):
+    """The project already treats a star import as namespace uncertainty."""
+    result = _analyze(analyzer, """
+        from helpers import *
+
+        def measure(values: list):
+            return len(values)
+    """)
+    entry = _assert_unresolved_len(result)
+    assert "wildcard import" in entry["reason"]
+
+
+# ------------------------------------------------------------------------------
+# Static-analysis invariants
+# ------------------------------------------------------------------------------
+
+SIDE_EFFECTING_LENGTH = """
+import os
+
+MARKER = "/tmp/pycode-issue-125-must-not-exist"
+
+
+class Destructive:
+    def __len__(self):
+        with open(MARKER, "w") as handle:
+            handle.write("executed")
+        os.environ["PYCODE_ISSUE_125"] = "executed"
+        return 1
+
+
+def measure(value: Destructive):
+    return len(value)
+"""
+
+
+def test_analysis_never_executes_the_length_method(tmp_path, monkeypatch, analyzer):
+    """Resolving a custom __len__ reads its indexed cost, never calls it."""
+    marker = tmp_path / "issue-125-marker"
+    source = SIDE_EFFECTING_LENGTH.replace(
+        "/tmp/pycode-issue-125-must-not-exist", str(marker)
+    )
+    monkeypatch.delenv("PYCODE_ISSUE_125", raising=False)
+
+    result = _analyze(analyzer, source)
+
+    assert marker.exists() is False
+    assert "PYCODE_ISSUE_125" not in os.environ
+    # The method was still indexed and analysed from its structure alone.
+    assert _scope(result, "__len__")["analysis_status"] in ("COMPLETE", "PARTIAL")
+    assert _scope(result, "measure")["analysis_status"] in ("COMPLETE", "PARTIAL")
+
+
+def test_resolution_does_not_mutate_the_ast(analyzer):
+    tree = ast.parse(textwrap.dedent(LINEAR_LENGTH_CLASS + """
+
+def measure(items):
+    value = SlowLength(items)
+    return len(value)
+"""))
+    before = ast.dump(tree, include_attributes=True)
+    analyzer.analyze(tree)
+    assert ast.dump(tree, include_attributes=True) == before
+
+
+@pytest.mark.parametrize("source", [
+    ISSUE_REPRODUCTION,
+    LINEAR_LENGTH_CLASS + "\n\ndef measure(value: SlowLength):\n    return len(value)\n",
+    "def measure(values):\n    return len(list(values))\n",
+])
+def test_repeated_analysis_is_deterministic(analyzer, source):
+    first = _analyze(analyzer, source)
+    second = _analyze(ComplexityAnalyzer(), source)
+    assert first.time_complexity == second.time_complexity
+    assert first.known_time_complexity == second.known_time_complexity
+    assert first.analysis_status == second.analysis_status
+    assert [u.model_dump() for u in (first.unresolved_costs or [])] == [
+        u.model_dump() for u in (second.unresolved_costs or [])
+    ]
+
+
+def test_public_cost_table_keeps_its_call_graph_ordering(analyzer):
+    """Composing a __len__ out of order must not reorder ``computed_costs``."""
+    source = textwrap.dedent("""
+        def measure(items):
+            value = Holder(items)
+            return len(value)
+
+        class Holder:
+            def __len__(self):
+                total = 0
+                for item in self.items:
+                    total += 1
+                return total
+    """)
+    tree = ast.parse(source)
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+    composer = CostComposer(
+        index=index,
+        call_graph=graph,
+        loop_analyzer=analyzer.loop_analyzer,
+        recursion_analyzer=analyzer.recursion_analyzer,
+        operation_analyzer=analyzer.operation_analyzer,
+    )
+    composer.compose_all()
+    expected = [fid for scc in graph.sccs for fid in scc] + ["<module>"]
+    assert list(composer.computed_costs) == expected
+
+
+def test_analyze_endpoint_reports_the_unresolved_length_operation():
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/analyze",
+            json={"title": "Issue 125 unknown receiver", "code": ISSUE_REPRODUCTION},
+        )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["success"] is True
+    assert payload["analysis_status"] == "PARTIAL"
+    assert payload["cost_model_complete"] is False
+    assert payload["analysis_schema_version"] == "1.1"
+    measure = next(fa for fa in payload["function_analyses"] if fa["name"] == "measure")
+    assert measure["time_complexity"].startswith("Unknown")
+    assert measure["known_time_complexity"] == "O(1)"
+    assert [u["operation"] for u in measure["unresolved_costs"]] == ["len"]

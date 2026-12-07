@@ -55,8 +55,12 @@ def find_pairs(arr):
     tree, err = parser.parse_code(code)
     assert err is None
     res = analyzer.analyze(tree)
-    assert res.time_complexity == "O(n²)"
-    assert res.confidence == "HIGH"
+    # len(arr) on an unannotated parameter has an unproven receiver type
+    # (issue #125), so the quadratic loop nest is the proven lower bound while
+    # the total stays unresolved.
+    assert res.known_time_complexity == "O(n²)"
+    assert res.time_complexity.startswith("Unknown")
+    assert res.analysis_status == "PARTIAL"
 
 
 def test_triple_nested_loops_cubic(analyzer, parser):
@@ -121,7 +125,11 @@ def binary_search(arr, target):
     tree, err = parser.parse_code(code)
     assert err is None
     res = analyzer.analyze(tree)
-    assert res.time_complexity == "O(log n)"
+    # The halving loop is proven; len(arr) on an unannotated parameter is not
+    # (issue #125), so the logarithmic bound is reported as the known cost.
+    assert res.known_time_complexity == "O(log n)"
+    assert res.time_complexity.startswith("Unknown")
+    assert res.analysis_status == "PARTIAL"
     assert res.space_complexity == "O(1)"
 
 

@@ -2754,13 +2754,20 @@ def get_chained_variable_prefixes(rows, n):
         assert fa[name]["space_complexity"] == "O(n)", name
         assert fa[name]["time_complexity"] == "O(n)", name
         assert _allocation_kinds(code, name) == [("1D List Comprehension", "O(n)")], name
+    # get_call_bound_prefixes bounds its slice with len(x) on an unannotated
+    # parameter, which is an unproven receiver (issue #125), so its total is
+    # unresolved while its quadratic bound is unchanged. Every other scope
+    # stays fully resolved.
+    unresolved_receiver = ("get_call_bound_prefixes",)
     for name in dynamic:
         assert fa[name]["space_complexity"] == "O(n²)", name
-        # get_call_bound_prefixes bounds its slice with len(x) on an
-        # unannotated parameter, which is an unproven receiver (issue #125), so
-        # its total is unresolved. The known bound is unchanged, and for the
-        # other scopes it is identical to the reported complexity.
         assert fa[name]["known_time_complexity"] == "O(n²)", name
+        if name in unresolved_receiver:
+            assert fa[name]["time_complexity"].startswith("Unknown"), name
+            assert fa[name]["analysis_status"] == "PARTIAL", name
+        else:
+            assert fa[name]["time_complexity"] == "O(n²)", name
+            assert fa[name]["analysis_status"] == "COMPLETE", name
         assert _allocation_kinds(code, name) == [("2D Matrix / Grid", "O(n²)")], name
 
 

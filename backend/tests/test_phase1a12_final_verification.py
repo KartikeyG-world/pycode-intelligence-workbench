@@ -29,6 +29,8 @@ def pop_end(arr):
     # range(len(arr)) still bounds the loop; len() on an unannotated parameter
     # leaves the total unresolved, so compare the known bound (issue #125).
     assert res1.known_time_complexity == "O(n)"
+    assert res1.time_complexity.startswith("Unknown")
+    assert res1.analysis_status == "PARTIAL"
 
     code_pop_zero = """
 def pop_zero(arr):
@@ -37,6 +39,8 @@ def pop_zero(arr):
 """
     res2 = parse_and_analyze(code_pop_zero)
     assert res2.known_time_complexity == "O(n²)"
+    assert res2.time_complexity.startswith("Unknown")
+    assert res2.analysis_status == "PARTIAL"
 
 
 # ==============================================================================
@@ -51,6 +55,7 @@ def pop_k(arr):
     res1 = parse_and_analyze(code_pop_k)
     # See test 1: the known bound carries the pop cost (issue #125).
     assert res1.known_time_complexity == "O(n²)"
+    assert res1.time_complexity.startswith("Unknown")
 
     code_pop_last = """
 def pop_last(arr):
@@ -59,6 +64,7 @@ def pop_last(arr):
 """
     res2 = parse_and_analyze(code_pop_last)
     assert res2.known_time_complexity == "O(n)"
+    assert res2.time_complexity.startswith("Unknown")
 
 
 # ==============================================================================

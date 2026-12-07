@@ -1,5 +1,5 @@
 import ast
-from typing import Dict, Any, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from app.analyzers.complexity_classes import ComplexityClass
 from app.analyzers.function_index import (
@@ -99,15 +99,27 @@ class LengthReceiver:
     holds its name), ``"class"`` for a class defined in the analysed source
     (``detail`` holds its ``ast.ClassDef``), or ``"unknown"`` when the evidence
     is insufficient. ``basis`` records how the evidence was obtained, or why it
-    is missing, so the composed reasoning can state the assumption it rests on.
+    is missing.
+
+    ``assumed`` separates the two strengths of evidence. It is ``False`` when
+    the expression form itself determines the type (a display, a literal, a
+    comprehension, a ``*args`` tuple, a constructor call on an unrebound
+    built-in name). It is ``True`` when the type rests on a documented
+    modelling assumption that the analysed code could violate: an annotation
+    declares a type rather than an exact runtime class, and a sequence
+    operation can dispatch to user-defined ``__mul__``/``__add__``. The
+    composed reasoning states which of the two a bound rests on.
     """
 
-    __slots__ = ("kind", "detail", "basis")
+    __slots__ = ("kind", "detail", "basis", "assumed")
 
-    def __init__(self, kind: str, detail: Any = None, basis: str = ""):
+    def __init__(
+        self, kind: str, detail: Any = None, basis: str = "", assumed: bool = False
+    ):
         self.kind = kind
         self.detail = detail
         self.basis = basis
+        self.assumed = assumed
 
     @classmethod
     def unknown(cls, basis: str) -> "LengthReceiver":
@@ -1181,7 +1193,7 @@ class CostComposer:
         self._shadowed_builtins_cache[scope_id] = result
         return result
 
-    def _namespace_may_be_opaque(self) -> bool:
+    def _source_may_hide_bindings(self) -> bool:
         """Whether the source contains any construct that can hide a name binding.
 
         A conservative superset of what
@@ -1218,7 +1230,7 @@ class CostComposer:
         cost constant; the precise per-scope walk runs only for the sources
         where it can change the answer.
         """
-        if "len" not in self.index.name_origins and not self._namespace_may_be_opaque():
+        if "len" not in self.index.name_origins and not self._source_may_hide_bindings():
             return False, ""
 
         shadowed, uncertain = self._scope_shadowed_builtins(scope_id)
@@ -1313,56 +1325,94 @@ class CostComposer:
             )
         return class_def, f"class '{name}'"
 
+    def _class_body_binds_length(self, class_def: ast.ClassDef) -> Optional[str]:
+        """Why a class body's own ``__len__`` binding cannot be used, if it does bind one.
+
+        Any class-body statement that binds the name -- an assignment (plain,
+        annotated, augmented or through tuple/list unpacking), an assignment
+        expression, an import, a ``for`` target, a ``with`` target or a
+        ``del`` -- replaces or removes what the built-in would call. Returns
+        ``None`` when the body contains no such binding.
+        """
+        for node in iter_scope_nodes(class_def.body):
+            if isinstance(node, ast.Assign):
+                targets: List[ast.AST] = list(node.targets)
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+                targets = [node.target]
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                targets = [node.target]
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                targets = [item.optional_vars for item in node.items if item.optional_vars]
+            elif isinstance(node, ast.Delete):
+                targets = list(node.targets)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                if any(
+                    (alias.asname or alias.name.split(".")[0]) == "__len__"
+                    for alias in node.names
+                ):
+                    return (
+                        f"class '{class_def.name}' binds __len__ by an import, so the object "
+                        "the built-in would call is not established"
+                    )
+                continue
+            else:
+                continue
+            if self._targets_bind_name(targets, "__len__"):
+                verb = "removes" if isinstance(node, ast.Delete) else "binds"
+                return (
+                    f"class '{class_def.name}' {verb} __len__ outside a plain method "
+                    "definition, so the object the built-in would call is not established"
+                )
+        return None
+
     def _length_method_of_class(
         self, class_def: ast.ClassDef
-    ) -> Tuple[Optional[FunctionInfo], str]:
-        """The ``__len__`` defined in ``class_def``'s own body, and why not when absent.
+    ) -> Tuple[Optional[FunctionInfo], str, bool]:
+        """``class_def``'s own ``__len__``, why not when absent, and whether one is bound.
+
+        Returns ``(method, reason, binds_name)``. The third element separates
+        the two reasons a class can fail to yield a usable method: ``False``
+        means the class body defines no ``__len__`` at all, so a base class
+        may legitimately supply one; ``True`` means a binding *is* present but
+        cannot be used, in which case no inherited method may be substituted
+        for it -- that binding is what ``len()`` would reach.
 
         ``len(obj)`` dispatches through ``type(obj).__len__``, so only a
         ``def`` in the class body counts: an instance attribute assigned in
         ``__init__`` is never consulted by the built-in. A class-body
-        assignment to ``__len__`` can rebind the name to an arbitrary object,
-        a decorator wraps or replaces the function, a conditional definition
-        depends on control flow, and a ``property``/``staticmethod``/generator
-        ``__len__`` is not an ordinary method -- each of those shapes is left
-        unresolved instead of guessed.
+        assignment, deletion or import of the name can rebind it to an
+        arbitrary object, a decorator wraps or replaces the function, a
+        conditional definition depends on control flow, and a
+        ``property``/``staticmethod``/generator ``__len__`` is not an ordinary
+        method -- each of those shapes is left unresolved instead of guessed.
         """
-        for stmt in class_def.body:
-            if isinstance(stmt, ast.Assign):
-                targets: List[ast.AST] = list(stmt.targets)
-            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
-                targets = [stmt.target]
-            else:
-                continue
-            if any(isinstance(t, ast.Name) and t.id == "__len__" for t in targets):
-                return None, (
-                    f"class '{class_def.name}' binds __len__ by assignment, so the object the "
-                    "built-in would call is not established"
-                )
+        rebinding = self._class_body_binds_length(class_def)
+        if rebinding is not None:
+            return None, rebinding, True
 
         methods = self._declared_length_methods().get(class_def.lineno, [])
         if not methods:
-            return None, f"class '{class_def.name}' defines no __len__ method"
+            return None, f"class '{class_def.name}' defines no __len__ method", False
         if len(methods) > 1:
-            return None, f"class '{class_def.name}' defines __len__ more than once"
+            return None, f"class '{class_def.name}' defines __len__ more than once", True
         method = methods[0]
         if method.is_conditional:
             return None, (
                 f"'{class_def.name}.__len__' is defined conditionally, so whether it is bound "
                 "depends on control flow"
-            )
+            ), True
         if method.decorators or method.has_unknown_decorator:
             return None, (
                 f"'{class_def.name}.__len__' is wrapped by decorator(s) "
                 f"{', '.join(method.decorators) or 'of unknown origin'}, which change what the "
                 "built-in calls"
-            )
+            ), True
         if method.func_type != "method":
             return None, (
                 f"'{class_def.name}.__len__' is a {method.func_type.replace('_', ' ')} rather "
                 "than an ordinary method, so len() does not call it directly"
-            )
-        return method, f"'{class_def.name}.__len__'"
+            ), True
+        return method, f"'{class_def.name}.__len__'", True
 
     def _resolve_length_method(
         self,
@@ -1379,9 +1429,13 @@ class CostComposer:
         base may contribute a ``__len__`` that is not visible here, and a
         guess either way would be unsound.
         """
-        own, own_reason = self._length_method_of_class(class_def)
+        own, own_reason, own_binds = self._length_method_of_class(class_def)
         if own is not None:
             return own, own_reason
+        if own_binds:
+            # A binding is present but unusable. It is what len() would reach,
+            # so an inherited method must not be substituted for it.
+            return None, own_reason
 
         visited = visited if visited is not None else set()
         if id(class_def) in visited or depth >= _MAX_RECEIVER_DEPTH:
@@ -1404,9 +1458,19 @@ class CostComposer:
                     f"an inherited __len__ cannot be ruled out for '{class_def.name}': "
                     f"{base_reason}"
                 )
-            found, _ = self._resolve_length_method(base_class, depth + 1, visited)
+            found, found_reason = self._resolve_length_method(base_class, depth + 1, visited)
             if found is not None:
                 inherited.append(found)
+                continue
+            _, _, base_binds = self._length_method_of_class(base_class)
+            if base_binds:
+                # This base contributes an unusable __len__ to the lookup
+                # order, so which definition wins is not established.
+                return None, (
+                    f"base class '{base_class.name}' of '{class_def.name}' binds a __len__ "
+                    f"that cannot be resolved ({found_reason}), so the inherited dispatch "
+                    "target is not established"
+                )
 
         if len(inherited) == 1:
             return inherited[0], f"'{inherited[0].qualified_name}' inherited by '{class_def.name}'"
@@ -1428,7 +1492,7 @@ class CostComposer:
             if other is class_def:
                 continue
             if self._length_method_of_class(other)[0] is None:
-                continue
+                continue  # only an overriding subclass makes the dispatch ambiguous
             if self._derives_from(other, class_def):
                 return True
         return False
@@ -1436,11 +1500,16 @@ class CostComposer:
     def _derives_from(
         self,
         class_def: ast.ClassDef,
-        ancestor: ast.ClassDef,
+        ancestor: Union[ast.ClassDef, str],
         depth: int = 0,
         visited: Optional[Set[int]] = None,
     ) -> bool:
-        """Whether ``class_def`` derives from ``ancestor`` through source classes."""
+        """Whether ``class_def`` derives from ``ancestor`` through source base classes.
+
+        ``ancestor`` is either a class definition from this source or the bare
+        name of a type the source does not define, such as a built-in that a
+        class in this source subclasses.
+        """
         if depth >= _MAX_RECEIVER_DEPTH:
             return False
         visited = visited if visited is not None else set()
@@ -1450,10 +1519,14 @@ class CostComposer:
         for base in class_def.bases:
             if not isinstance(base, ast.Name):
                 continue
+            if isinstance(ancestor, str) and base.id == ancestor:
+                return True
             base_class, _ = self._unique_source_class(base.id)
             if base_class is None:
                 continue
-            if base_class is ancestor or self._derives_from(base_class, ancestor, depth + 1, visited):
+            if base_class is ancestor or self._derives_from(
+                base_class, ancestor, depth + 1, visited
+            ):
                 return True
         return False
 
@@ -1495,18 +1568,23 @@ class CostComposer:
         return cost
 
     @staticmethod
-    def _proven_builtin_receiver(type_name: str, basis: str) -> LengthReceiver:
-        """Built-in receiver evidence the expression form itself guarantees.
+    def _builtin_receiver(
+        type_name: str, basis: str, *, assumed: bool = False
+    ) -> LengthReceiver:
+        """Built-in receiver evidence from the expression form.
 
-        A display, literal, comprehension, formatted string, ``*args``/
-        ``**kwargs`` parameter or a sequence operation over one of those builds
-        an object of exactly that built-in type. The syntax decides the type,
-        so rebinding the type's *name* elsewhere in the source is irrelevant
-        here (``[1, 2]`` is a list even after ``list = None``).
+        A display, literal, comprehension, formatted string or ``*args`` /
+        ``**kwargs`` parameter builds an object of exactly that built-in type,
+        so rebinding the type's *name* elsewhere is irrelevant (``[1, 2]`` is a
+        list even after ``list = None``). Pass ``assumed=True`` for a form the
+        syntax does not guarantee, such as a sequence operation whose operand
+        may dispatch to user code.
         """
-        return LengthReceiver("builtin", type_name, basis)
+        return LengthReceiver("builtin", type_name, basis, assumed=assumed)
 
-    def _named_builtin_receiver(self, type_name: str, basis: str) -> LengthReceiver:
+    def _named_builtin_receiver(
+        self, type_name: str, basis: str, *, assumed: bool = False
+    ) -> LengthReceiver:
         """Built-in receiver evidence that depends on a name meaning the built-in.
 
         A constructor call or an annotation only establishes the type while the
@@ -1518,7 +1596,7 @@ class CostComposer:
                 f"the analysed source binds the name '{type_name}', so it does not provably "
                 "refer to the built-in type"
             )
-        return LengthReceiver("builtin", type_name, basis)
+        return LengthReceiver("builtin", type_name, basis, assumed=assumed)
 
     def _builtin_annotation_is_ambiguous(self, type_name: str) -> bool:
         """Whether this source subclasses ``type_name`` and overrides ``__len__``.
@@ -1531,42 +1609,18 @@ class CostComposer:
         for class_def in sorted(self._class_definitions().values(), key=lambda c: c.lineno):
             if self._length_method_of_class(class_def)[0] is None:
                 continue
-            if self._derives_from_builtin(class_def, type_name):
+            if self._derives_from(class_def, type_name):
                 return True
         return False
 
-    def _derives_from_builtin(
-        self,
-        class_def: ast.ClassDef,
-        type_name: str,
-        depth: int = 0,
-        visited: Optional[Set[int]] = None,
-    ) -> bool:
-        """Whether ``class_def`` names ``type_name`` among its base classes."""
-        if depth >= _MAX_RECEIVER_DEPTH:
-            return False
-        visited = visited if visited is not None else set()
-        if id(class_def) in visited:
-            return False
-        visited.add(id(class_def))
-        for base in class_def.bases:
-            if not isinstance(base, ast.Name):
-                continue
-            if base.id == type_name:
-                return True
-            base_class, _ = self._unique_source_class(base.id)
-            if base_class is not None and self._derives_from_builtin(
-                base_class, type_name, depth + 1, visited
-            ):
-                return True
-        return False
-
-    def _class_receiver(self, name: str, basis: str) -> LengthReceiver:
+    def _class_receiver(
+        self, name: str, basis: str, *, assumed: bool = False
+    ) -> LengthReceiver:
         """Receiver evidence for a class this source defines under ``name``."""
         class_def, reason = self._unique_source_class(name)
         if class_def is None:
             return LengthReceiver.unknown(reason)
-        return LengthReceiver("class", class_def, basis)
+        return LengthReceiver("class", class_def, basis, assumed=assumed)
 
     def _resolve_length_receiver(
         self, scope_id: str, node: Optional[ast.AST], depth: int = 0
@@ -1579,20 +1633,20 @@ class CostComposer:
 
         # A display or literal constructs an exact built-in object.
         if isinstance(node, (ast.List, ast.ListComp)):
-            return self._proven_builtin_receiver("list", "list literal or comprehension")
+            return self._builtin_receiver("list", "list literal or comprehension")
         if isinstance(node, ast.Tuple):
-            return self._proven_builtin_receiver("tuple", "tuple literal")
+            return self._builtin_receiver("tuple", "tuple literal")
         if isinstance(node, (ast.Dict, ast.DictComp)):
-            return self._proven_builtin_receiver("dict", "dict literal or comprehension")
+            return self._builtin_receiver("dict", "dict literal or comprehension")
         if isinstance(node, (ast.Set, ast.SetComp)):
-            return self._proven_builtin_receiver("set", "set literal or comprehension")
+            return self._builtin_receiver("set", "set literal or comprehension")
         if isinstance(node, ast.JoinedStr):
-            return self._proven_builtin_receiver("str", "formatted string literal")
+            return self._builtin_receiver("str", "formatted string literal")
         if isinstance(node, ast.Constant):
             if isinstance(node.value, str):
-                return self._proven_builtin_receiver("str", "string literal")
+                return self._builtin_receiver("str", "string literal")
             if isinstance(node.value, bytes):
-                return self._proven_builtin_receiver("bytes", "bytes literal")
+                return self._builtin_receiver("bytes", "bytes literal")
             return LengthReceiver.unknown("a constant of a type that has no length")
         if isinstance(node, ast.BinOp):
             return self._resolve_operated_receiver(scope_id, node, depth)
@@ -1631,8 +1685,21 @@ class CostComposer:
                 # sequence operand means this is not a repetition at all.
                 if isinstance(count, (ast.List, ast.Tuple, ast.Dict, ast.Set, ast.JoinedStr)):
                     continue
-                return self._proven_builtin_receiver(
-                    sequence.detail, f"built-in '{sequence.detail}' repetition"
+                # The count operand is modelled as an integer, which is what
+                # the project already assumes for ``[0] * n`` allocations. A
+                # count that is positively identified as an object of a class
+                # defined here is not: its ``__rmul__`` decides the result
+                # type, so the repetition establishes nothing.
+                counter = self._resolve_length_receiver(scope_id, count, depth + 1)
+                if counter.kind == "class":
+                    return LengthReceiver.unknown(
+                        f"the repetition count in '{self._unparse(node)}' is an instance of "
+                        f"'{counter.detail.name}', whose __rmul__ decides the resulting type"
+                    )
+                return self._builtin_receiver(
+                    sequence.detail,
+                    f"built-in '{sequence.detail}' repetition by a count modelled as an integer",
+                    assumed=True,
                 )
             return LengthReceiver.unknown(
                 f"neither operand of '{self._unparse(node)}' is a proven built-in sequence"
@@ -1646,8 +1713,10 @@ class CostComposer:
                 and left.detail in sequence_types
                 and left.agrees_with(right)
             ):
-                return self._proven_builtin_receiver(
-                    left.detail, f"built-in '{left.detail}' concatenation"
+                return self._builtin_receiver(
+                    left.detail,
+                    f"built-in '{left.detail}' concatenation",
+                    assumed=True,
                 )
             return LengthReceiver.unknown(
                 f"the operands of '{self._unparse(node)}' are not both the same proven "
@@ -1657,8 +1726,10 @@ class CostComposer:
         if isinstance(node.op, ast.Mod):
             left = self._resolve_length_receiver(scope_id, node.left, depth + 1)
             if left.kind == "builtin" and left.detail in ("str", "bytes"):
-                return self._proven_builtin_receiver(
-                    left.detail, f"'{left.detail}' percent formatting"
+                return self._builtin_receiver(
+                    left.detail,
+                    f"'{left.detail}' percent formatting",
+                    assumed=True,
                 )
 
         return LengthReceiver.unknown(
@@ -1675,10 +1746,105 @@ class CostComposer:
         if name in SIZED_BUILTIN_TYPES:
             return self._named_builtin_receiver(name, f"'{name}()' constructor result")
         if self._classes_by_name().get(name):
-            return self._class_receiver(name, f"'{name}(...)' constructor result")
+            receiver = self._class_receiver(name, f"'{name}(...)' constructor result")
+            if receiver.kind == "class":
+                allocator = self._unestablished_allocator(receiver.detail)
+                if allocator is not None:
+                    return LengthReceiver.unknown(allocator)
+            return receiver
         return LengthReceiver.unknown(
             f"the return value of '{name}(...)' has no statically known type"
         )
+
+    def _unestablished_allocator(
+        self,
+        class_def: ast.ClassDef,
+        depth: int = 0,
+        visited: Optional[Set[int]] = None,
+    ) -> Optional[str]:
+        """Why instantiating ``class_def`` may not produce an instance of it.
+
+        ``cls(...)`` returns whatever ``cls.__new__`` returns, which a source
+        ``__new__`` can make an arbitrary object. Only the identity-preserving
+        shape is accepted: every ``return`` hands back ``super().__new__(cls)``
+        or ``object.__new__(cls)``. ``__new__`` inherited from a source base
+        class counts as well. Returns ``None`` when the constructor provably
+        produces an instance of the class.
+        """
+        if depth >= _MAX_RECEIVER_DEPTH:
+            return (
+                f"the base class chain of '{class_def.name}' is too deep to establish what "
+                "instantiating it returns"
+            )
+        visited = visited if visited is not None else set()
+        if id(class_def) in visited:
+            return None
+        visited.add(id(class_def))
+
+        for method in self.index.name_to_funcs.get("__new__", []):
+            owner = method.parent_scope_id or ""
+            if not owner.startswith("class:") or not owner.endswith(f"@{class_def.lineno}"):
+                continue
+            if self._returns_own_instance(method):
+                continue
+            return (
+                f"'{class_def.name}.__new__' decides what instantiating the class returns and "
+                "is not an identity-preserving allocator, so the object's type is not established"
+            )
+
+        for base in class_def.bases:
+            if not isinstance(base, ast.Name):
+                continue
+            base_class, _ = self._unique_source_class(base.id)
+            if base_class is None:
+                continue
+            inherited = self._unestablished_allocator(base_class, depth + 1, visited)
+            if inherited is not None:
+                return inherited
+        return None
+
+    def _returns_own_instance(self, method: FunctionInfo) -> bool:
+        """Whether a ``__new__`` provably returns an instance of its own class.
+
+        Accepts only ``return super().__new__(cls, ...)`` and
+        ``return object.__new__(cls, ...)``, on every return statement, with
+        ``super``/``object`` not rebound by the source and the class passed
+        through unchanged.
+        """
+        node = method.node
+        if not isinstance(node, ast.FunctionDef):
+            return False
+        first_parameter = method.positional_parameters[0] if method.positional_parameters else None
+        if first_parameter is None:
+            return False
+
+        returns = [n for n in iter_scope_nodes(node.body) if isinstance(n, ast.Return)]
+        if not returns:
+            return False
+        for statement in returns:
+            value = statement.value
+            if not isinstance(value, ast.Call) or not isinstance(value.func, ast.Attribute):
+                return False
+            if value.func.attr != "__new__":
+                return False
+            owner = value.func.value
+            if isinstance(owner, ast.Call) and isinstance(owner.func, ast.Name):
+                allocator = owner.func.id
+                if allocator != "super" or owner.args:
+                    return False
+            elif isinstance(owner, ast.Name):
+                allocator = owner.id
+                if allocator != "object":
+                    return False
+            else:
+                return False
+            if self._name_is_rebound_outside(allocator, None):
+                return False
+            if not value.args or not (
+                isinstance(value.args[0], ast.Name) and value.args[0].id == first_parameter
+            ):
+                return False
+        return True
 
     def _annotation_receiver(self, scope_id: str, annotation: Optional[ast.AST]) -> LengthReceiver:
         """Receiver evidence from a parameter annotation.
@@ -1700,9 +1866,13 @@ class CostComposer:
                         f"this source defines a subclass of '{annotation.id}' that overrides "
                         "__len__, so the annotated receiver's dispatch target is ambiguous"
                     )
-                return self._named_builtin_receiver(annotation.id, "parameter annotation")
+                return self._named_builtin_receiver(
+                    annotation.id, "parameter annotation", assumed=True
+                )
             if self._classes_by_name().get(annotation.id):
-                receiver = self._class_receiver(annotation.id, "parameter annotation")
+                receiver = self._class_receiver(
+                    annotation.id, "parameter annotation", assumed=True
+                )
                 if receiver.kind == "class" and self._subclass_overrides_length(receiver.detail):
                     return LengthReceiver.unknown(
                         f"a subclass of the annotated class '{annotation.id}' overrides __len__, "
@@ -1723,7 +1893,9 @@ class CostComposer:
                     f"this source defines a subclass of '{inferred}' that overrides __len__, "
                     "so the annotated receiver's dispatch target is ambiguous"
                 )
-            return self._named_builtin_receiver(inferred, "subscripted parameter annotation")
+            return self._named_builtin_receiver(
+                inferred, "subscripted parameter annotation", assumed=True
+            )
         return LengthReceiver.unknown(
             f"annotation '{self._unparse(annotation)}' does not establish a sized type"
         )
@@ -1748,16 +1920,29 @@ class CostComposer:
         bindings: List[LengthReceiver] = []
 
         if arguments is not None:
+            # A variadic parameter starts out as a fresh tuple or dict whatever
+            # its annotation says (the annotation describes the element type),
+            # but the body may rebind the name, so this is one binding among
+            # the others rather than an answer on its own.
             if arguments.vararg is not None and arguments.vararg.arg == name:
-                # ``*args`` is always a fresh tuple regardless of its annotation,
-                # which describes the element type rather than the parameter.
-                return self._proven_builtin_receiver("tuple", "'*args' parameter")
-            if arguments.kwarg is not None and arguments.kwarg.arg == name:
-                return self._proven_builtin_receiver("dict", "'**kwargs' parameter")
-            for argument in list(arguments.posonlyargs) + list(arguments.args) + list(arguments.kwonlyargs):
-                if argument.arg == name:
-                    bindings.append(self._annotation_receiver(scope_id, argument.annotation))
-                    break
+                bindings.append(
+                    self._builtin_receiver("tuple", "'*args' parameter")
+                )
+            elif arguments.kwarg is not None and arguments.kwarg.arg == name:
+                bindings.append(
+                    self._builtin_receiver("dict", "'**kwargs' parameter")
+                )
+            else:
+                for argument in (
+                    list(arguments.posonlyargs)
+                    + list(arguments.args)
+                    + list(arguments.kwonlyargs)
+                ):
+                    if argument.arg == name:
+                        bindings.append(
+                            self._annotation_receiver(scope_id, argument.annotation)
+                        )
+                        break
 
         statements = (
             self.index.module_statements
@@ -1780,11 +1965,18 @@ class CostComposer:
             elif isinstance(node, ast.AnnAssign):
                 if not (isinstance(node.target, ast.Name) and node.target.id == name):
                     continue
-                annotated = self._annotation_receiver(scope_id, node.annotation)
-                if annotated.kind != "unknown":
-                    bindings.append(annotated)
-                else:
-                    bindings.append(self._resolve_length_receiver(scope_id, node.value, depth + 1))
+                if node.value is None:
+                    # A bare declaration binds nothing; only the declared type
+                    # is available.
+                    bindings.append(self._annotation_receiver(scope_id, node.annotation))
+                    continue
+                # An annotated assignment carries two pieces of evidence. The
+                # initializer describes the object actually bound, so it is not
+                # discarded in favour of the declaration: both are recorded and
+                # have to agree, which keeps ``buffer: list = [0] * n`` constant
+                # while leaving ``value: list = Custom()`` unresolved.
+                bindings.append(self._annotation_receiver(scope_id, node.annotation))
+                bindings.append(self._resolve_length_receiver(scope_id, node.value, depth + 1))
             elif isinstance(node, ast.AugAssign):
                 if isinstance(node.target, ast.Name) and node.target.id == name:
                     bindings.append(LengthReceiver.unknown(
@@ -1936,13 +2128,14 @@ class CostComposer:
         receiver = self._resolve_length_receiver(scope_id, argument)
 
         if receiver.kind == "builtin":
+            strength = "modelled as" if receiver.assumed else "established as"
             return (
                 ComplexityClass.constant(),
                 True,
-                f"len({argument_source}) is O(1): receiver established as built-in "
+                f"len({argument_source}) is O(1): receiver {strength} built-in "
                 f"'{receiver.detail}' from {receiver.basis}. Built-in sized objects store their "
-                "length (modelled for the exact built-in type; a subclass overriding __len__ is "
-                "not covered by this assumption)",
+                "length; the bound holds for the exact built-in type and does not cover a "
+                "subclass overriding __len__",
             )
 
         if receiver.kind == "class":
@@ -1986,12 +2179,14 @@ class CostComposer:
                     "operation is therefore unresolved",
                 )
 
+            strength = "modelled to dispatch" if receiver.assumed else "dispatches"
             return (
                 method_cost.time_complexity,
                 True,
-                f"len({argument_source}) dispatches to {method_basis} (from {receiver.basis}); "
-                f"its composed cost {method_cost.time_complexity.big_o} is charged to the caller "
-                "without executing the method",
+                f"len({argument_source}) {strength} to {method_basis} (from "
+                f"{receiver.basis}); its composed cost "
+                f"{method_cost.time_complexity.big_o} is charged to the caller without "
+                "executing the method",
             )
 
         return (

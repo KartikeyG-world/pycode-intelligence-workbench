@@ -160,11 +160,15 @@ def search_all(arr, queries):
         binary_search(arr, 0, len(arr) - 1, q)
 """
     res = parse_and_analyze(code)
-    fa = {f["name"]: f["known_time_complexity"] for f in res.function_analyses}
-    # Both scopes call len() on unannotated parameters, so the composed costs
-    # are reported as known bounds with unresolved totals (issue #125).
-    assert fa["binary_search"] == "O(log n)"
-    assert fa["search_all"] == "O(n log n)"
+    fa = {f["name"]: f for f in res.function_analyses}
+    # binary_search takes its bounds from its own parameters and stays fully
+    # resolved. search_all calls len() on unannotated parameters, so its
+    # composed cost is the known bound and its total is unresolved (#125).
+    assert fa["binary_search"]["time_complexity"] == "O(log n)"
+    assert fa["binary_search"]["analysis_status"] == "COMPLETE"
+    assert fa["search_all"]["known_time_complexity"] == "O(n log n)"
+    assert fa["search_all"]["time_complexity"].startswith("Unknown")
+    assert fa["search_all"]["analysis_status"] == "PARTIAL"
 
 
 def test_a10_unsupported_mutual_recursion_unresolved_argument():
@@ -231,9 +235,14 @@ def caller(items):
     res = parse_and_analyze(code)
     # range(len(items)) bounds the loop, but len() on an unannotated parameter
     # is an unproven receiver (issue #125): the composed quadratic cost is the
-    # known bound while the total stays unresolved.
-    fa = {f["name"]: f["known_time_complexity"] for f in res.function_analyses}
-    assert fa["caller"] == "O(n²)"
+    # known bound while the total stays unresolved. The helper, which calls no
+    # len(), stays fully resolved.
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["caller"]["known_time_complexity"] == "O(n²)"
+    assert fa["caller"]["time_complexity"].startswith("Unknown")
+    assert fa["caller"]["analysis_status"] == "PARTIAL"
+    assert fa["helper"]["time_complexity"] == "O(n)"
+    assert fa["helper"]["analysis_status"] == "COMPLETE"
 
 
 def test_b4_helper_receives_half_input_size():
@@ -279,8 +288,11 @@ def caller(items):
     res = parse_and_analyze(code)
     # See test_b3: len() on an unannotated parameter keeps the total
     # unresolved, so the quadratic composition is the known bound (issue #125).
-    fa = {f["name"]: f["known_time_complexity"] for f in res.function_analyses}
-    assert fa["caller"] == "O(n²)"
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["caller"]["known_time_complexity"] == "O(n²)"
+    assert fa["caller"]["time_complexity"].startswith("Unknown")
+    assert fa["helper"]["time_complexity"] == "O(n)"
+    assert fa["helper"]["analysis_status"] == "COMPLETE"
 
 
 def test_b7_two_independent_input_sizes():
@@ -326,8 +338,11 @@ def caller(items):
     res = parse_and_analyze(code)
     # See test_b3: len() on an unannotated parameter keeps the total
     # unresolved, so the quadratic composition is the known bound (issue #125).
-    fa = {f["name"]: f["known_time_complexity"] for f in res.function_analyses}
-    assert fa["caller"] == "O(n²)"
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["caller"]["known_time_complexity"] == "O(n²)"
+    assert fa["caller"]["time_complexity"].startswith("Unknown")
+    assert fa["helper"]["time_complexity"] == "O(n)"
+    assert fa["helper"]["analysis_status"] == "COMPLETE"
 
 
 def test_b10_shadowed_identifier():

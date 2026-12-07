@@ -27,6 +27,7 @@ import pytest
 
 from app.analyzers.call_graph import CallGraph
 from app.analyzers.complexity_analyzer import ComplexityAnalyzer
+from app.analyzers.complexity_classes import ComplexityClass
 from app.analyzers.cost_composer import CostComposer
 from app.analyzers.function_index import FunctionIndex
 
@@ -464,7 +465,7 @@ def test_recursive_length_method_terminates_and_stays_unresolved(analyzer):
 
         def measure(value: Receiver):
             return len(value)
-    """, "binds __len__ by assignment"),
+    """, "binds __len__ outside a plain method definition"),
     # A decorator changes what the built-in ends up calling.
     ("""
         class Receiver:
@@ -945,6 +946,430 @@ def test_wildcard_import_leaves_the_binding_of_len_uncertain(analyzer):
     """)
     entry = _assert_unresolved_len(result)
     assert "wildcard import" in entry["reason"]
+
+
+# ------------------------------------------------------------------------------
+# Independent-review findings
+# ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("source", [
+    """
+    class Slow:
+        def __len__(self):
+            total = 0
+            for item in self.items:
+                total += 1
+            return total
+
+
+    def measure(*args):
+        args = Slow()
+        return len(args)
+    """,
+    """
+    class Slow:
+        def __len__(self):
+            total = 0
+            for item in self.items:
+                total += 1
+            return total
+
+
+    def measure(**options):
+        options = Slow()
+        return len(options)
+    """,
+    """
+    def measure(*args):
+        args = provide()
+        return len(args)
+    """,
+])
+def test_rebound_variadic_parameter_is_not_the_original_container(analyzer, source):
+    """A variadic parameter starts as a tuple/dict, but the body may rebind it."""
+    entry = _assert_unresolved_len(_analyze(analyzer, source))
+    # The rebinding disagrees with the initial tuple/dict, or is itself
+    # unestablished; either way the variadic origin no longer decides the type.
+    assert (
+        "more than one kind of object" in entry["reason"]
+        or "whose type is not established" in entry["reason"]
+    ), entry["reason"]
+
+
+@pytest.mark.parametrize("signature, receiver", [("*args", "args"), ("**options", "options")])
+def test_untouched_variadic_parameter_stays_constant(analyzer, signature, receiver):
+    result = _analyze(analyzer, f"""
+        def measure({signature}):
+            return len({receiver})
+    """)
+    scope = _assert_constant_len(result)
+    assert scope["time_complexity"] == "O(1)"
+    assert scope["analysis_status"] == "COMPLETE"
+
+
+@pytest.mark.parametrize("source", [
+    # The initializer builds an object of a class with a linear __len__.
+    """
+    class Slow:
+        def __len__(self):
+            total = 0
+            for item in self.items:
+                total += 1
+            return total
+
+
+    def measure():
+        value: list = Slow()
+        return len(value)
+    """,
+    # The initializer's type is not established at all.
+    """
+    def measure():
+        value: list = provide()
+        return len(value)
+    """,
+])
+def test_annotated_assignment_does_not_mask_its_initializer(analyzer, source):
+    """The declared type does not override what the assignment actually binds."""
+    _assert_unresolved_len(_analyze(analyzer, source))
+
+
+@pytest.mark.parametrize("initializer", ["[1, 2, 3]", "[0] * n", "list(source)"])
+def test_annotated_assignment_agreeing_with_its_initializer_stays_constant(
+    analyzer, initializer
+):
+    result = _analyze(analyzer, f"""
+        def measure(n, source):
+            value: list = {initializer}
+            return len(value)
+    """)
+    _assert_constant_len(result)
+
+
+@pytest.mark.parametrize("source, fragment", [
+    # A def followed by an assignment to the same name.
+    ("""
+    class Base:
+        def __len__(self):
+            total = 0
+            for item in self.items:
+                total += 1
+            return total
+
+
+    class Child(Base):
+        def __len__(self):
+            return 1
+
+        __len__ = external_callback
+
+
+    def measure(value: Child):
+        return len(value)
+    """, "binds __len__ outside a plain method definition"),
+    # A decorated override.
+    ("""
+    class Base:
+        def __len__(self):
+            total = 0
+            for item in self.items:
+                total += 1
+            return total
+
+
+    class Child(Base):
+        @property
+        def __len__(self):
+            return 1
+
+
+    def measure(value: Child):
+        return len(value)
+    """, "wrapped by decorator"),
+    # A conditional override.
+    ("""
+    class Base:
+        def __len__(self):
+            total = 0
+            for item in self.items:
+                total += 1
+            return total
+
+
+    class Child(Base):
+        if FLAG:
+            def __len__(self):
+                return 1
+
+
+    def measure(value: Child):
+        return len(value)
+    """, "defined conditionally"),
+    # Two overrides.
+    ("""
+    class Base:
+        def __len__(self):
+            total = 0
+            for item in self.items:
+                total += 1
+            return total
+
+
+    class Child(Base):
+        def __len__(self):
+            return 1
+
+        def __len__(self):
+            return 2
+
+
+    def measure(value: Child):
+        return len(value)
+    """, "defines __len__ more than once"),
+    # The name removed from the class body.
+    ("""
+    class Base:
+        def __len__(self):
+            total = 0
+            for item in self.items:
+                total += 1
+            return total
+
+
+    class Child(Base):
+        def __len__(self):
+            return 1
+
+        del __len__
+
+
+    def measure(value: Child):
+        return len(value)
+    """, "removes __len__ outside a plain method definition"),
+    # The name imported into the class body.
+    ("""
+    class Base:
+        def __len__(self):
+            total = 0
+            for item in self.items:
+                total += 1
+            return total
+
+
+    class Child(Base):
+        from helpers import __len__
+
+
+    def measure(value: Child):
+        return len(value)
+    """, "binds __len__ by an import"),
+    # The name bound by unpacking.
+    ("""
+    class Base:
+        def __len__(self):
+            total = 0
+            for item in self.items:
+                total += 1
+            return total
+
+
+    class Child(Base):
+        __len__, other = external_pair
+
+
+    def measure(value: Child):
+        return len(value)
+    """, "binds __len__ outside a plain method definition"),
+])
+def test_unresolved_override_does_not_fall_back_to_the_base_method(
+    analyzer, source, fragment
+):
+    """A present-but-unusable override is what len() reaches, not the inherited def."""
+    entry = _assert_unresolved_len(_analyze(analyzer, source))
+    assert fragment in entry["reason"], entry["reason"]
+
+
+def test_base_class_with_an_unresolved_length_blocks_inherited_resolution(analyzer):
+    """An unusable __len__ earlier in the lookup order is not skipped over."""
+    result = _analyze(analyzer, """
+        class First:
+            __len__ = external_callback
+
+
+        class Second:
+            def __len__(self):
+                total = 0
+                for item in self.items:
+                    total += 1
+                return total
+
+
+        class Child(First, Second):
+            pass
+
+
+        def measure(value: Child):
+            return len(value)
+    """)
+    entry = _assert_unresolved_len(result)
+    assert "binds a __len__ that cannot be resolved" in entry["reason"]
+
+
+def test_absent_override_still_inherits_the_base_method(analyzer):
+    """A class that simply defines no __len__ keeps inheriting one."""
+    result = _analyze(analyzer, """
+        class Base:
+            def __len__(self):
+                total = 0
+                for item in self.items:
+                    total += 1
+                return total
+
+
+        class Child(Base):
+            def extra(self):
+                return 1
+
+
+        def measure(value: Child):
+            return len(value)
+    """)
+    scope = _assert_constant_len(result)
+    assert scope["time_complexity"] == "O(n)"
+
+
+@pytest.mark.parametrize("source, owner", [
+    ("""
+    class Container:
+        def __new__(cls):
+            return external_object()
+
+        def __len__(self):
+            total = 0
+            for item in self.items:
+                total += 1
+            return total
+
+
+    def measure():
+        return len(Container())
+    """, "Container"),
+    ("""
+    class Factory:
+        def __new__(cls):
+            return external_object()
+
+
+    class Container(Factory):
+        def __len__(self):
+            total = 0
+            for item in self.items:
+                total += 1
+            return total
+
+
+    def measure():
+        return len(Container())
+    """, "Factory"),
+])
+def test_custom_new_invalidates_constructor_evidence(analyzer, source, owner):
+    """``cls(...)`` returns whatever ``__new__`` returns."""
+    entry = _assert_unresolved_len(_analyze(analyzer, source))
+    assert "is not an identity-preserving allocator" in entry["reason"]
+    assert f"'{owner}.__new__'" in entry["reason"]
+
+
+@pytest.mark.parametrize("allocator", ["super().__new__(cls)", "object.__new__(cls)"])
+def test_identity_preserving_new_keeps_constructor_evidence(analyzer, allocator):
+    result = _analyze(analyzer, f"""
+        class Container:
+            def __new__(cls):
+                return {allocator}
+
+            def __len__(self):
+                total = 0
+                for item in self.items:
+                    total += 1
+                return total
+
+
+        def measure():
+            return len(Container())
+    """)
+    measure = _scope(result, "measure")
+    assert _len_costs(measure) == []
+    assert measure["known_time_complexity"] == "O(n)"
+
+
+@pytest.mark.parametrize("source, strength", [
+    # The expression form itself determines the type.
+    ("""
+    def measure():
+        return len([1, 2, 3])
+    """, "established as"),
+    ("""
+    def measure(values):
+        return len(list(values))
+    """, "established as"),
+    # The type rests on a documented modelling assumption.
+    ("""
+    def measure(values: list):
+        return len(values)
+    """, "modelled as"),
+    ("""
+    def measure(n):
+        buffer = [0] * n
+        return len(buffer)
+    """, "modelled as"),
+])
+def test_reasoning_separates_guarantees_from_modelling_assumptions(
+    analyzer, source, strength
+):
+    """A syntactic guarantee and a modelling assumption are not stated alike."""
+    tree = ast.parse(textwrap.dedent(source))
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+    composer = CostComposer(
+        index=index,
+        call_graph=graph,
+        loop_analyzer=analyzer.loop_analyzer,
+        recursion_analyzer=analyzer.recursion_analyzer,
+        operation_analyzer=analyzer.operation_analyzer,
+    )
+    composer.compose_all()
+    sites = [s for s in graph.call_sites if s.callee_name == "len"]
+    assert len(sites) == 1
+    cost, complete, reason = composer._resolve_call_site_cost(sites[0])
+    assert complete is True
+    assert cost == ComplexityClass.constant()
+    assert strength in reason, reason
+
+
+def test_repetition_by_a_custom_count_establishes_nothing(analyzer):
+    """A custom right operand's __rmul__ decides the resulting type."""
+    result = _analyze(analyzer, """
+        class Weird:
+            def __rmul__(self, other):
+                return external_object()
+
+
+        def measure():
+            buffer = [0] * Weird()
+            return len(buffer)
+    """)
+    entry = _assert_unresolved_len(result)
+    assert "whose __rmul__ decides the resulting type" in entry["reason"]
+
+
+@pytest.mark.parametrize("count", ["5", "n", "cfg.size", "len(other)"])
+def test_repetition_by_an_integer_count_stays_constant(analyzer, count):
+    """An integer count is the project's existing allocation assumption."""
+    result = _analyze(analyzer, f"""
+        def measure(n, cfg, other: list):
+            buffer = [0] * {count}
+            return len(buffer)
+    """)
+    _assert_constant_len(result)
 
 
 # ------------------------------------------------------------------------------

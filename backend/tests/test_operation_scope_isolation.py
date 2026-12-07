@@ -78,7 +78,10 @@ def test_unused_nested_helper_does_not_charge_outer_or_module():
     assert not any("Sorting" in p for p in fa["outer"]["patterns"])
     assert result.analysis_scope == "module"
     assert result.known_time_complexity == "O(1)"
+    assert result.time_complexity.startswith("Unknown")
     assert not any("Sorting" in p for p in result.detected_patterns)
+    # The helper is still analysed as its own, fully resolved scope.
+    assert fa["unused_helper"]["analysis_status"] == "COMPLETE"
     # The helper itself is still analysed as its own scope.
     assert fa["unused_helper"]["time_complexity"] == "O(n log n)"
 
@@ -192,6 +195,10 @@ def test_nested_class_method_bodies_are_not_charged_to_enclosing():
     # ``len(values)`` on an unannotated parameter keeps the total unresolved
     # (issue #125); the class bodies still contribute nothing to ``outer``.
     assert fa["outer"]["known_time_complexity"] == "O(1)"
+    assert fa["outer"]["time_complexity"].startswith("Unknown")
+    # The method bodies remain fully resolved scopes of their own.
+    assert fa["run"]["time_complexity"] == "O(n log n)"
+    assert fa["grid"]["time_complexity"] == "O(n²)"
 
 
 @pytest.mark.parametrize("wrapper", [

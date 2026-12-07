@@ -5,6 +5,11 @@ from typing import Dict, Any, Iterator, List, Optional, Set, Tuple
 
 # ``except*`` (ast.TryStar) only exists on Python 3.11+.
 _TRY_NODES: Tuple[type, ...] = (ast.Try,) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ())
+_MATCH_NODE: Tuple[type, ...] = (ast.Match,) if hasattr(ast, "Match") else ()
+_BINDING_NODES: Tuple[type, ...] = (
+    ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor,
+    ast.With, ast.AsyncWith, ast.ExceptHandler, ast.NamedExpr,
+) + _MATCH_NODE
 
 
 def iter_compound_suites(stmt: ast.stmt) -> Iterator[List[ast.stmt]]:
@@ -368,6 +373,8 @@ class ClassInfo:
         lineno: int,
         parent_scope_id: Optional[str] = None,
         is_conditional: bool = False,
+        decorators: Optional[List[str]] = None,
+        has_unknown_decorator: bool = False,
     ):
         self.class_id = class_id
         self.name = name
@@ -376,6 +383,8 @@ class ClassInfo:
         self.lineno = lineno
         self.parent_scope_id = parent_scope_id
         self.is_conditional = is_conditional
+        self.decorators = decorators or []
+        self.has_unknown_decorator = has_unknown_decorator
         self.rebound_attributes: Set[str] = set()
 
 
@@ -539,6 +548,8 @@ class FunctionIndex:
                 bind(node.name, _SOURCE_BINDING)
             elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
                 bind(node.name, _SOURCE_BINDING)
+            elif hasattr(ast, "MatchMapping") and isinstance(node, ast.MatchMapping) and node.rest:
+                bind(node.rest, _SOURCE_BINDING)
         return origins
 
     def _collect_reassigned_origins(self, tree: ast.AST) -> Set[str]:
@@ -598,6 +609,14 @@ class FunctionIndex:
         if origin is None or self._is_reassigned(origin):
             return None
         return origin
+
+    def _inspect_decorators(
+        self, decorator_list: List[ast.expr], trusted: frozenset
+    ) -> Tuple[List[str], bool]:
+        """Returns decorator names and whether any decorator is outside ``trusted``."""
+        names = [name for dec in decorator_list if (name := _decorator_name(dec))]
+        has_unknown = any(not self.is_trusted_decorator(dec, trusted) for dec in decorator_list)
+        return names, has_unknown
 
     def is_trusted_decorator(self, dec: ast.AST, trusted: frozenset) -> bool:
         target = dec.func if isinstance(dec, ast.Call) else dec
@@ -747,20 +766,8 @@ class FunctionIndex:
                     else:
                         func_type = "function"
 
-                decorators: List[str] = []
-                for dec in stmt.decorator_list:
-                    if isinstance(dec, ast.Name):
-                        decorators.append(dec.id)
-                    elif isinstance(dec, ast.Attribute):
-                        decorators.append(dec.attr)
-                    elif isinstance(dec, ast.Call):
-                        if isinstance(dec.func, ast.Name):
-                            decorators.append(dec.func.id)
-                        elif isinstance(dec.func, ast.Attribute):
-                            decorators.append(dec.func.attr)
-
-                has_unknown_dec = any(
-                    not self.is_trusted_decorator(dec, TRUSTED_FUNCTION_DECORATORS) for dec in stmt.decorator_list
+                decorators, has_unknown_dec = self._inspect_decorators(
+                    stmt.decorator_list, TRUSTED_FUNCTION_DECORATORS
                 )
 
                 if parent_scope_type == "class":
@@ -818,6 +825,9 @@ class FunctionIndex:
                 class_name = stmt.name
                 class_qualname = f"{parent_qualname}.{class_name}" if parent_qualname else class_name
                 class_id = f"class:{class_qualname}@{stmt.lineno}"
+                class_decorators, class_has_unknown_dec = self._inspect_decorators(
+                    stmt.decorator_list, TRUSTED_CLASS_DECORATORS
+                )
                 class_info = ClassInfo(
                     class_id=class_id,
                     name=class_name,
@@ -826,6 +836,8 @@ class FunctionIndex:
                     lineno=stmt.lineno,
                     parent_scope_id=parent_id,
                     is_conditional=conditional,
+                    decorators=class_decorators,
+                    has_unknown_decorator=class_has_unknown_dec,
                 )
                 self.classes[class_id] = class_info
                 self.name_to_classes.setdefault(class_name, []).append(class_info)
@@ -856,12 +868,13 @@ class FunctionIndex:
 
         for func_info in self.functions.values():
             if func_info.func_id == "<module>":
-                # For module level, assignments create module-level variables
-                for stmt in self.module_statements:
-                    for target in self._extract_assignment_targets(stmt):
-                        func_info.local_variables.add(target)
-                        if target in known_function_names:
-                            func_info.shadowed_names.add(target)
+                # For module level, assignments and bindings create module-level variables
+                for child in iter_scope_nodes(self.module_statements):
+                    if isinstance(child, _BINDING_NODES):
+                        for target in self._extract_assignment_targets(child):
+                            func_info.local_variables.add(target)
+                            if target in known_function_names:
+                                func_info.shadowed_names.add(target)
                 continue
 
             node = func_info.node
@@ -874,10 +887,10 @@ class FunctionIndex:
                 if p in known_function_names:
                     func_info.shadowed_names.add(p)
 
-            # Discover assigned variables within function body (not in nested
+            # Discover bound variables within function body (not in nested
             # defs, classes or lambdas, including those inside compound suites)
             for child in iter_scope_nodes(node.body):
-                if isinstance(child, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
+                if isinstance(child, _BINDING_NODES):
                     for target in self._extract_assignment_targets(child):
                         func_info.local_variables.add(target)
                         if target in known_function_names:
@@ -898,6 +911,32 @@ class FunctionIndex:
                 stack.append(curr.value)
         return names
 
+    @staticmethod
+    def _extract_pattern_names(pattern: ast.AST) -> List[str]:
+        """Recursively extracts captured variable names from structural pattern-matching nodes."""
+        names: List[str] = []
+        stack: List[ast.AST] = [pattern]
+        while stack:
+            curr = stack.pop()
+            if isinstance(curr, ast.MatchAs):
+                if curr.name:
+                    names.append(curr.name)
+                if curr.pattern is not None:
+                    stack.append(curr.pattern)
+            elif isinstance(curr, ast.MatchStar):
+                if curr.name:
+                    names.append(curr.name)
+            elif isinstance(curr, ast.MatchMapping):
+                if curr.rest:
+                    names.append(curr.rest)
+                stack.extend(reversed(curr.patterns))
+            elif isinstance(curr, (ast.MatchSequence, ast.MatchOr)):
+                stack.extend(reversed(curr.patterns))
+            elif isinstance(curr, ast.MatchClass):
+                stack.extend(reversed(curr.kwd_patterns))
+                stack.extend(reversed(curr.patterns))
+        return names
+
     def _extract_assignment_targets(self, node: ast.AST) -> List[str]:
         targets: List[str] = []
         if isinstance(node, ast.Assign):
@@ -909,13 +948,25 @@ class FunctionIndex:
             targets.extend(self._extract_target_names(node.target))
         elif isinstance(node, (ast.For, ast.AsyncFor)):
             targets.extend(self._extract_target_names(node.target))
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    targets.extend(self._extract_target_names(item.optional_vars))
+        elif isinstance(node, ast.ExceptHandler):
+            if node.name:
+                targets.append(node.name)
+        elif isinstance(node, ast.NamedExpr):
+            targets.extend(self._extract_target_names(node.target))
+        elif hasattr(ast, "Match") and isinstance(node, ast.Match):
+            for case in node.cases:
+                targets.extend(self._extract_pattern_names(case.pattern))
         return targets
 
     def _collect_module_rebound_names(self) -> Set[str]:
         """Collects names bound or deleted anywhere in module execution scope (including compound suites)."""
         rebound: Set[str] = set()
         for child in iter_scope_nodes(self.module_statements):
-            if isinstance(child, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
+            if isinstance(child, _BINDING_NODES):
                 rebound.update(self._extract_assignment_targets(child))
             elif isinstance(child, ast.Delete):
                 for target in child.targets:
@@ -926,7 +977,7 @@ class FunctionIndex:
         """Records class-body attribute assignments or deletions that can overwrite methods."""
         for class_info in self.classes.values():
             for child in iter_scope_nodes(class_info.node.body):
-                if isinstance(child, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
+                if isinstance(child, _BINDING_NODES):
                     for target in self._extract_assignment_targets(child):
                         class_info.rebound_attributes.add(target)
                 elif isinstance(child, ast.Delete):
@@ -1008,6 +1059,10 @@ class FunctionIndex:
                 return True
         return False
 
+    def _has_dynamic_class_modifiers(self, class_info: ClassInfo) -> bool:
+        """True if class creation involves an unknown class decorator or custom metaclass."""
+        return class_info.has_unknown_decorator or self._has_custom_metaclass(class_info)
+
     def _resolve_lexically_visible_classes(
         self, owner_class: ClassInfo, base_name: str, *, check_shadowing: bool = False
     ) -> Tuple[Optional[str], List[ClassInfo]]:
@@ -1044,10 +1099,12 @@ class FunctionIndex:
         return None, []
 
     def _resolve_single_local_base(
-        self, owner_class: ClassInfo, *, allow_custom_metaclass: bool = False
+        self, owner_class: ClassInfo, *, allow_dynamic_modifiers: bool = False
     ) -> Optional[ClassInfo]:
         """Resolves the unique statically known local base class for single-inheritance ``owner_class``."""
-        if owner_class.is_conditional or (not allow_custom_metaclass and self._has_custom_metaclass(owner_class)):
+        if owner_class.is_conditional or (
+            not allow_dynamic_modifiers and self._has_dynamic_class_modifiers(owner_class)
+        ):
             return None
         if len(owner_class.node.bases) != 1:
             return None
@@ -1073,7 +1130,9 @@ class FunctionIndex:
         if len(candidates) != 1:
             return None
         candidate = candidates[0]
-        if candidate.is_conditional or (not allow_custom_metaclass and self._has_custom_metaclass(candidate)):
+        if candidate.is_conditional or (
+            not allow_dynamic_modifiers and self._has_dynamic_class_modifiers(candidate)
+        ):
             return None
         if candidate.class_id == owner_class.class_id:
             return None
@@ -1113,17 +1172,17 @@ class FunctionIndex:
                             queue.append(cand)
         return mi_affected
 
-    def _has_ancestor_custom_metaclass(self, start_class: ClassInfo) -> bool:
-        """True if ``start_class`` or any statically resolvable ancestor declares a custom metaclass."""
-        if self._has_custom_metaclass(start_class):
+    def _has_ancestor_dynamic_class_modifiers(self, start_class: ClassInfo) -> bool:
+        """True if ``start_class`` or any statically resolvable ancestor has an unknown class decorator or custom metaclass."""
+        if self._has_dynamic_class_modifiers(start_class):
             return True
         visited: Set[str] = {start_class.class_id}
         curr: Optional[ClassInfo] = start_class
         while curr is not None:
-            next_base = self._resolve_single_local_base(curr, allow_custom_metaclass=True)
+            next_base = self._resolve_single_local_base(curr, allow_dynamic_modifiers=True)
             if next_base is None or next_base.class_id in visited:
                 break
-            if self._has_custom_metaclass(next_base):
+            if self._has_dynamic_class_modifiers(next_base):
                 return True
             visited.add(next_base.class_id)
             curr = next_base
@@ -1144,7 +1203,7 @@ class FunctionIndex:
 
         if current_class.class_id in self._mi_affected_classes:
             return None
-        if self._has_ancestor_custom_metaclass(current_class):
+        if self._has_ancestor_dynamic_class_modifiers(current_class):
             return None
 
         visited: Set[str] = {current_class.class_id}
@@ -1156,7 +1215,7 @@ class FunctionIndex:
                 next_base is None
                 or next_base.class_id in visited
                 or next_base.class_id in self._mi_affected_classes
-                or self._has_custom_metaclass(next_base)
+                or self._has_dynamic_class_modifiers(next_base)
             ):
                 return None
             visited.add(next_base.class_id)
@@ -1167,7 +1226,11 @@ class FunctionIndex:
             matches = self.class_methods.get((next_base.class_id, attr_name), [])
             if len(matches) == 1:
                 target = matches[0]
-                if target.is_conditional or target.func_type == "property":
+                if (
+                    target.is_conditional
+                    or target.func_type == "property"
+                    or target.has_unknown_decorator
+                ):
                     return None
                 return target
             if len(matches) > 1:

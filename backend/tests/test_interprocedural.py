@@ -1703,3 +1703,365 @@ class Child(Base):
     assert res.call_graph_complete is False
     assert res.analysis_status == "PARTIAL"
     assert res.known_time_complexity == "O(n)"
+
+
+@pytest.mark.parametrize("binding_code", [
+    # A with-target shadows the built-in super throughout the function.
+    """
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        with manager() as super:
+            pass
+        return super().work()
+""",
+    # An exception target also binds a function-local name.
+    """
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        try:
+            pass
+        except Exception as super:
+            pass
+        return super().work()
+""",
+])
+def test_issue_93_with_and_except_bindings_shadow_super(parser, binding_code):
+    tree, err = parser.parse_code(binding_code)
+    assert err is None
+
+    graph = CallGraph(FunctionIndex.from_ast(tree))
+    work_sites = [s for s in graph.call_sites if s.callee_name == "work"]
+
+    assert len(work_sites) == 1
+    assert work_sites[0].is_resolved is False
+    assert work_sites[0].unresolved_reason == "dynamic_dispatch:work"
+
+
+@pytest.mark.parametrize("binding_code", [
+    # A match capture rebinds the module-level Base name.
+    """
+class Base:
+    def work(self):
+        return 1
+
+match value:
+    case Base:
+        pass
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # A walrus assignment rebinds the module-level Base name.
+    """
+class Base:
+    def work(self):
+        return 1
+
+(Base := object)
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+])
+def test_issue_93_match_and_walrus_base_rebindings_stay_unresolved(parser, binding_code):
+    tree, err = parser.parse_code(binding_code)
+    assert err is None
+
+    graph = CallGraph(FunctionIndex.from_ast(tree))
+    work_sites = [s for s in graph.call_sites if s.callee_name == "work"]
+
+    assert len(work_sites) == 1
+    assert work_sites[0].is_resolved is False
+    assert work_sites[0].unresolved_reason == "dynamic_dispatch:work"
+
+
+@pytest.mark.parametrize("binding_code", [
+    # MatchStar inside sequence pattern rebinds Base
+    """
+class Base:
+    def work(self):
+        return 1
+
+match values:
+    case [first, *Base]:
+        pass
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # MatchMapping.rest rebinds Base
+    """
+class Base:
+    def work(self):
+        return 1
+
+match mapping:
+    case {"a": x, **Base}:
+        pass
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Nested MatchClass and MatchOr captures rebind Base
+    """
+class Box:
+    pass
+
+class Base:
+    def work(self):
+        return 1
+
+match item:
+    case Box(value=Other) | [Box(Base)]:
+        pass
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Async with and class-body walrus rebind method/super
+    """
+class Base:
+    def work(self):
+        return 1
+    if cond:
+        (work := replacement)
+
+class Child(Base):
+    async def work(self):
+        async with mgr() as super:
+            return super().work()
+""",
+    # Module-level ExceptHandler cleanup clobbers/deletes prior Base
+    """
+class Base:
+    def work(self):
+        return 1
+
+try:
+    risky()
+except Exception as Base:
+    pass
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+])
+def test_issue_93_nested_patterns_async_with_and_except_cleanup_stay_unresolved(parser, binding_code):
+    tree, err = parser.parse_code(binding_code)
+    assert err is None
+
+    graph = CallGraph(FunctionIndex.from_ast(tree))
+    work_sites = [s for s in graph.call_sites if s.callee_name == "work"]
+
+    assert len(work_sites) == 1
+    assert work_sites[0].is_resolved is False
+    assert work_sites[0].unresolved_reason == "dynamic_dispatch:work"
+
+
+def test_issue_93_match_value_and_comprehension_target_do_not_rebind_super_or_base(analyzer, parser):
+    """MatchValue dotted attribute and comprehension loop variables must not falsely block super()."""
+    code = """
+class Holder:
+    Base = 42
+
+class Base:
+    def work(self, arr):
+        for x in arr:
+            pass
+
+match value:
+    case Holder.Base:
+        pass
+
+def unrelated(items):
+    return [super for super in items]
+
+class Child(Base):
+    def work(self, arr):
+        return super().work(arr)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+
+    base_work = _func_by_qualname(index, "Base.work")
+    child_work = _func_by_qualname(index, "Child.work")
+    assert base_work.func_id in graph.adj_list[child_work.func_id]
+    assert graph.unresolved_calls == []
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is True
+    assert res.analysis_status == "COMPLETE"
+
+
+@pytest.mark.parametrize("code", [
+    # Arbitrary decorator on child/owner class
+    """
+def cls_dec(cls):
+    return cls
+
+class Base:
+    def work(self):
+        return 1
+
+@cls_dec
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Arbitrary decorator on base/target class
+    """
+def cls_dec(cls):
+    return cls
+
+@cls_dec
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Arbitrary decorator on grandparent ancestor class
+    """
+def cls_dec(cls):
+    return cls
+
+@cls_dec
+class GrandParent:
+    pass
+
+class Parent(GrandParent):
+    def work(self):
+        return 1
+
+class Child(Parent):
+    def work(self):
+        return super().work()
+""",
+    # Local/unimported @dataclass is untrusted as a class decorator
+    """
+def dataclass(cls):
+    return cls
+
+@dataclass
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Arbitrary decorator on the target method in Base
+    """
+def method_dec(fn):
+    return fn
+
+class Base:
+    @method_dec
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+])
+def test_issue_93_arbitrary_class_or_target_method_decorators_stay_unresolved(analyzer, parser, code):
+    """Arbitrary decorators on owner class, ancestor classes, or target methods prevent speculative super() edges."""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+    work_sites = [s for s in graph.call_sites if s.callee_name == "work"]
+    assert len(work_sites) == 1
+    assert work_sites[0].is_resolved is False
+    assert work_sites[0].unresolved_reason == "dynamic_dispatch:work"
+    assert work_sites[0] in graph.unresolved_calls
+
+    base_work = _func_by_qualname(index, "Base.work") if "class Base:" in code else _func_by_qualname(index, "Parent.work")
+    child_work = _func_by_qualname(index, "Child.work")
+    assert base_work.func_id not in graph.adj_list.get(child_work.func_id, set())
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is False
+    assert res.analysis_status == "PARTIAL"
+
+
+@pytest.mark.parametrize("code", [
+    # Trusted standard-library class decorator on Base and Child
+    """
+from dataclasses import dataclass
+
+@dataclass
+class Base:
+    def work(self, arr):
+        for x in arr:
+            pass
+
+@dataclass
+class Child(Base):
+    def work(self, arr):
+        return super().work(arr)
+""",
+    # Trusted method decorator (@functools.lru_cache) on target method
+    """
+from functools import lru_cache
+
+class Base:
+    @lru_cache(maxsize=16)
+    def work(self, arr):
+        for x in arr:
+            pass
+
+class Child(Base):
+    def work(self, arr):
+        return super().work(arr)
+""",
+    # Trusted @staticmethod on target method invoked from normal method
+    """
+class Base:
+    @staticmethod
+    def work(arr):
+        for x in arr:
+            pass
+
+class Child(Base):
+    def work(self, arr):
+        return super().work(arr)
+""",
+])
+def test_issue_93_trusted_class_and_target_method_decorators_resolve_super(analyzer, parser, code):
+    """Verified standard-library class and target-method decorators remain compatible with super() resolution."""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+    base_work = _func_by_qualname(index, "Base.work")
+    child_work = _func_by_qualname(index, "Child.work")
+
+    assert base_work.func_id in graph.adj_list[child_work.func_id]
+    assert graph.unresolved_calls == []
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is True
+    assert res.analysis_status == "COMPLETE"

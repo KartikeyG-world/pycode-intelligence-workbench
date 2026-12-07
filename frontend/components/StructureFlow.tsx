@@ -42,7 +42,11 @@ const CustomStructureNode = ({ data }: { data: CustomNodeData }) => {
         return {
           icon: <Repeat className="w-3 h-3 text-emerald-400" />,
           border: "border-emerald-500/50 bg-emerald-950/40 text-emerald-200",
-          tag: data.complexity || "LOOP",
+          tag: data.label?.trim().toLowerCase().startsWith("async for")
+            ? "ASYNC FOR"
+            : data.complexity && data.complexity !== "UNKNOWN"
+              ? data.complexity
+              : "LOOP",
         };
       case "conditional":
         return {
@@ -120,7 +124,7 @@ const CustomStructureNode = ({ data }: { data: CustomNodeData }) => {
       )}
     </div>
   );
-};
+};  
 
 const nodeTypes = {
   custom: CustomStructureNode,
@@ -246,8 +250,6 @@ const { flowNodes, flowEdges } = useMemo(() => {
       },
     }));
 
-  console.log("FLOW NODES:", flowNodes);
-  console.log("FLOW EDGES:", flowEdges);
 
   return { flowNodes, flowEdges };
 

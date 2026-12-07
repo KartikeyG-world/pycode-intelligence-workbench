@@ -266,3 +266,58 @@ def test_syntax_error_handling(parser):
     assert err is not None
     assert err.line == 1
     assert "syntax" in err.message.lower() or "expected" in err.message.lower()
+
+
+def test_print_unknown_value_unresolved_formatting(analyzer, parser):
+    code = """
+def display(value):
+    print(value)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert not res.analysis_complete
+    assert res.analysis_status == "PARTIAL"
+    assert any("__str__" in u["reason"] or "__repr__" in u["reason"] or "print" in u["operation"] for u in res.unresolved_costs)
+
+
+def test_print_custom_stream_unresolved_writer(analyzer, parser):
+    code = """
+def write_log(writer):
+    print("ready", file=writer)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert not res.analysis_complete
+    assert res.analysis_status == "PARTIAL"
+    assert any("stream" in u["reason"] or "write" in u["reason"] or "print" in u["operation"] for u in res.unresolved_costs)
+
+
+def test_print_custom_stream_attribute_unresolved_writer(analyzer, parser):
+    code = """
+class CustomStream:
+    stdout = None
+
+def write_log():
+    print("ready", file=CustomStream.stdout)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert not res.analysis_complete
+    assert res.analysis_status == "PARTIAL"
+
+
+def test_print_standard_sys_stream_remains_constant(analyzer, parser):
+    code = """
+import sys
+
+def write_log():
+    print("ready", file=sys.stdout)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(1)"
+    assert res.analysis_complete

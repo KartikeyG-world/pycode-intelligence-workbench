@@ -981,135 +981,109 @@ class CostComposer:
             has_custom_stream = False
             if call and call.keywords:
                 for kw in call.keywords:
-                    if kw.arg == "file" and not (isinstance(kw.value, ast.Constant) and kw.value.value is None):
-                        if isinstance(kw.value, ast.Attribute) and kw.value.attr in ("stdout", "stderr"):
-                            pass
-                        else:
+                    if kw.arg == "file" and not (
+                        isinstance(kw.value, ast.Constant) and kw.value.value is None
+                    ):
+                        if not self._is_standard_print_stream(site, kw.value):
                             has_custom_stream = True
 
             if has_custom_stream:
                 return ComplexityClass.unknown("custom stream writer on print()"), False, "print() to custom file/stream object has unresolved write() cost"
 
-            has_container_arg = False
-            has_unresolved_arg = False
-            unresolved_arg_name = ""
-
-            if call and call.args:
-                for arg in call.args:
-                    if isinstance(arg, (ast.List, ast.Dict, ast.Set, ast.Tuple, ast.ListComp)):
-                        has_container_arg = True
-                    elif isinstance(arg, ast.Name):
-                        if any(kw in arg.id.lower() for kw in ("arr", "list", "items", "matrix", "grid", "data")):
-                            has_container_arg = True
-                        elif any(kw in arg.id.lower() for kw in ("obj", "entity", "model", "record", "custom")):
-                            has_unresolved_arg = True
-                            unresolved_arg_name = arg.id
-                    elif isinstance(arg, ast.Call):
-                        has_unresolved_arg = True
-                        unresolved_arg_name = ast.unparse(arg) if hasattr(ast, "unparse") else "call"
-
-            if has_unresolved_arg:
-                return (
-                    ComplexityClass.unknown(f"unresolved representation for '{unresolved_arg_name}'"),
-                    False,
-                    f"print() with custom object or call '{unresolved_arg_name}' has unresolved __str__/__repr__ cost",
+            formatting_arguments = list(call.args) if call else []
+            if call:
+                formatting_arguments.extend(
+                    kw.value for kw in call.keywords
+                    if kw.arg not in (None, "file")
                 )
 
-            if has_container_arg:
-                arg_work, _, _ = self._evaluate_nested_call_args(call)
-                total_cost = ComplexityClass.dominant_of(ComplexityClass.linear(), arg_work)
-                return total_cost, True, "print() formatting and stream write proportional to container size O(n) (assuming primitive element representation); call arguments evaluated in " + arg_work.big_o
-
-            arg_work, _, _ = self._evaluate_nested_call_args(call)
-            if arg_work > ComplexityClass.constant():
-                return arg_work, True, f"print() call-argument construction evaluated in {arg_work.big_o}; bounded output stream write is O(1)"
-            return ComplexityClass.constant(), True, "print() with scalar/constant arguments evaluates in O(1) (assuming bounded output stream write)"
-
-        if fname == "len":
-            return ComplexityClass.constant(), True, "len() on established built-in sized container is O(1) (assuming standard __len__)"
-
-        if fname == "range":
-            return ComplexityClass.constant(), True, "range() constructor returns iterator object in O(1) time and space"
-
-        if fname == "sum" and call and len(call.args) >= 2:
-            start_arg = call.args[1]
-            if isinstance(start_arg, (ast.List, ast.Tuple)) or (
-                isinstance(start_arg, ast.Call)
-                and isinstance(start_arg.func, ast.Name)
-                and start_arg.func.id in ("list", "tuple")
-            ):
-                first_arg = call.args[0]
-                if isinstance(first_arg, ast.ListComp):
-                    outer_var = "n"
-                    loop_target_name = None
-                    if first_arg.generators:
-                        gen = first_arg.generators[0]
-                        if isinstance(gen.target, ast.Name):
-                            loop_target_name = gen.target.id
-                        if isinstance(gen.iter, ast.Call) and gen.iter.args:
-                            a0 = gen.iter.args[0]
-                            if isinstance(a0, ast.Name):
-                                outer_var = a0.id
-
-                    # 1. Empty inner lists: sum([[] for _ in range(n)], []) -> Theta(k)
-                    if (isinstance(first_arg.elt, (ast.List, ast.Tuple)) and len(first_arg.elt.elts) == 0) or (
-                        isinstance(first_arg.elt, ast.Call)
-                        and isinstance(first_arg.elt.func, ast.Name)
-                        and first_arg.elt.func.id in ("list", "tuple")
-                        and len(first_arg.elt.args) == 0
-                    ):
-                        return (
-                            ComplexityClass.linear(outer_var),
-                            True,
-                            f"sum() with container start argument on {outer_var} empty inner lists evaluates in Theta({outer_var}) (zero elements copied, Theta({outer_var}) list allocation/dispatch operations: T(k) = Theta(k + sum sum 0) = Theta(k))",
-                        )
-
-                    # 2. Unequal / ragged inner lists depending on loop index (e.g. [0] * i or list(range(i)))
-                    is_ragged = False
-                    if loop_target_name:
-                        for n in ast.walk(first_arg.elt):
-                            if isinstance(n, ast.Name) and n.id == loop_target_name:
-                                is_ragged = True
-                                break
-                    if is_ragged:
-                        return (
-                            ComplexityClass.polynomial(3.0, outer_var),
-                            True,
-                            f"sum() with container start argument on {outer_var} ragged inner lists (l_i = {loop_target_name}) repeatedly concatenates in T({outer_var}) = Theta({outer_var} + sum_{{i=1}}^{{{outer_var}}} sum_{{j=1}}^i j) = Theta({outer_var}^3)",
-                        )
-
-                    # 3. Parameterized equal-size inner lists: [[0] * m for _ in range(k)]
-                    if isinstance(first_arg.elt, ast.BinOp) and isinstance(first_arg.elt.op, ast.Mult):
-                        inner_var = None
-                        if isinstance(first_arg.elt.left, ast.Name):
-                            inner_var = first_arg.elt.left.id
-                        elif isinstance(first_arg.elt.right, ast.Name):
-                            inner_var = first_arg.elt.right.id
-
-                        if inner_var and inner_var != outer_var:
-                            return (
-                                ComplexityClass.multi_variable(f"{inner_var}*{outer_var}^2"),
-                                True,
-                                f"sum() with container start argument on {outer_var} parameterized inner lists of length {inner_var} scales as Theta({outer_var} + {inner_var}*{outer_var}^2) = Theta({inner_var}*{outer_var}^2)",
-                            )
-                        return (
-                            ComplexityClass.polynomial(3.0, outer_var),
-                            True,
-                            f"sum() with container start argument on {outer_var} parameterized inner lists of length {outer_var} scales as Theta({outer_var} + {outer_var}*{outer_var}^2) = Theta({outer_var}^3)",
-                        )
-                    elif isinstance(first_arg.elt, ast.ListComp):
-                        return (
-                            ComplexityClass.polynomial(3.0, outer_var),
-                            True,
-                            f"sum() with container start argument on 2D nested comprehension scales as Theta({outer_var}^3)",
-                        )
-
-                    # 4. Fixed positive bounded inner lists: [[1, 2] for _ in range(n)]
+            for arg in formatting_arguments:
+                if self._argument_may_require_custom_formatting(arg):
                     return (
-                        ComplexityClass.polynomial(2.0, outer_var),
-                        True,
-                        f"sum() with container start argument on {outer_var} inner lists of fixed bounded length c=O(1) repeatedly concatenates in T({outer_var}) = Theta({outer_var} + sum_{{i=1}}^{{{outer_var}}} sum_{{j=1}}^i l_j) = Theta({outer_var}^2)",
+                        ComplexityClass.unknown("unresolved print() formatting"),
+                        False,
+                        f"print() argument {ast.unparse(arg) if hasattr(ast, 'unparse') else 'argument'} may invoke custom __str__/__repr__; representation cost is unresolved",
                     )
+
+            if call and len(call.args) >= 2:
+                start_arg = call.args[1]
+                if isinstance(start_arg, (ast.List, ast.Tuple)) or (
+                    isinstance(start_arg, ast.Call)
+                    and isinstance(start_arg.func, ast.Name)
+                    and start_arg.func.id in ("list", "tuple")
+                ):
+                    first_arg = call.args[0]
+                    if isinstance(first_arg, ast.ListComp):
+                        outer_var = "n"
+                        loop_target_name = None
+                        if first_arg.generators:
+                            gen = first_arg.generators[0]
+                            if isinstance(gen.target, ast.Name):
+                                loop_target_name = gen.target.id
+                            if isinstance(gen.iter, ast.Call) and gen.iter.args:
+                                a0 = gen.iter.args[0]
+                                if isinstance(a0, ast.Name):
+                                    outer_var = a0.id
+
+                        # 1. Empty inner lists: sum([[] for _ in range(n)], []) -> Theta(k)
+                        if (isinstance(first_arg.elt, (ast.List, ast.Tuple)) and len(first_arg.elt.elts) == 0) or (
+                            isinstance(first_arg.elt, ast.Call)
+                            and isinstance(first_arg.elt.func, ast.Name)
+                            and first_arg.elt.func.id in ("list", "tuple")
+                            and len(first_arg.elt.args) == 0
+                        ):
+                            return (
+                                ComplexityClass.linear(outer_var),
+                                True,
+                                f"sum() with container start argument on {outer_var} empty inner lists evaluates in Theta({outer_var}) (zero elements copied, Theta({outer_var}) list allocation/dispatch operations: T(k) = Theta(k + sum sum 0) = Theta(k))",
+                            )
+
+                        # 2. Unequal / ragged inner lists depending on loop index (e.g. [0] * i or list(range(i)))
+                        is_ragged = False
+                        if loop_target_name:
+                            for n in ast.walk(first_arg.elt):
+                                if isinstance(n, ast.Name) and n.id == loop_target_name:
+                                    is_ragged = True
+                                    break
+                        if is_ragged:
+                            return (
+                                ComplexityClass.polynomial(3.0, outer_var),
+                                True,
+                                f"sum() with container start argument on {outer_var} ragged inner lists (l_i = {loop_target_name}) repeatedly concatenates in T({outer_var}) = Theta({outer_var} + sum_{{i=1}}^{{{outer_var}}} sum_{{j=1}}^i j) = Theta({outer_var}^3)",
+                            )
+
+                        # 3. Parameterized equal-size inner lists: [[0] * m for _ in range(k)]
+                        if isinstance(first_arg.elt, ast.BinOp) and isinstance(first_arg.elt.op, ast.Mult):
+                            inner_var = None
+                            if isinstance(first_arg.elt.left, ast.Name):
+                                inner_var = first_arg.elt.left.id
+                            elif isinstance(first_arg.elt.right, ast.Name):
+                                inner_var = first_arg.elt.right.id
+
+                            if inner_var and inner_var != outer_var:
+                                return (
+                                    ComplexityClass.multi_variable(f"{inner_var}*{outer_var}^2"),
+                                    True,
+                                    f"sum() with container start argument on {outer_var} parameterized inner lists of length {inner_var} scales as Theta({outer_var} + {inner_var}*{outer_var}^2) = Theta({inner_var}*{outer_var}^2)",
+                                )
+                            return (
+                                ComplexityClass.polynomial(3.0, outer_var),
+                                True,
+                                f"sum() with container start argument on {outer_var} parameterized inner lists of length {outer_var} scales as Theta({outer_var} + {outer_var}*{outer_var}^2) = Theta({outer_var}^3)",
+                            )
+                        elif isinstance(first_arg.elt, ast.ListComp):
+                            return (
+                                ComplexityClass.polynomial(3.0, outer_var),
+                                True,
+                                f"sum() with container start argument on 2D nested comprehension scales as Theta({outer_var}^3)",
+                            )
+
+                        # 4. Fixed positive bounded inner lists: [[1, 2] for _ in range(n)]
+                        return (
+                            ComplexityClass.polynomial(2.0, outer_var),
+                            True,
+                            f"sum() with container start argument on {outer_var} inner lists of fixed bounded length c=O(1) repeatedly concatenates in T({outer_var}) = Theta({outer_var} + sum_{{i=1}}^{{{outer_var}}} sum_{{j=1}}^i l_j) = Theta({outer_var}^2)",
+                        )
 
                 # 5. Literal constant nested list
                 if isinstance(first_arg, (ast.List, ast.Tuple)):
@@ -1247,3 +1221,75 @@ class CostComposer:
 
         # Unresolved external call
         return ComplexityClass.unknown(f"unresolved external call '{site.callee_name}'"), False, f"unresolved external call '{site.callee_name}' on line {site.lineno}"
+
+    def _is_standard_print_stream(self, site: CallSite, node: ast.AST) -> bool:
+        """Return True only for statically recognisable standard streams."""
+        if isinstance(node, ast.Constant):
+            return node.value is None
+        if isinstance(node, ast.Name):
+            return node.id in ("stdout", "stderr")
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            if node.attr not in ("stdout", "stderr"):
+                return False
+            if node.value.id not in ("sys", "s"):
+                return False
+
+            caller = self.index.functions.get(site.caller_id)
+            if caller and isinstance(caller.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                arg_names = {
+                    arg.arg
+                    for arg in list(caller.node.args.posonlyargs)
+                    + list(caller.node.args.args)
+                    + list(caller.node.args.kwonlyargs)
+                }
+                if node.value.id in arg_names:
+                    return False
+            return True
+        return False
+
+    def _argument_may_require_custom_formatting(self, arg: ast.AST) -> bool:
+        """Conservative static test for arguments whose __str__/__repr__ may run user code."""
+        if isinstance(arg, ast.Constant):
+            return False
+        if isinstance(arg, ast.JoinedStr):
+            return any(
+                isinstance(value, ast.FormattedValue)
+                and self._argument_may_require_custom_formatting(value.value)
+                for value in arg.values
+            )
+        if isinstance(arg, ast.Name):
+            scalar_names = {"i", "j", "k", "n", "m", "count", "index", "idx", "total", "size", "length"}
+            if arg.id.lower() in scalar_names:
+                return False
+            container_names = ("arr", "list", "items", "matrix", "grid", "data")
+            if any(token in arg.id.lower() for token in container_names):
+                return False
+            if any(token in arg.id.lower() for token in ("obj", "entity", "model", "record", "custom", "value", "temp")):
+                return True
+            return True
+        if isinstance(arg, ast.Attribute):
+            return True
+        if isinstance(arg, ast.Subscript):
+            if isinstance(arg.value, ast.Name):
+                lower = arg.value.id.lower()
+                if any(token in lower for token in ("obj", "entity", "model", "record", "custom")):
+                    return True
+            return False
+        if isinstance(arg, ast.Call):
+            if isinstance(arg.func, ast.Name) and arg.func.id in ("len", "ord", "chr", "bool", "int", "float"):
+                return False
+            return True
+        if isinstance(arg, (ast.List, ast.Tuple, ast.Set)):
+            return any(self._argument_may_require_custom_formatting(element) for element in arg.elts)
+        if isinstance(arg, ast.Dict):
+            return any(
+                (key is not None and self._argument_may_require_custom_formatting(key))
+                or self._argument_may_require_custom_formatting(value)
+                for key, value in zip(arg.keys, arg.values)
+            )
+        if isinstance(arg, (ast.ListComp, ast.SetComp, ast.DictComp)):
+            elt = arg.value if isinstance(arg, ast.DictComp) else arg.elt
+            return self._argument_may_require_custom_formatting(elt)
+        if isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Add):
+            return self._argument_may_require_custom_formatting(arg.left) or self._argument_may_require_custom_formatting(arg.right)
+        return False

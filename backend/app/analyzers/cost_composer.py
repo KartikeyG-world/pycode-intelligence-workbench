@@ -1209,18 +1209,24 @@ class CostComposer:
                 return callee_cost.time_complexity, True, f"Resolved to user function '{site.callee_name}'"
             return ComplexityClass.constant(), True, f"Self or mutual recursive call to '{site.callee_name}'"
 
-        # Check known built-in functions
-        if site.callee_name in BUILTIN_OPERATIONS or site.callee_name in BUILTIN_COST_MODEL:
+        is_super_call = bool(
+            site.call_node and self.index.is_canonical_builtin_super_call(site.caller_id, site.call_node)
+        )
+
+        # Check known built-in functions (never treat unresolved super().method() as a built-in function)
+        if not is_super_call and (
+            site.callee_name in BUILTIN_OPERATIONS or site.callee_name in BUILTIN_COST_MODEL
+        ):
             return self._resolve_builtin_function_cost(site)
 
         # Check known standard container methods (append, pop, insert, etc.)
-        if site.call_node and isinstance(site.call_node.func, ast.Attribute):
+        if not is_super_call and site.call_node and isinstance(site.call_node.func, ast.Attribute):
             method_name = site.call_node.func.attr
             c_cost, is_valid, desc = self._resolve_container_method_cost(site.call_node, method_name)
             if is_valid:
                 return c_cost, True, desc
 
-        if site.callee_name in BUILTIN_METHOD_COST_MODEL:
+        if not is_super_call and site.callee_name in BUILTIN_METHOD_COST_MODEL:
             return BUILTIN_METHOD_COST_MODEL[site.callee_name], True, f"Standard container method '{site.callee_name}'"
 
         # Unresolved external call

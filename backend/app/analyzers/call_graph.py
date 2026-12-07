@@ -237,6 +237,39 @@ class CallGraph:
                 finally:
                     parent_stack.pop()
 
+            def _invalidate_target(self, target: ast.AST, state: Dict[str, Set[str]]) -> None:
+                if isinstance(target, ast.Name):
+                    state.pop(target.id, None)
+                elif isinstance(target, (ast.Tuple, ast.List)):
+                    for elt in target.elts:
+                        self._invalidate_target(elt, state)
+                elif isinstance(target, ast.Starred):
+                    self._invalidate_target(target.value, state)
+                elif hasattr(ast, "MatchAs") and isinstance(target, ast.MatchAs):
+                    if target.name:
+                        state.pop(target.name, None)
+                    if target.pattern:
+                        self._invalidate_target(target.pattern, state)
+                elif hasattr(ast, "MatchStar") and isinstance(target, ast.MatchStar):
+                    if target.name:
+                        state.pop(target.name, None)
+                elif hasattr(ast, "MatchMapping") and isinstance(target, ast.MatchMapping):
+                    if target.rest:
+                        state.pop(target.rest, None)
+                    for pat in target.patterns:
+                        self._invalidate_target(pat, state)
+                elif hasattr(ast, "MatchSequence") and isinstance(target, ast.MatchSequence):
+                    for pat in target.patterns:
+                        self._invalidate_target(pat, state)
+                elif hasattr(ast, "MatchClass") and isinstance(target, ast.MatchClass):
+                    for pat in target.patterns:
+                        self._invalidate_target(pat, state)
+                    for pat in target.kwd_patterns:
+                        self._invalidate_target(pat, state)
+                elif hasattr(ast, "MatchOr") and isinstance(target, ast.MatchOr):
+                    for pat in target.patterns:
+                        self._invalidate_target(pat, state)
+
             def _visit_stmt_block(self, stmts: List[ast.stmt], initial_state: Dict[str, Set[str]]) -> Dict[str, Set[str]]:
                 nonlocal receiver_types
                 receiver_types = _copy_receiver_state(initial_state)
@@ -257,9 +290,11 @@ class CallGraph:
                 self.visit(node.iter)
                 self.visit(node.target)
                 before = _copy_receiver_state(receiver_types)
+                loop_init = _copy_receiver_state(before)
+                self._invalidate_target(node.target, loop_init)
                 loop_stack.append(node)
                 try:
-                    body_state = self._visit_stmt_block(node.body, before)
+                    body_state = self._visit_stmt_block(node.body, loop_init)
                 finally:
                     loop_stack.pop()
                 else_state = self._visit_stmt_block(node.orelse, before) if node.orelse else before
@@ -270,9 +305,11 @@ class CallGraph:
                 self.visit(node.iter)
                 self.visit(node.target)
                 before = _copy_receiver_state(receiver_types)
+                loop_init = _copy_receiver_state(before)
+                self._invalidate_target(node.target, loop_init)
                 loop_stack.append(node)
                 try:
-                    body_state = self._visit_stmt_block(node.body, before)
+                    body_state = self._visit_stmt_block(node.body, loop_init)
                 finally:
                     loop_stack.pop()
                 else_state = self._visit_stmt_block(node.orelse, before) if node.orelse else before
@@ -290,6 +327,24 @@ class CallGraph:
                 else_state = self._visit_stmt_block(node.orelse, before) if node.orelse else before
                 receiver_types = _merge_receiver_states([before, body_state, else_state])
 
+            def visit_With(self, node: ast.With):
+                for item in node.items:
+                    self.visit(item.context_expr)
+                    if item.optional_vars is not None:
+                        self.visit(item.optional_vars)
+                        self._invalidate_target(item.optional_vars, receiver_types)
+                for stmt in node.body:
+                    self.visit(stmt)
+
+            def visit_AsyncWith(self, node: ast.AsyncWith):
+                for item in node.items:
+                    self.visit(item.context_expr)
+                    if item.optional_vars is not None:
+                        self.visit(item.optional_vars)
+                        self._invalidate_target(item.optional_vars, receiver_types)
+                for stmt in node.body:
+                    self.visit(stmt)
+
             def visit_Try(self, node: ast.Try):
                 nonlocal receiver_types
                 before = _copy_receiver_state(receiver_types)
@@ -300,10 +355,40 @@ class CallGraph:
                 for handler in node.handlers:
                     if handler.type:
                         self.visit(handler.type)
-                    branch_states.append(self._visit_stmt_block(handler.body, before))
+                    handler_init = _copy_receiver_state(before)
+                    if isinstance(handler.name, str):
+                        handler_init.pop(handler.name, None)
+                    branch_states.append(self._visit_stmt_block(handler.body, handler_init))
                 receiver_types = _merge_receiver_states(branch_states)
                 for stmt in node.finalbody:
                     self.visit(stmt)
+
+            def visit_Match(self, node):
+                nonlocal receiver_types
+                self.visit(node.subject)
+                before = _copy_receiver_state(receiver_types)
+                branch_states = [before]
+                for case in node.cases:
+                    case_init = _copy_receiver_state(before)
+                    self._invalidate_target(case.pattern, case_init)
+                    receiver_types = case_init
+                    if case.guard:
+                        self.visit(case.guard)
+                    branch_states.append(self._visit_stmt_block(case.body, receiver_types))
+                receiver_types = _merge_receiver_states(branch_states)
+
+            def visit_NamedExpr(self, node: ast.NamedExpr):
+                inferred = _infer_receiver_classes(node.value)
+                self.generic_visit(node)
+                if inferred:
+                    receiver_types[node.target.id] = set(inferred)
+                else:
+                    receiver_types.pop(node.target.id, None)
+
+            def visit_Delete(self, node: ast.Delete):
+                self.generic_visit(node)
+                for target in node.targets:
+                    self._invalidate_target(target, receiver_types)
 
             def _visit_comprehension_construct(self, generators: List[ast.comprehension], inner_nodes: List[ast.AST]):
                 pushed = 0

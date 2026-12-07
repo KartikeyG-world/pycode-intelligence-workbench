@@ -986,4 +986,48 @@ def read_shared(flag):
     assert "Base.value" in prop_sites[0].callee_id
 
 
+def test_loop_with_and_except_target_rebinding_invalidates_stale_receiver_type():
+    """Rebinding via for/async for, with, or except targets must invalidate prior receiver types."""
+    code = """
+class Cheap:
+    @property
+    def value(self):
+        return 1
+
+class Expensive:
+    @property
+    def value(self):
+        return sum(range(100))
+
+def read_after_for(objects):
+    obj = Cheap()
+    for obj in objects:
+        pass
+    return obj.value
+
+def read_after_with(ctx):
+    obj = Cheap()
+    with ctx() as obj:
+        return obj.value
+
+def read_in_except():
+    obj = Cheap()
+    try:
+        risky()
+    except Exception as obj:
+        return obj.value
+"""
+    index, _graph = _build_index_and_graph(code)
+    for fn_name in ("read_after_for", "read_after_with", "read_in_except"):
+        fn = _function_info(index, fn_name)
+        prop_sites = [cs for cs in fn.call_sites if cs.callee_name == "value"]
+        assert len(prop_sites) == 1
+        assert prop_sites[0].is_resolved is False
+        assert prop_sites[0].callee_id is None
+        assert not any(
+            cs.is_resolved and cs.callee_id and "Cheap.value" in cs.callee_id
+            for cs in fn.call_sites
+        )
+
+
 

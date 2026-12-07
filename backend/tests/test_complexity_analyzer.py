@@ -224,6 +224,41 @@ def display():
     assert res.time_complexity == "O(1)"
 
 
+def test_print_dynamic_end_keyword_accounted(analyzer, parser):
+    code = """
+def display(n):
+    print("ready", end="!" * n)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n)"
+    assert res.space_complexity == "O(n)"
+
+
+def test_print_constant_end_keyword_remains_constant(analyzer, parser):
+    code = """
+def display():
+    print("ready", end="!")
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(1)"
+
+
+def test_print_dynamic_sep_keyword_accounted(analyzer, parser):
+    code = """
+def display(n):
+    print("a", "b", sep="-" * n)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n)"
+    assert res.space_complexity == "O(n)"
+
+
 def test_syntax_error_handling(parser):
     invalid_code = "def broken_func(:\n    return 42"
     tree, err = parser.parse_code(invalid_code)

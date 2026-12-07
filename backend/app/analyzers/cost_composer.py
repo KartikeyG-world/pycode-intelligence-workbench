@@ -861,11 +861,16 @@ class CostComposer:
         self, call_node: Optional[ast.Call]
     ) -> Tuple[ComplexityClass, bool, str]:
         """Evaluates computational cost of evaluating argument expressions at call site."""
-        if not call_node or not call_node.args:
+        if not call_node:
+            return ComplexityClass.constant(), True, ""
+
+        argument_expressions = list(call_node.args)
+        argument_expressions.extend(keyword.value for keyword in call_node.keywords)
+        if not argument_expressions:
             return ComplexityClass.constant(), True, ""
 
         max_arg_cost = ComplexityClass.constant()
-        for arg in call_node.args:
+        for arg in argument_expressions:
             for child in ast.walk(arg):
                 if isinstance(child, ast.BinOp):
                     if isinstance(child.op, ast.Mult):

@@ -6,6 +6,8 @@ from app.analyzers.function_index import (
     BUILTIN_OPERATIONS,
     FunctionIndex,
     FunctionInfo,
+    bound_names,
+    iter_binding_nodes,
     iter_execution_nodes,
     iter_scope_nodes,
 )
@@ -1110,7 +1112,11 @@ class CostComposer:
         if self._module_binds_len is None:
             self._module_binds_len = any(
                 self._node_binds_name(node, "len")
-                for node in iter_scope_nodes(self.index.module_statements)
+                for node in iter_binding_nodes(
+                    self.index.module_statements,
+                    eager_annotations=self.index.eager_annotations,
+                )
+                if not (isinstance(node, ast.AnnAssign) and node.value is None)
             )
         return self._module_binds_len
 
@@ -1277,25 +1283,18 @@ class CostComposer:
     def _node_binds_name(node: ast.AST, name: str) -> bool:
         """Whether ``node`` is a construct that binds ``name``.
 
-        Covers the same binding forms as
-        ``FunctionIndex._collect_name_origins``: definitions, store and delete
-        targets, parameters, imports, ``except`` captures and match patterns.
+        Statement-level binding forms come from ``bound_names``, the shared
+        inventory introduced for the shadowing analysis (issue #119). It
+        deliberately omits ``def``/``class`` names and parameters, because
+        FunctionIndex tracks callables separately; both matter when asking
+        whether a name still refers to one particular definition, so they are
+        added here.
         """
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             return node.name == name
-        if isinstance(node, ast.Name):
-            return node.id == name and isinstance(node.ctx, (ast.Store, ast.Del))
         if isinstance(node, ast.arg):
             return node.arg == name
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            return any(
-                (alias.asname or alias.name.split(".")[0]) == name for alias in node.names
-            )
-        if isinstance(node, ast.ExceptHandler):
-            return node.name == name
-        if isinstance(node, (ast.MatchAs, ast.MatchStar)):
-            return node.name == name
-        return False
+        return name in bound_names(node)
 
     def _unique_source_class(self, name: str) -> Tuple[Optional[ast.ClassDef], str]:
         """The single class this source defines under ``name``, and why not when absent.
@@ -1328,41 +1327,28 @@ class CostComposer:
     def _class_body_binds_length(self, class_def: ast.ClassDef) -> Optional[str]:
         """Why a class body's own ``__len__`` binding cannot be used, if it does bind one.
 
-        Any class-body statement that binds the name -- an assignment (plain,
-        annotated, augmented or through tuple/list unpacking), an assignment
-        expression, an import, a ``for`` target, a ``with`` target or a
-        ``del`` -- replaces or removes what the built-in would call. Returns
-        ``None`` when the body contains no such binding.
+        Any class-body statement that binds the name replaces or removes what
+        the built-in would call. The binding inventory is ``bound_names`` over
+        ``iter_binding_nodes``, shared with the shadowing analysis (issue
+        #119), so assignment (plain, augmented, destructuring), assignment
+        expressions, ``for``/``with`` targets, ``except`` captures, ``match``
+        captures, imports and ``del`` are all covered. A bare annotation
+        (``__len__: int``) is excluded: at class scope it only records an
+        entry in ``__annotations__`` and binds nothing. Returns ``None`` when
+        the body contains no such binding.
         """
-        for node in iter_scope_nodes(class_def.body):
-            if isinstance(node, ast.Assign):
-                targets: List[ast.AST] = list(node.targets)
-            elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
-                targets = [node.target]
-            elif isinstance(node, (ast.For, ast.AsyncFor)):
-                targets = [node.target]
-            elif isinstance(node, (ast.With, ast.AsyncWith)):
-                targets = [item.optional_vars for item in node.items if item.optional_vars]
-            elif isinstance(node, ast.Delete):
-                targets = list(node.targets)
-            elif isinstance(node, (ast.Import, ast.ImportFrom)):
-                if any(
-                    (alias.asname or alias.name.split(".")[0]) == "__len__"
-                    for alias in node.names
-                ):
-                    return (
-                        f"class '{class_def.name}' binds __len__ by an import, so the object "
-                        "the built-in would call is not established"
-                    )
+        for node in iter_binding_nodes(
+            class_def.body, eager_annotations=self.index.eager_annotations
+        ):
+            if isinstance(node, ast.AnnAssign) and node.value is None:
                 continue
-            else:
+            if "__len__" not in bound_names(node):
                 continue
-            if self._targets_bind_name(targets, "__len__"):
-                verb = "removes" if isinstance(node, ast.Delete) else "binds"
-                return (
-                    f"class '{class_def.name}' {verb} __len__ outside a plain method "
-                    "definition, so the object the built-in would call is not established"
-                )
+            verb = "removes" if isinstance(node, ast.Delete) else "binds"
+            return (
+                f"class '{class_def.name}' {verb} __len__ outside a plain method "
+                "definition, so the object the built-in would call is not established"
+            )
         return None
 
     def _length_method_of_class(
@@ -1419,31 +1405,41 @@ class CostComposer:
         class_def: ast.ClassDef,
         depth: int = 0,
         visited: Optional[Set[int]] = None,
-    ) -> Tuple[Optional[FunctionInfo], str]:
-        """``__len__`` used for instances of ``class_def``, and how it was found.
+    ) -> Tuple[Optional[FunctionInfo], str, bool]:
+        """``__len__`` used for instances of ``class_def``, how it was found, and whether
+        anything in its chain binds the name.
 
         Python resolves a special method on the type's MRO, so a class that
         defines ``__len__`` itself always wins over anything it inherits.
         Otherwise the search continues into base classes, but only while every
         base is a class this source defines: an imported, aliased or computed
-        base may contribute a ``__len__`` that is not visible here, and a
-        guess either way would be unsound.
+        base may contribute a ``__len__`` that is not visible here.
+
+        The third element carries the absent/present distinction up through
+        the recursion. A base whose *own* body defines nothing but which
+        inherits an unusable binding from further up still contributes that
+        binding to the lookup order, so it must not be mistaken for a base
+        that has no ``__len__`` at all.
         """
         own, own_reason, own_binds = self._length_method_of_class(class_def)
         if own is not None:
-            return own, own_reason
+            return own, own_reason, True
         if own_binds:
             # A binding is present but unusable. It is what len() would reach,
             # so an inherited method must not be substituted for it.
-            return None, own_reason
+            return None, own_reason, True
 
         visited = visited if visited is not None else set()
         if id(class_def) in visited or depth >= _MAX_RECEIVER_DEPTH:
-            return None, f"the base class chain of '{class_def.name}' cannot be resolved statically"
+            return (
+                None,
+                f"the base class chain of '{class_def.name}' cannot be resolved statically",
+                True,
+            )
         visited.add(id(class_def))
 
         if not class_def.bases:
-            return None, own_reason
+            return None, own_reason, False
 
         inherited: List[FunctionInfo] = []
         for base in class_def.bases:
@@ -1451,48 +1447,63 @@ class CostComposer:
                 return None, (
                     f"a base class of '{class_def.name}' is not a plain name, so its "
                     "__len__ cannot be resolved statically"
-                )
+                ), True
             base_class, base_reason = self._unique_source_class(base.id)
             if base_class is None:
                 return None, (
                     f"an inherited __len__ cannot be ruled out for '{class_def.name}': "
                     f"{base_reason}"
-                )
-            found, found_reason = self._resolve_length_method(base_class, depth + 1, visited)
+                ), True
+            found, found_reason, base_binds = self._resolve_length_method(
+                base_class, depth + 1, visited
+            )
             if found is not None:
                 inherited.append(found)
                 continue
-            _, _, base_binds = self._length_method_of_class(base_class)
             if base_binds:
-                # This base contributes an unusable __len__ to the lookup
-                # order, so which definition wins is not established.
+                # This base, or something it inherits from, contributes an
+                # unusable __len__ to the lookup order, so which definition
+                # wins is not established.
                 return None, (
-                    f"base class '{base_class.name}' of '{class_def.name}' binds a __len__ "
-                    f"that cannot be resolved ({found_reason}), so the inherited dispatch "
-                    "target is not established"
-                )
+                    f"base class '{base_class.name}' of '{class_def.name}' contributes a "
+                    f"__len__ that cannot be resolved ({found_reason}), so the inherited "
+                    "dispatch target is not established"
+                ), True
 
         if len(inherited) == 1:
-            return inherited[0], f"'{inherited[0].qualified_name}' inherited by '{class_def.name}'"
+            return (
+                inherited[0],
+                f"'{inherited[0].qualified_name}' inherited by '{class_def.name}'",
+                True,
+            )
         if not inherited:
-            return None, f"neither class '{class_def.name}' nor its base classes define __len__"
+            return (
+                None,
+                f"neither class '{class_def.name}' nor its base classes define __len__",
+                False,
+            )
         return None, (
             f"class '{class_def.name}' inherits more than one __len__ definition, so the "
             "dispatch target is ambiguous"
-        )
+        ), True
 
-    def _subclass_overrides_length(self, class_def: ast.ClassDef) -> bool:
-        """Whether a class in this source derives from ``class_def`` and defines ``__len__``.
+    def _subclass_binds_length(self, class_def: ast.ClassDef) -> bool:
+        """Whether a source subclass of ``class_def`` binds ``__len__`` in its own body.
 
-        An annotation names a declared type, and the value may be an instance
-        of any subclass, so a subclass with its own ``__len__`` makes the
-        dispatch target of an annotation-based receiver ambiguous.
+        An annotation names a declared type and the value may be an instance
+        of any subclass, so a subclass that binds ``__len__`` at all makes the
+        dispatch target of an annotation-based receiver ambiguous. A binding
+        that cannot be used counts: it still displaces the annotated class's
+        method, so the parent's cost is not what ``len()`` would run. A
+        subclass that defines no ``__len__`` genuinely inherits the annotated
+        class's method and changes nothing.
         """
         for other in sorted(self._class_definitions().values(), key=lambda c: c.lineno):
             if other is class_def:
                 continue
-            if self._length_method_of_class(other)[0] is None:
-                continue  # only an overriding subclass makes the dispatch ambiguous
+            method, _, binds = self._length_method_of_class(other)
+            if method is None and not binds:
+                continue
             if self._derives_from(other, class_def):
                 return True
         return False
@@ -1607,7 +1618,8 @@ class CostComposer:
         is ambiguous, so the constant model must not be applied.
         """
         for class_def in sorted(self._class_definitions().values(), key=lambda c: c.lineno):
-            if self._length_method_of_class(class_def)[0] is None:
+            method, _, binds = self._length_method_of_class(class_def)
+            if method is None and not binds:
                 continue
             if self._derives_from(class_def, type_name):
                 return True
@@ -1863,8 +1875,8 @@ class CostComposer:
             if annotation.id in SIZED_BUILTIN_TYPES:
                 if self._builtin_annotation_is_ambiguous(annotation.id):
                     return LengthReceiver.unknown(
-                        f"this source defines a subclass of '{annotation.id}' that overrides "
-                        "__len__, so the annotated receiver's dispatch target is ambiguous"
+                        f"this source defines a subclass of '{annotation.id}' that binds its "
+                        "own __len__, so the annotated receiver's dispatch target is ambiguous"
                     )
                 return self._named_builtin_receiver(
                     annotation.id, "parameter annotation", assumed=True
@@ -1873,10 +1885,10 @@ class CostComposer:
                 receiver = self._class_receiver(
                     annotation.id, "parameter annotation", assumed=True
                 )
-                if receiver.kind == "class" and self._subclass_overrides_length(receiver.detail):
+                if receiver.kind == "class" and self._subclass_binds_length(receiver.detail):
                     return LengthReceiver.unknown(
-                        f"a subclass of the annotated class '{annotation.id}' overrides __len__, "
-                        "so the dispatch target is ambiguous"
+                        f"a subclass of the annotated class '{annotation.id}' binds its own "
+                        "__len__, so the dispatch target is ambiguous"
                     )
                 return receiver
             return LengthReceiver.unknown(
@@ -1890,8 +1902,8 @@ class CostComposer:
         if inferred in SIZED_BUILTIN_TYPES:
             if self._builtin_annotation_is_ambiguous(inferred):
                 return LengthReceiver.unknown(
-                    f"this source defines a subclass of '{inferred}' that overrides __len__, "
-                    "so the annotated receiver's dispatch target is ambiguous"
+                    f"this source defines a subclass of '{inferred}' that binds its own "
+                    "__len__, so the annotated receiver's dispatch target is ambiguous"
                 )
             return self._named_builtin_receiver(
                 inferred, "subscripted parameter annotation", assumed=True
@@ -2140,7 +2152,7 @@ class CostComposer:
 
         if receiver.kind == "class":
             class_def: ast.ClassDef = receiver.detail
-            method, method_basis = self._resolve_length_method(class_def)
+            method, method_basis, _ = self._resolve_length_method(class_def)
             if method is None:
                 return (
                     ComplexityClass.unknown(

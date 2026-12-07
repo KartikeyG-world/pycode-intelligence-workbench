@@ -519,7 +519,7 @@ def test_subclass_overriding_an_annotated_class_is_ambiguous(analyzer):
             return len(value)
     """)
     entry = _assert_unresolved_len(result)
-    assert "subclass of the annotated class 'Base' overrides __len__" in entry["reason"]
+    assert "subclass of the annotated class 'Base' binds its own __len__" in entry["reason"]
 
 
 def test_class_with_custom_metaclass_stays_unresolved(analyzer):
@@ -883,7 +883,7 @@ def test_builtin_annotation_with_overriding_source_subclass_is_ambiguous(analyze
             return len(values)
     """)
     entry = _assert_unresolved_len(result)
-    assert "subclass of 'list' that overrides __len__" in entry["reason"]
+    assert "subclass of 'list' that binds its own __len__" in entry["reason"]
 
 
 def test_builtin_annotation_with_non_overriding_subclass_stays_constant(analyzer):
@@ -1146,7 +1146,8 @@ def test_annotated_assignment_agreeing_with_its_initializer_stays_constant(
     def measure(value: Child):
         return len(value)
     """, "removes __len__ outside a plain method definition"),
-    # The name imported into the class body.
+    # The name imported into the class body (same binding inventory as the
+    # other forms, so it reports the same cause).
     ("""
     class Base:
         def __len__(self):
@@ -1162,7 +1163,7 @@ def test_annotated_assignment_agreeing_with_its_initializer_stays_constant(
 
     def measure(value: Child):
         return len(value)
-    """, "binds __len__ by an import"),
+    """, "binds __len__ outside a plain method definition"),
     # The name bound by unpacking.
     ("""
     class Base:
@@ -1212,7 +1213,7 @@ def test_base_class_with_an_unresolved_length_blocks_inherited_resolution(analyz
             return len(value)
     """)
     entry = _assert_unresolved_len(result)
-    assert "binds a __len__ that cannot be resolved" in entry["reason"]
+    assert "contributes a __len__ that cannot be resolved" in entry["reason"]
 
 
 def test_absent_override_still_inherits_the_base_method(analyzer):
@@ -1370,6 +1371,159 @@ def test_repetition_by_an_integer_count_stays_constant(analyzer, count):
             return len(buffer)
     """)
     _assert_constant_len(result)
+
+
+@pytest.mark.parametrize("source", [
+    # A def followed by an assignment to the same name.
+    """
+    class Base:
+        def __len__(self):
+            return 1
+
+
+    class Child(Base):
+        def __len__(self):
+            return 1
+
+        __len__ = external_callback
+
+
+    def measure(value: Base):
+        return len(value)
+    """,
+    # A decorated definition.
+    """
+    class Base:
+        def __len__(self):
+            return 1
+
+
+    class Child(Base):
+        @property
+        def __len__(self):
+            return 1
+
+
+    def measure(value: Base):
+        return len(value)
+    """,
+    # A conditional definition.
+    """
+    class Base:
+        def __len__(self):
+            return 1
+
+
+    class Child(Base):
+        if FLAG:
+            def __len__(self):
+                return 1
+
+
+    def measure(value: Base):
+        return len(value)
+    """,
+])
+def test_subclass_binding_len_unusably_makes_an_annotation_ambiguous(analyzer, source):
+    """A binding that cannot be used still displaces the annotated class's method."""
+    entry = _assert_unresolved_len(_analyze(analyzer, source))
+    assert "binds its own __len__" in entry["reason"], entry["reason"]
+
+
+def test_builtin_subclass_binding_len_unusably_makes_an_annotation_ambiguous(analyzer):
+    """Same rule for a built-in annotation whose source subclass rebinds __len__."""
+    result = _analyze(analyzer, """
+        class CustomList(list):
+            def __len__(self):
+                return 1
+
+            __len__ = external_callback
+
+
+        def measure(values: list):
+            return len(values)
+    """)
+    entry = _assert_unresolved_len(result)
+    assert "subclass of 'list' that binds its own __len__" in entry["reason"]
+
+
+def test_subclass_without_a_length_binding_keeps_the_annotation_usable(analyzer):
+    """A subclass that defines no __len__ inherits the annotated method unchanged."""
+    result = _analyze(analyzer, """
+        class Base:
+            def __len__(self):
+                return 1
+
+
+        class Child(Base):
+            def extra(self):
+                return 1
+
+
+        def measure(value: Base):
+            return len(value)
+    """)
+    scope = _assert_constant_len(result)
+    assert scope["time_complexity"] == "O(1)"
+    assert scope["analysis_status"] == "COMPLETE"
+
+
+@pytest.mark.parametrize("levels", [1, 2])
+def test_indirectly_inherited_unresolved_length_blocks_lookup(analyzer, levels):
+    """An unusable binding further up a base's chain is not mistaken for absence."""
+    chain = "class Root:\n    __len__ = external_callback\n\n\n"
+    parent = "Root"
+    for index in range(levels):
+        chain += f"class Mid{index}({parent}):\n    pass\n\n\n"
+        parent = f"Mid{index}"
+    source = chain + f"""class Second:
+    def __len__(self):
+        total = 0
+        for item in self.items:
+            total += 1
+        return total
+
+
+class Child({parent}, Second):
+    pass
+
+
+def measure(value: Child):
+    return len(value)
+"""
+    entry = _assert_unresolved_len(_analyze(analyzer, source))
+    assert "contributes a __len__ that cannot be resolved" in entry["reason"]
+
+
+def test_indirectly_absent_length_still_inherits_from_a_later_base(analyzer):
+    """A base chain that genuinely defines no __len__ does not block the next base."""
+    result = _analyze(analyzer, """
+        class Root:
+            def extra(self):
+                return 1
+
+
+        class First(Root):
+            pass
+
+
+        class Second:
+            def __len__(self):
+                total = 0
+                for item in self.items:
+                    total += 1
+                return total
+
+
+        class Child(First, Second):
+            pass
+
+
+        def measure(value: Child):
+            return len(value)
+    """)
+    scope = _assert_constant_len(result)
+    assert scope["time_complexity"] == "O(n)"
 
 
 # ------------------------------------------------------------------------------

@@ -187,23 +187,44 @@ class CallGraph:
 
         caller_info = self.index.functions.get(caller_id)
         caller_params = set(caller_info.parameters) if caller_info else set()
-        receiver_types: Dict[str, str] = dict(caller_info.param_annotations) if caller_info else {}
+        receiver_types: Dict[str, Set[str]] = {}
+        if caller_info:
+            for pname, ann in caller_info.param_annotations.items():
+                cls_name = ann.split(".")[-1].strip()
+                if cls_name:
+                    receiver_types[pname] = {cls_name}
         if caller_info and caller_info.parent_scope_id and caller_info.parent_scope_id.startswith("class:"):
             own_class = caller_info.parent_scope_id.split("class:", 1)[1].rsplit("@", 1)[0]
-            receiver_types.setdefault("self", own_class)
-            receiver_types.setdefault("cls", own_class)
+            receiver_types.setdefault("self", {own_class})
+            receiver_types.setdefault("cls", {own_class})
 
-        def _infer_receiver_class(expr: ast.AST) -> Optional[str]:
+        def _copy_receiver_state(state: Dict[str, Set[str]]) -> Dict[str, Set[str]]:
+            return {k: set(v) for k, v in state.items() if v}
+
+        def _merge_receiver_states(states: List[Dict[str, Set[str]]]) -> Dict[str, Set[str]]:
+            if not states:
+                return {}
+            common_vars = set(states[0].keys())
+            for st in states[1:]:
+                common_vars &= set(st.keys())
+            merged: Dict[str, Set[str]] = {}
+            for var in common_vars:
+                combined: Set[str] = set()
+                for st in states:
+                    combined |= st[var]
+                if combined:
+                    merged[var] = combined
+            return merged
+
+        def _infer_receiver_classes(expr: ast.AST) -> Set[str]:
             if isinstance(expr, ast.Name):
-                ann = receiver_types.get(expr.id)
-                if ann:
-                    return ann.split(".")[-1].strip()
-            elif isinstance(expr, ast.Call):
+                return set(receiver_types.get(expr.id, set()))
+            if isinstance(expr, ast.Call):
                 if isinstance(expr.func, ast.Name):
-                    return expr.func.id
+                    return {expr.func.id}
                 if isinstance(expr.func, ast.Attribute):
-                    return expr.func.attr
-            return None
+                    return {expr.func.attr}
+            return set()
 
         class ScopeCallVisitor(ast.NodeVisitor):
             def __init__(self, outer: "CallGraph"):
@@ -216,33 +237,72 @@ class CallGraph:
                 finally:
                     parent_stack.pop()
 
+            def _visit_stmt_block(self, stmts: List[ast.stmt], initial_state: Dict[str, Set[str]]) -> Dict[str, Set[str]]:
+                nonlocal receiver_types
+                receiver_types = _copy_receiver_state(initial_state)
+                for stmt in stmts:
+                    self.visit(stmt)
+                return _copy_receiver_state(receiver_types)
+
+            def visit_If(self, node: ast.If):
+                nonlocal receiver_types
+                self.visit(node.test)
+                before = _copy_receiver_state(receiver_types)
+                then_state = self._visit_stmt_block(node.body, before)
+                else_state = self._visit_stmt_block(node.orelse, before) if node.orelse else before
+                receiver_types = _merge_receiver_states([then_state, else_state])
+
             def visit_For(self, node: ast.For):
+                nonlocal receiver_types
                 self.visit(node.iter)
                 self.visit(node.target)
+                before = _copy_receiver_state(receiver_types)
                 loop_stack.append(node)
-                for stmt in node.body:
-                    self.visit(stmt)
-                loop_stack.pop()
-                for stmt in node.orelse:
-                    self.visit(stmt)
+                try:
+                    body_state = self._visit_stmt_block(node.body, before)
+                finally:
+                    loop_stack.pop()
+                else_state = self._visit_stmt_block(node.orelse, before) if node.orelse else before
+                receiver_types = _merge_receiver_states([before, body_state, else_state])
 
             def visit_AsyncFor(self, node: ast.AsyncFor):
+                nonlocal receiver_types
                 self.visit(node.iter)
                 self.visit(node.target)
+                before = _copy_receiver_state(receiver_types)
                 loop_stack.append(node)
-                for stmt in node.body:
-                    self.visit(stmt)
-                loop_stack.pop()
-                for stmt in node.orelse:
-                    self.visit(stmt)
+                try:
+                    body_state = self._visit_stmt_block(node.body, before)
+                finally:
+                    loop_stack.pop()
+                else_state = self._visit_stmt_block(node.orelse, before) if node.orelse else before
+                receiver_types = _merge_receiver_states([before, body_state, else_state])
 
             def visit_While(self, node: ast.While):
-                loop_stack.append(node)
+                nonlocal receiver_types
                 self.visit(node.test)
-                for stmt in node.body:
-                    self.visit(stmt)
-                loop_stack.pop()
-                for stmt in node.orelse:
+                before = _copy_receiver_state(receiver_types)
+                loop_stack.append(node)
+                try:
+                    body_state = self._visit_stmt_block(node.body, before)
+                finally:
+                    loop_stack.pop()
+                else_state = self._visit_stmt_block(node.orelse, before) if node.orelse else before
+                receiver_types = _merge_receiver_states([before, body_state, else_state])
+
+            def visit_Try(self, node: ast.Try):
+                nonlocal receiver_types
+                before = _copy_receiver_state(receiver_types)
+                body_state = self._visit_stmt_block(node.body, before)
+                if node.orelse:
+                    body_state = self._visit_stmt_block(node.orelse, body_state)
+                branch_states = [body_state]
+                for handler in node.handlers:
+                    if handler.type:
+                        self.visit(handler.type)
+                    branch_states.append(self._visit_stmt_block(handler.body, before))
+                receiver_types = _merge_receiver_states(branch_states)
+                for stmt in node.finalbody:
                     self.visit(stmt)
 
             def _visit_comprehension_construct(self, generators: List[ast.comprehension], inner_nodes: List[ast.AST]):
@@ -336,14 +396,14 @@ class CallGraph:
                     self.visit(node.body)
 
             def visit_Assign(self, node: ast.Assign):
-                inferred = _infer_receiver_class(node.value)
+                inferred = _infer_receiver_classes(node.value)
+                self.generic_visit(node)
                 for target in node.targets:
                     if isinstance(target, ast.Name):
                         if inferred:
-                            receiver_types[target.id] = inferred
+                            receiver_types[target.id] = set(inferred)
                         else:
                             receiver_types.pop(target.id, None)
-                self.generic_visit(node)
 
             def visit_AnnAssign(self, node: ast.AnnAssign):
                 self.visit(node.target)
@@ -354,7 +414,9 @@ class CallGraph:
                 if isinstance(node.target, ast.Name):
                     ann_name = ast.unparse(node.annotation) if hasattr(ast, "unparse") else ""
                     if ann_name:
-                        receiver_types[node.target.id] = ann_name.split(".")[-1].strip()
+                        cls_name = ann_name.split(".")[-1].strip()
+                        if cls_name:
+                            receiver_types[node.target.id] = {cls_name}
                 if node.value is not None:
                     self.visit(node.value)
 
@@ -369,22 +431,40 @@ class CallGraph:
                         if finfo.func_type == "property" and finfo.name == prop_name
                     ]
                     if candidates:
-                        recv_class = _infer_receiver_class(node.value)
+                        recv_classes = _infer_receiver_classes(node.value)
                         matched: List[Tuple[str, FunctionInfo]] = []
-                        if recv_class:
-                            for anc in self.outer._class_hierarchy(recv_class):
-                                anc_matches = [
-                                    (fid, finfo)
-                                    for fid, finfo in candidates
-                                    if finfo.qualified_name == f"{anc}.{prop_name}"
-                                    or finfo.qualified_name.endswith(f".{anc}.{prop_name}")
-                                ]
-                                if anc_matches:
-                                    matched = anc_matches
-                                    break
-                            if not matched:
+                        if recv_classes:
+                            resolved_by_fid: Dict[str, FunctionInfo] = {}
+                            unmatched_classes: List[str] = []
+                            for recv_class in sorted(recv_classes):
+                                class_matched: List[Tuple[str, FunctionInfo]] = []
+                                for anc in self.outer._class_hierarchy(recv_class):
+                                    anc_matches = [
+                                        (fid, finfo)
+                                        for fid, finfo in candidates
+                                        if finfo.qualified_name == f"{anc}.{prop_name}"
+                                        or finfo.qualified_name.endswith(f".{anc}.{prop_name}")
+                                    ]
+                                    if anc_matches:
+                                        class_matched = anc_matches
+                                        break
+                                if class_matched:
+                                    for fid, finfo in class_matched:
+                                        resolved_by_fid[fid] = finfo
+                                else:
+                                    unmatched_classes.append(recv_class)
+
+                            if len(resolved_by_fid) == 1 and not unmatched_classes:
+                                matched = list(resolved_by_fid.items())
+                            else:
                                 is_in_loop = len(loop_stack) > 0
                                 loop_depth = len(loop_stack)
+                                recv_label = "|".join(sorted(recv_classes))
+                                reason = (
+                                    f"ambiguous_property:{recv_label}.{prop_name}"
+                                    if resolved_by_fid
+                                    else f"unresolved_property:{recv_label}.{prop_name}"
+                                )
                                 site = CallSite(
                                     caller_id=caller_id,
                                     callee_id=None,
@@ -397,7 +477,7 @@ class CallGraph:
                                     arg_descriptions=[],
                                     arg_classifications=[],
                                     is_resolved=False,
-                                    unresolved_reason=f"unresolved_property:{recv_class}.{prop_name}",
+                                    unresolved_reason=reason,
                                     call_node=None,
                                     is_builtin=False,
                                 )

@@ -921,3 +921,69 @@ def read_other(obj: Other):
     assert other_fn.call_sites[0].unresolved_reason == "unresolved_property:Other.value"
 
 
+def test_branched_conflicting_receiver_types_do_not_pick_single_property():
+    """Control-flow branch joins with conflicting receiver types must stay ambiguous/unresolved."""
+    code = """
+class Cheap:
+    @property
+    def value(self):
+        return 1
+
+class Expensive:
+    @property
+    def value(self):
+        return sum(range(100))
+
+def read_value(flag):
+    if flag:
+        obj = Cheap()
+    else:
+        obj = Expensive()
+
+    return obj.value
+"""
+    index, _graph = _build_index_and_graph(code)
+    read_fn = _function_info(index, "read_value")
+
+    prop_sites = [cs for cs in read_fn.call_sites if cs.callee_name == "value"]
+    assert len(prop_sites) == 1
+    assert prop_sites[0].is_resolved is False
+    assert prop_sites[0].callee_id is None
+    assert prop_sites[0].unresolved_reason == "ambiguous_property:Cheap|Expensive.value"
+    assert not any(
+        cs.is_resolved and cs.callee_id and ("Cheap.value" in cs.callee_id or "Expensive.value" in cs.callee_id)
+        for cs in read_fn.call_sites
+    )
+
+
+def test_branched_compatible_subclass_receivers_resolve_shared_inherited_property():
+    """Branch join across subclasses sharing an inherited property resolves safely to Base.value."""
+    code = """
+class Base:
+    @property
+    def value(self):
+        return 42
+
+class ChildA(Base):
+    pass
+
+class ChildB(Base):
+    pass
+
+def read_shared(flag):
+    if flag:
+        obj = ChildA()
+    else:
+        obj = ChildB()
+    return obj.value
+"""
+    index, _graph = _build_index_and_graph(code)
+    read_fn = _function_info(index, "read_shared")
+    prop_sites = [cs for cs in read_fn.call_sites if cs.callee_name == "value"]
+    assert len(prop_sites) == 1
+    assert prop_sites[0].is_resolved is True
+    assert prop_sites[0].callee_id is not None
+    assert "Base.value" in prop_sites[0].callee_id
+
+
+

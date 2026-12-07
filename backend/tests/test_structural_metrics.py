@@ -651,6 +651,26 @@ class TestImmutabilityAndSafety:
         assert metrics.control_nesting_depth == 500
         assert metrics.statement_count == 501  # 500 Ifs + 1 Pass
 
+
+    def test_large_wide_ast_traversal_preserves_metrics_and_ast(self):
+        """Verify correct metrics and AST immutability on a large, wide AST."""
+        # Create 1,000 sibling if-statements to exercise wide FIFO queues.
+        code = "\n".join("if flag: pass" for _ in range(1000))
+        tree = ast.parse(code)
+        tree_copy = copy.deepcopy(tree)
+
+        scopes = discover_scopes(tree)
+        analyzer = StructuralMetricsAnalyzer()
+        metrics = analyzer.analyze(scopes[0])
+
+        assert metrics.statement_count == 2000
+        assert metrics.top_level_statement_count == 1000
+        assert metrics.control_nesting_depth == 1
+        assert metrics.ast_node_count == 3001
+
+        # Analysis must not mutate the original AST.
+        assert ast.dump(tree) == ast.dump(tree_copy)
+
     def test_deterministic_mapping_and_order_preservation(self):
         code = """def a(): pass
 def b(): pass

@@ -9,6 +9,7 @@ _MATCH_NODE: Tuple[type, ...] = (ast.Match,) if hasattr(ast, "Match") else ()
 _BINDING_NODES: Tuple[type, ...] = (
     ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor,
     ast.With, ast.AsyncWith, ast.ExceptHandler, ast.NamedExpr,
+    ast.Import, ast.ImportFrom,
 ) + _MATCH_NODE
 
 
@@ -335,6 +336,7 @@ class FunctionInfo:
         self.is_conditional = is_conditional
         self.local_variables: Set[str] = set()
         self.shadowed_names: Set[str] = set()
+        self.has_wildcard_import: bool = False
         self.is_recursive: bool = False
         self.call_sites: List[Any] = []
 
@@ -386,6 +388,7 @@ class ClassInfo:
         self.decorators = decorators or []
         self.has_unknown_decorator = has_unknown_decorator
         self.rebound_attributes: Set[str] = set()
+        self.has_wildcard_import: bool = False
 
 
 class FunctionIndex:
@@ -398,6 +401,7 @@ class FunctionIndex:
         self.name_to_classes: Dict[str, List[ClassInfo]] = {}
         self.class_methods: Dict[Tuple[str, str], List[FunctionInfo]] = {}
         self._module_rebound_names: Set[str] = set()
+        self._has_module_wildcard_import: bool = False
         self._mi_affected_classes: Set[str] = set()
         self.module_statements: List[ast.stmt] = []
         self.has_executable_module_code: bool = False
@@ -428,6 +432,7 @@ class FunctionIndex:
         self.eager_annotations = annotations_evaluated_eagerly(tree)
         self.name_origins = self._collect_name_origins(tree)
         self.reassigned_origins = self._collect_reassigned_origins(tree)
+        self._has_module_wildcard_import = self._has_wildcard_import_in_scope(tree.body)
 
         # 1. Create top-level module pseudo-function
         module_id = "<module>"
@@ -442,6 +447,7 @@ class FunctionIndex:
             parent_scope_id=None,
             scope_type="module",
         )
+        self.module_func.has_wildcard_import = self._has_module_wildcard_import
         self.functions[module_id] = self.module_func
 
         # 2. Extract module-level executable statements (excluding defs)
@@ -536,6 +542,8 @@ class FunctionIndex:
             elif isinstance(node, ast.ImportFrom):
                 module = node.module if node.level == 0 and node.module else _SOURCE_BINDING
                 for alias in node.names:
+                    if alias.name == "*":
+                        continue
                     origin = f"{module}.{alias.name}" if module != _SOURCE_BINDING else _SOURCE_BINDING
                     bind(alias.asname or alias.name, origin)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -605,6 +613,8 @@ class FunctionIndex:
         when the source reassigns that origin (or an enclosing module
         attribute), e.g. ``dataclasses.dataclass = custom``.
         """
+        if self._has_module_wildcard_import:
+            return None
         origin = self._resolve_raw(expr)
         if origin is None or self._is_reassigned(origin):
             return None
@@ -895,6 +905,8 @@ class FunctionIndex:
                         func_info.local_variables.add(target)
                         if target in known_function_names:
                             func_info.shadowed_names.add(target)
+                    if isinstance(child, ast.ImportFrom) and any(alias.name == "*" for alias in child.names):
+                        func_info.has_wildcard_import = True
 
     @staticmethod
     def _extract_target_names(target: ast.AST) -> List[str]:
@@ -957,10 +969,28 @@ class FunctionIndex:
                 targets.append(node.name)
         elif isinstance(node, ast.NamedExpr):
             targets.extend(self._extract_target_names(node.target))
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    targets.append(alias.asname)
+                elif alias.name:
+                    targets.append(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != "*":
+                    targets.append(alias.asname or alias.name)
         elif hasattr(ast, "Match") and isinstance(node, ast.Match):
             for case in node.cases:
                 targets.extend(self._extract_pattern_names(case.pattern))
         return targets
+
+    @staticmethod
+    def _has_wildcard_import_in_scope(statements: List[ast.stmt]) -> bool:
+        """True if ``statements`` contains a wildcard import in the current scope."""
+        for child in iter_scope_nodes(statements):
+            if isinstance(child, ast.ImportFrom) and any(alias.name == "*" for alias in child.names):
+                return True
+        return False
 
     def _collect_module_rebound_names(self) -> Set[str]:
         """Collects names bound or deleted anywhere in module execution scope (including compound suites)."""
@@ -974,12 +1004,14 @@ class FunctionIndex:
         return rebound
 
     def _collect_class_rebound_attributes(self):
-        """Records class-body attribute assignments or deletions that can overwrite methods."""
+        """Records class-body attribute assignments, imports, or deletions that can overwrite methods."""
         for class_info in self.classes.values():
             for child in iter_scope_nodes(class_info.node.body):
                 if isinstance(child, _BINDING_NODES):
                     for target in self._extract_assignment_targets(child):
                         class_info.rebound_attributes.add(target)
+                    if isinstance(child, ast.ImportFrom) and any(alias.name == "*" for alias in child.names):
+                        class_info.has_wildcard_import = True
                 elif isinstance(child, ast.Delete):
                     for target in child.targets:
                         class_info.rebound_attributes.update(self._extract_target_names(target))
@@ -1025,6 +1057,8 @@ class FunctionIndex:
 
     def _is_builtin_super_in_scope(self, caller: FunctionInfo) -> bool:
         """Checks whether ``super`` refers to the Python built-in inside ``caller``'s lexical scope."""
+        if self._has_module_wildcard_import or caller.has_wildcard_import:
+            return False
         if "super" in caller.local_variables:
             return False
         if "super" in self.name_to_funcs or "super" in self.name_to_classes:
@@ -1035,9 +1069,6 @@ class FunctionIndex:
             return False
         if self._is_reassigned("builtins.super"):
             return False
-        origins = self.name_origins.get("super", set())
-        if any(o != _SOURCE_BINDING for o in origins):
-            return False
 
         scope_id = caller.parent_scope_id
         while scope_id and scope_id != "<module>":
@@ -1046,7 +1077,7 @@ class FunctionIndex:
                 scope_id = cls_info.parent_scope_id if cls_info else None
             else:
                 fn_info = self.functions.get(scope_id)
-                if fn_info and "super" in fn_info.local_variables:
+                if fn_info and (fn_info.has_wildcard_import or "super" in fn_info.local_variables):
                     return False
                 scope_id = fn_info.parent_scope_id if fn_info else None
         return True
@@ -1076,13 +1107,29 @@ class FunctionIndex:
         while scope_id is not None:
             if scope_id.startswith("class:"):
                 enclosing_cls = self.classes.get(scope_id)
+                if check_shadowing and enclosing_cls and (
+                    enclosing_cls.has_wildcard_import
+                    or base_name in enclosing_cls.rebound_attributes
+                    or any(c.parent_scope_id == scope_id for c in self.name_to_classes.get(base_name, []))
+                ):
+                    return None, []
                 scope_id = enclosing_cls.parent_scope_id if enclosing_cls else None
                 continue
 
-            if check_shadowing and scope_id != "<module>":
-                enclosing_fn = self.functions.get(scope_id)
-                if enclosing_fn and base_name in enclosing_fn.local_variables:
-                    return None, []
+            if check_shadowing:
+                if scope_id == "<module>":
+                    if (
+                        self._has_module_wildcard_import
+                        or base_name in self._module_rebound_names
+                        or (self.module_func and base_name in self.module_func.local_variables)
+                    ):
+                        return None, []
+                else:
+                    enclosing_fn = self.functions.get(scope_id)
+                    if enclosing_fn and (
+                        enclosing_fn.has_wildcard_import or base_name in enclosing_fn.local_variables
+                    ):
+                        return None, []
 
             candidates = [
                 c for c in self.name_to_classes.get(base_name, [])
@@ -1114,14 +1161,7 @@ class FunctionIndex:
             return None
 
         base_name = base_expr.id
-        origins = self.name_origins.get(base_name, set())
-        if any(o != _SOURCE_BINDING for o in origins):
-            return None
         if base_name in self.name_to_funcs:
-            return None
-        if base_name in self._module_rebound_names or (
-            self.module_func and base_name in self.module_func.local_variables
-        ):
             return None
 
         matched_scope_id, candidates = self._resolve_lexically_visible_classes(
@@ -1220,7 +1260,7 @@ class FunctionIndex:
                 return None
             visited.add(next_base.class_id)
 
-            if attr_name in next_base.rebound_attributes:
+            if next_base.has_wildcard_import or attr_name in next_base.rebound_attributes:
                 return None
 
             matches = self.class_methods.get((next_base.class_id, attr_name), [])

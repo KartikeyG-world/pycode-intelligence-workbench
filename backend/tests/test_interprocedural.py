@@ -2065,3 +2065,325 @@ def test_issue_93_trusted_class_and_target_method_decorators_resolve_super(analy
     res = analyzer.analyze(tree)
     assert res.call_graph_complete is True
     assert res.analysis_status == "COMPLETE"
+
+
+@pytest.mark.parametrize("code", [
+    # 1. Class-level `import another_module as work` overwrites previously defined method
+    """
+class Base:
+    def work(self):
+        return 1
+
+    import another_module as work
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Class-level `import work.submodule` binds `work` in the class namespace
+    """
+class Base:
+    def work(self):
+        return 1
+
+    import work.submodule
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # 2. Class-level `from another_module import work` overwrites previously defined method
+    """
+class Base:
+    def work(self):
+        return 1
+
+    from another_module import work
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Class-level `from another_module import helper as work` overwrites previously defined method
+    """
+class Base:
+    def work(self):
+        return 1
+
+    from another_module import helper as work
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+])
+def test_issue_93_class_level_imports_overwrite_method_and_stay_unresolved(analyzer, parser, code):
+    """Class-namespace import and from-import bindings overwrite earlier methods for super() resolution."""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+    work_sites = [s for s in graph.call_sites if s.callee_name == "work"]
+    assert len(work_sites) == 1
+    assert work_sites[0].is_resolved is False
+    assert work_sites[0].unresolved_reason == "dynamic_dispatch:work"
+    assert work_sites[0] in graph.unresolved_calls
+
+    base_work = _func_by_qualname(index, "Base.work")
+    child_work = _func_by_qualname(index, "Child.work")
+    assert base_work.func_id not in graph.adj_list.get(child_work.func_id, set())
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is False
+    assert res.analysis_status == "PARTIAL"
+
+
+@pytest.mark.parametrize("code", [
+    # 3. Explicit module-level import alias shadows base-class name
+    """
+class Base:
+    def work(self):
+        return 1
+
+import another_module as Base
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Module-level from-import alias shadows base-class name
+    """
+class Base:
+    def work(self):
+        return 1
+
+from another_module import OtherBase as Base
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Module-level relative from-import shadows base-class name
+    """
+class Base:
+    def work(self):
+        return 1
+
+from . import Base
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Module-level import alias shadows built-in super
+    """
+import another_module as super
+
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Module-level relative from-import shadows built-in super
+    """
+from . import super
+
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+])
+def test_issue_93_module_level_import_aliases_shadow_base_or_super(analyzer, parser, code):
+    """Explicit module-level imports and aliases can shadow Base or super and keep super() unresolved."""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+    work_sites = [s for s in graph.call_sites if s.callee_name == "work"]
+    assert len(work_sites) == 1
+    assert work_sites[0].is_resolved is False
+    assert work_sites[0].unresolved_reason == "dynamic_dispatch:work"
+    assert work_sites[0] in graph.unresolved_calls
+
+    base_work = _func_by_qualname(index, "Base.work")
+    child_work = _func_by_qualname(index, "Child.work")
+    assert base_work.func_id not in graph.adj_list.get(child_work.func_id, set())
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is False
+    assert res.analysis_status == "PARTIAL"
+
+
+@pytest.mark.parametrize("code", [
+    # 4. Wildcard import conservatively prevents unsafe canonical super() resolution (even for function-local classes)
+    """
+from custom_module import *
+
+def factory():
+    class Base:
+        def work(self):
+            return 1
+
+    class Child(Base):
+        def work(self):
+            return super().work()
+
+    return Child
+""",
+    # 5. Wildcard import conservatively prevents unsafe module-level base-class and super() resolution
+    """
+from custom_module import *
+
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Conditional wildcard import at module level also creates uncertainty
+    """
+if FLAG:
+    from custom_module import *
+
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Module-level wildcard import inside try/except conservatively prevents unsafe resolution
+    """
+try:
+    from custom_module import *
+except ImportError:
+    pass
+
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Module-level wildcard import prevents trusting module-level decorators, Base, and super()
+    """
+from dataclasses import dataclass
+from custom_module import *
+
+@dataclass
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+])
+def test_issue_93_wildcard_imports_conservatively_block_super_and_base_resolution(analyzer, parser, code):
+    """Wildcard imports introduce namespace uncertainty so canonical super() and base resolution stay unresolved."""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+    work_sites = [s for s in graph.call_sites if s.callee_name == "work"]
+    assert len(work_sites) == 1
+    assert work_sites[0].is_resolved is False
+    assert work_sites[0].unresolved_reason == "dynamic_dispatch:work"
+    assert work_sites[0] in graph.unresolved_calls
+
+    base_work = next(f for f in index.functions.values() if f.qualified_name.endswith("Base.work"))
+    child_work = next(f for f in index.functions.values() if f.qualified_name.endswith("Child.work"))
+    assert base_work.func_id not in graph.adj_list.get(child_work.func_id, set())
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is False
+    assert res.analysis_status == "PARTIAL"
+
+
+def test_issue_93_nested_function_imports_and_unrelated_imports_do_not_block_super(analyzer, parser):
+    """Imports inside nested functions or unrelated class imports must not falsely block canonical super().work()."""
+    code = """
+import package.module
+
+def unrelated():
+    import another_module as Base
+    from another_module import super
+    return Base, super
+
+class Base:
+    import another_module
+
+    def work(self, arr):
+        for x in arr:
+            pass
+
+    def helper(self):
+        import another_module as work
+        return work
+
+class Child(Base):
+    def work(self, arr):
+        return super().work(arr)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+    base_work = _func_by_qualname(index, "Base.work")
+    child_work = _func_by_qualname(index, "Child.work")
+
+    assert base_work.func_id in graph.adj_list[child_work.func_id]
+    assert graph.unresolved_calls == []
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is True
+    assert res.analysis_status == "COMPLETE"
+    by_id = {f["func_id"]: f for f in res.function_analyses}
+    assert by_id[child_work.func_id]["time_complexity"] == "O(n)"
+
+
+def test_issue_93_wildcard_import_does_not_bind_star_or_block_unrelated_direct_calls(analyzer, parser):
+    """Wildcard imports must not bind '*' as a name or break unrelated local function call resolution."""
+    code = """
+from custom_module import *
+
+def helper(arr):
+    for x in arr:
+        pass
+
+def main(arr):
+    return helper(arr)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    index = FunctionIndex.from_ast(tree)
+    assert "*" not in index.name_origins
+    assert "*" not in index._module_rebound_names
+
+    graph = CallGraph(index)
+    helper_fn = _func_by_qualname(index, "helper")
+    main_fn = _func_by_qualname(index, "main")
+    assert helper_fn.func_id in graph.adj_list[main_fn.func_id]
+    assert graph.unresolved_calls == []
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is True
+    assert res.analysis_status == "COMPLETE"

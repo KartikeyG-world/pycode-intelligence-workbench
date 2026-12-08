@@ -1,4 +1,5 @@
 import ast
+from collections import deque
 from typing import Dict, Any, Iterator, List, Optional, Set, Tuple
 from app.analyzers.function_index import (
     FunctionIndex,
@@ -553,7 +554,7 @@ class CallGraph:
             index_counter += 1
             stack.append(v)
             on_stack.add(v)
-            return v, iter(self.adj_list.get(v, set()))
+            return v, iter(sorted(self.adj_list.get(v, set())))
 
         for root in vertices:
             if root in indices:
@@ -586,6 +587,7 @@ class CallGraph:
                         scc.append(w)
                         if w == v:
                             break
+                    scc.sort()
                     scc_list.append(scc)
                 if work:
                     parent = work[-1][0]
@@ -626,15 +628,14 @@ class CallGraph:
 
     def get_reachable_from(self, root_id: str) -> Set[str]:
         """Returns the set of all function IDs reachable from root_id in the call graph."""
-        visited: Set[str] = set()
-        queue = [root_id]
+        visited: Set[str] = {root_id}
+        queue = deque([root_id])
         while queue:
-            curr = queue.pop(0)
-            if curr not in visited:
-                visited.add(curr)
-                for callee in self.adj_list.get(curr, set()):
-                    if callee not in visited:
-                        queue.append(callee)
+            curr = queue.popleft()
+            for callee in self.adj_list.get(curr, set()):
+                if callee not in visited:
+                    visited.add(callee)
+                    queue.append(callee)
         return visited
 
     def get_root_functions(self) -> List[str]:

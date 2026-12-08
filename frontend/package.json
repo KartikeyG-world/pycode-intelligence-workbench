@@ -7,7 +7,7 @@
     "build": "next build --webpack",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --test lib/exportReport.test.ts lib/callGraphUtils.test.ts && vitest run"
+    "test": "node --test lib/exportReport.test.ts lib/callGraphUtils.test.ts lib/historyRestore.test.ts && vitest run"
   },
   "engines": {
     "node": ">=20.0.0"

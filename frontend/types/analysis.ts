@@ -350,7 +350,23 @@ export interface HistoryDetail extends HistoryItem {
   detected_patterns: string[];
   optimization_suggestions: string[];
   comparison_snapshot?: Record<string, unknown> | null;
+  /**
+   * Persisted Phase 1B.2 metrics (issue #48). `scope_metrics` and `project_metrics`
+   * are populated only when `metrics_status` is "AVAILABLE"; otherwise they are null
+   * and `metrics_status_reason` explains why. Optional for older backends.
+   */
+  metrics_status?: HistoryMetricsStatus;
+  metrics_contract_version?: string | null;
+  metrics_status_reason?: string | null;
+  scope_metrics?: UnifiedScopeMetrics[] | null;
+  project_metrics?: ProjectMetricsSummary | null;
 }
+
+export type HistoryMetricsStatus =
+  | "AVAILABLE"
+  | "LEGACY_UNAVAILABLE"
+  | "UNSUPPORTED_CONTRACT_VERSION"
+  | "INVALID_PAYLOAD";
 
 export interface MetricDiff<T = unknown> {
   base_value?: T | null;

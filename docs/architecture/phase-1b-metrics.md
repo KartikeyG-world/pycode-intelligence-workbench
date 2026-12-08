@@ -173,7 +173,29 @@ Do not add project-wide sums of Halstead vocabulary/length, weighted Halstead to
 
 ## 9. Persistence and frontend boundaries
 
-Under Stage 1.0.2, Phase 1B.2 `scope_metrics` and `project_metrics` are computed dynamically and are not persisted in the existing `analysis_results` table. Historical retrieval therefore does not provide those fields from stored records. Any persistence change requires an explicit architecture decision and migration plan.
+Phase 1B.2 `scope_metrics` and `project_metrics` are computed per analysis request and, when the result is saved, persisted on the same `analysis_results` row (Alembic revision `a4f2c6e81b93`, issue #48):
+
+| Column | Type | Content |
+|---|---|---|
+| `scope_metrics` | JSON, nullable | `List[UnifiedScopeMetrics]` exactly as returned by the analysis (canonical order and `scope_id` preserved) |
+| `project_metrics` | JSON, nullable | `ProjectMetricsSummary` including diagnostic populations and correlation pairs |
+| `metrics_contract_version` | VARCHAR(32), nullable | Metrics contract the payload was produced under (`METRICS_CONTRACT_VERSION`, currently `1.0.0`) |
+
+The three columns are written in the same insert and commit as the rest of the analysis result (`AnalysisService.analyze_code()`), so either all of them are stored or the save fails as a whole. `backend/app/services/metrics_persistence.py` owns both directions:
+
+- `serialize_metrics()` dumps the live response models.
+- `load_persisted_metrics()` reads the stored columns back without re-running any analyzer. It returns one of four statuses, which `GET /api/history/{submission_id}` exposes as `metrics_status`:
+
+| `metrics_status` | When | `scope_metrics` / `project_metrics` |
+|---|---|---|
+| `AVAILABLE` | Supported contract version and a payload that validates and serializes back to exactly the stored JSON | The stored values |
+| `LEGACY_UNAVAILABLE` | `metrics_contract_version` is NULL (record saved before this migration) | `null` |
+| `UNSUPPORTED_CONTRACT_VERSION` | A version this server does not know | `null` (payload is not reinterpreted) |
+| `INVALID_PAYLOAD` | Supported version, but the payload is missing, fails validation, or would be reshaped by validation | `null` |
+
+Unavailable metrics are always `null` with an explanatory `metrics_status_reason`; zeros or empty lists are never synthesized. Legacy rows are not backfilled from `comparison_snapshot`, because those snapshots carry no metrics contract version. The snapshot continues to embed the same payload for `POST /api/history/compare`, which is unchanged.
+
+Increment `METRICS_CONTRACT_VERSION` whenever a change to `app/schemas/metrics.py` or to the metric analyzers would change the meaning of a stored payload, and add a version to `SUPPORTED_METRICS_CONTRACT_VERSIONS` only once `load_persisted_metrics()` can interpret it. Re-running an analysis creates a new record under the current engine; it never rewrites an old one.
 
 Frontend integration is completed across Phase 1C Units 1–4 and merged into `main` via PR #27:
 - Unit 1: `MetricsOverview` and `ScopeMetricsTable`

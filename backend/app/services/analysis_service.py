@@ -12,6 +12,7 @@ from app.schemas.analysis import (
     TheoreticalGraphData,
 )
 from app.models.models import CodeSubmission, AnalysisResult
+from app.services.metrics_persistence import serialize_metrics
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +60,8 @@ class AnalysisService:
             db.add(submission)
             db.flush()
 
+            metrics = serialize_metrics(response)
+
             comparison_snapshot = {
                 "schema_version": "1.0.0",
                 "headline": {
@@ -76,8 +79,8 @@ class AnalysisService:
                 "unresolved_calls": response.unresolved_calls or [],
                 "space_breakdown": response.space_breakdown.model_dump() if response.space_breakdown else None,
                 "recurrence": response.recurrence.model_dump() if response.recurrence else None,
-                "scope_metrics": [s.model_dump() for s in response.scope_metrics] if response.scope_metrics else [],
-                "project_metrics": response.project_metrics.model_dump() if response.project_metrics else None,
+                "scope_metrics": metrics.scope_metrics,
+                "project_metrics": metrics.project_metrics,
             }
 
             result_record = AnalysisResult(
@@ -92,6 +95,9 @@ class AnalysisService:
                 detected_patterns=response.detected_patterns,
                 optimization_suggestions=response.optimization_suggestions,
                 comparison_snapshot=comparison_snapshot,
+                scope_metrics=metrics.scope_metrics,
+                project_metrics=metrics.project_metrics,
+                metrics_contract_version=metrics.metrics_contract_version,
             )
             db.add(result_record)
             db.commit()

@@ -1,6 +1,8 @@
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Literal
 from datetime import datetime
 from pydantic import BaseModel, Field
+
+from app.schemas.metrics import ProjectMetricsSummary, UnifiedScopeMetrics
 
 
 class ProjectCreate(BaseModel):
@@ -47,6 +49,20 @@ class HistoryDetailResponse(BaseModel):
     optimization_suggestions: List[str]
     comparison_snapshot: Optional[Dict[str, Any]] = None
     created_at: datetime
+
+    # Persisted Phase 1B.2 metrics. scope_metrics/project_metrics are populated only
+    # when metrics_status is AVAILABLE; otherwise they are null (never empty or zero
+    # placeholders) and metrics_status_reason explains why.
+    metrics_status: Literal[
+        "AVAILABLE",
+        "LEGACY_UNAVAILABLE",
+        "UNSUPPORTED_CONTRACT_VERSION",
+        "INVALID_PAYLOAD",
+    ] = "LEGACY_UNAVAILABLE"
+    metrics_contract_version: Optional[str] = None
+    metrics_status_reason: Optional[str] = None
+    scope_metrics: Optional[List[UnifiedScopeMetrics]] = None
+    project_metrics: Optional[ProjectMetricsSummary] = None
 
     model_config = {"from_attributes": True}
 

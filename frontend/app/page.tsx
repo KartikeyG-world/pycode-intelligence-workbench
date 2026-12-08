@@ -16,6 +16,7 @@ import { ReportModal } from "@/components/ReportModal";
 import { Navbar } from "@/components/Navbar";
 import { CODE_EXAMPLES, CodeExample } from "@/lib/examples";
 import { analyzeCode, checkBackendHealth, getHistoryDetail } from "@/lib/api";
+import { restoreAnalysisFromHistory } from "@/lib/historyRestore";
 import { AnalyzeResponse } from "@/types/analysis";
 import {
   AlertTriangle,
@@ -115,26 +116,7 @@ export default function Home() {
       setIsLoading(true);
       const detail = await getHistoryDetail(submissionId);
       setCode(detail.code);
-      // Construct analyze response from history detail
-      const restoredResult: AnalyzeResponse = {
-        success: true,
-        time_complexity: detail.time_complexity,
-        space_complexity: detail.space_complexity,
-        confidence: detail.confidence as AnalyzeResponse["confidence"],
-        complexity_reasoning: detail.complexity_reasoning,
-        statistics: detail.statistics,
-        structure: detail.structure,
-        graph: detail.graph_data,
-        detected_patterns: detail.detected_patterns,
-        optimization_suggestions: detail.optimization_suggestions,
-        functions: [],
-        loops: [],
-        recursion: {},
-        analysis_scope: "legacy_unknown",
-        analysis_complete: null,
-        analysis_status: "LEGACY_RECORD",
-        submission_id: detail.submission_id,
-      };
+      const restoredResult = restoreAnalysisFromHistory(detail);
       setAnalysisResult(restoredResult);
       setAnalysisSnapshot({
         result: restoredResult,

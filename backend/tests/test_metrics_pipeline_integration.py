@@ -574,8 +574,10 @@ class TestGroupFAPIResponseAndPersistence:
         assert legacy_resp.scope_metrics == []
         assert legacy_resp.project_metrics is None
 
-    def test_case_33_new_metrics_not_persisted_to_database(self):
-        """33. AnalysisResult model does not attempt to persist Phase 1B.2 metrics."""
+    def test_case_33_new_metrics_persisted_with_contract_version(self):
+        """33. AnalysisResult persists the live Phase 1B.2 metrics with their contract version (issue #48)."""
+        from app.services.metrics_persistence import METRICS_CONTRACT_VERSION
+
         mock_db = MagicMock()
         service = AnalysisService()
         req = AnalyzeRequest(code="def add(a, b): return a + b\n")
@@ -583,14 +585,17 @@ class TestGroupFAPIResponseAndPersistence:
         resp = service.analyze_code(req, db=mock_db)
         assert resp.success is True
 
-        # Verify that AnalysisResult instantiated and added to db does not contain scope_metrics
         added_objects = [call[0][0] for call in mock_db.add.call_args_list]
         result_records = [obj for obj in added_objects if isinstance(obj, AnalysisResult)]
         assert len(result_records) == 1
 
         rec = result_records[0]
-        assert not hasattr(rec, "scope_metrics")
-        assert not hasattr(rec, "project_metrics")
+        assert rec.metrics_contract_version == METRICS_CONTRACT_VERSION
+        assert rec.scope_metrics == [s.model_dump() for s in resp.scope_metrics]
+        assert rec.project_metrics == resp.project_metrics.model_dump()
+        # The comparison snapshot keeps carrying the same payload for /history/compare.
+        assert rec.comparison_snapshot["scope_metrics"] == rec.scope_metrics
+        assert rec.comparison_snapshot["project_metrics"] == rec.project_metrics
 
 
 # ============================================================================

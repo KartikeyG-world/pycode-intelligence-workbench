@@ -130,15 +130,34 @@ jobs:
                     AND column_name = 'comparison_snapshot'
                   """
               ).fetchone()
+              metric_cols = {
+                  row[0]: (row[1], row[2], row[3])
+                  for row in connection.execute(
+                      """
+                      SELECT column_name, data_type, is_nullable, character_maximum_length
+                      FROM information_schema.columns
+                      WHERE table_schema = 'public'
+                        AND table_name = 'analysis_results'
+                        AND column_name IN ('scope_metrics', 'project_metrics', 'metrics_contract_version')
+                      """
+                  ).fetchall()
+              }
 
-          assert revision == "d8912ef54321", revision
+          assert revision == "a4f2c6e81b93", revision
           assert expected_tables <= tables, expected_tables - tables
           assert col_info is not None, "comparison_snapshot column missing from analysis_results"
           assert col_info[0] == "json", f"Expected comparison_snapshot data_type 'json', got {col_info[0]}"
           assert col_info[1] == "YES", f"Expected comparison_snapshot is_nullable 'YES', got {col_info[1]}"
+          expected_metric_cols = {
+              "scope_metrics": ("json", "YES", None),
+              "project_metrics": ("json", "YES", None),
+              "metrics_contract_version": ("character varying", "YES", 32),
+          }
+          assert metric_cols == expected_metric_cols, f"Unexpected Phase 1B.2 metric columns: {metric_cols}"
           print(f"Alembic revision: {revision}")
           print(f"Verified application tables: {', '.join(sorted(expected_tables))}")
           print(f"Verified analysis_results.comparison_snapshot (type={col_info[0]}, nullable={col_info[1]})")
+          print(f"Verified analysis_results Phase 1B.2 metric columns: {', '.join(sorted(metric_cols))}")
           PY
 
   frontend-check:

@@ -78,6 +78,13 @@ class AnalysisResult(Base):
     optimization_suggestions = Column(JSON, nullable=False)
     comparison_snapshot = Column(JSON, nullable=True)
 
+    # Phase 1B.2 metrics, stored exactly as produced by the analysis that created
+    # this record. NULL metrics_contract_version marks a legacy record whose
+    # metrics were never persisted (see app/services/metrics_persistence.py).
+    scope_metrics = Column(JSON, nullable=True)
+    project_metrics = Column(JSON, nullable=True)
+    metrics_contract_version = Column(String(32), nullable=True)
+
     created_at = Column(UTCTimestamp(), default=get_utc_now, nullable=False)
 
     submission = relationship("CodeSubmission", back_populates="analysis_results")

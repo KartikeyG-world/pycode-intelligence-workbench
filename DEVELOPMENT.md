@@ -122,7 +122,18 @@ ORDER BY table_name;
 
 The version query should return `c79742664bb5`, and the table query should return all four application tables. Run this verification against a newly created, empty database to confirm the initial migration path. Do not run the initial migration against a database that already contains these tables unless its schema and Alembic revision state have first been reviewed.
 
+The current head revision is `a4f2c6e81b93`, which adds the nullable `scope_metrics`, `project_metrics` and `metrics_contract_version` columns to `analysis_results` for Phase 1B.2 metric persistence. Upgrading an existing database keeps all rows; rows saved before this revision report their metrics as unavailable. `uv run alembic downgrade d8912ef54321` removes only those three columns.
+
 The FastAPI startup lifecycle continues to perform a connectivity check only for PostgreSQL. The existing SQLite development path remains unchanged: when the configured URL uses SQLite, startup creates tables through SQLAlchemy `Base.metadata.create_all()`. Do not treat that SQLite convenience behavior as a substitute for PostgreSQL migrations.
+
+`create_all()` creates missing tables but never adds columns to existing ones. A local SQLite database created before a schema change (for example an existing `complexity.db` without the Phase 1B.2 metric columns) fails with `no such column` errors until it is upgraded. Such databases have no `alembic_version` table, so stamp the revision that matches their schema before upgrading:
+
+```powershell
+uv run alembic stamp d8912ef54321
+uv run alembic upgrade head
+```
+
+Alternatively, delete the local SQLite file and let startup recreate it.
 
 ## 5. Frontend setup
 

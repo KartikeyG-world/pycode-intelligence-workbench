@@ -108,7 +108,7 @@ Presents a sortable data table of all canonical scopes discovered in the AST:
 - **Reset to Canonical Order:** A dedicated reset button restores the original lexical preorder hierarchy.
 - **Scope Identity:** Displays the canonical `scope_id` (e.g. `function:find_pairs@2:0`, `class_body:Searcher@10:4`) alongside human-readable scope names.
 - **Selection Handling:** Clicking any row dispatches selection to open the Detailed Scope Inspector.
-- **Historical Fallback:** When viewing historical submissions where `scope_metrics` were not persisted, displays an explicit informational notice rather than empty or broken table rows.
+- **Historical Fallback:** When viewing historical submissions whose `scope_metrics` are unavailable (`metrics_status` other than `AVAILABLE`), displays an explicit informational notice rather than empty or broken table rows.
 
 ---
 
@@ -205,15 +205,19 @@ Unit 4 reconciled the independent analytical components into a professional, coh
 
 ## 7. Persistence & Historical Data Behavior
 
-Under the Stage 1.0.2 persistence architecture:
-1. `scope_metrics` and `project_metrics` are **dynamically computed** per analysis request.
-2. The database model (`AnalysisResult`) stores core complexity outcomes, legacy statistics, AST structure, and theoretical graph data. It does not contain columns for Phase 1B.2 scope or project metrics.
-3. When viewing historical submissions via `GET /api/history/{submission_id}`, `scope_metrics` and `project_metrics` are absent (`undefined`).
-4. The frontend detects missing metric payloads and renders explicit informational notices:
-   - `MetricsOverview`: Displays *"Detailed static AST metrics are not stored in historical analysis records."*
-   - `ScopeMetricsTable`: Displays *"Per-scope AST metrics are unavailable for this historical record."*
-   - `ProjectCorrelationSection`: Displays *"Project-level correlation analysis is only available for live static analysis runs."*
+Since Alembic revision `a4f2c6e81b93` (issue #48):
+1. `scope_metrics` and `project_metrics` are computed per analysis request and persisted with the saved result, together with `metrics_contract_version` (see [Phase 1B metrics §9](phase-1b-metrics.md#9-persistence-and-frontend-boundaries)).
+2. `GET /api/history/{submission_id}` returns `metrics_status`, `metrics_contract_version`, `metrics_status_reason`, `scope_metrics` and `project_metrics`. The metrics are populated only when `metrics_status` is `AVAILABLE`; otherwise they are `null`.
+3. `handleRestoreFromHistory()` in `frontend/app/page.tsx` passes the stored metrics to the dashboard only when `metrics_status === "AVAILABLE"`. Restored records therefore show the metrics exactly as they were originally produced.
+4. For records whose metrics are unavailable (legacy records saved before the migration, unsupported contract versions or invalid payloads), the metric fields stay `undefined` and the components render their explicit informational notices:
+   - `MetricsOverview`: *"Project-level metrics are unavailable for this analysis run."*
+   - `ScopeMetricsTable`: its no-scope notice.
+   - `ProjectCorrelationSection`: *"Correlation metrics are not available for this historical analysis record (predates Phase 1B.2 metrics integration)."*
 5. No synthetic zero or default data is fabricated for historical records.
+
+| Restored record with persisted metrics | Legacy record (metrics unavailable) |
+|---|---|
+| ![Restored history record showing persisted metrics](../assets/metrics-persistence/history-restore-after-persisted-metrics.png) | ![Legacy history record with unavailable-metrics notices](../assets/metrics-persistence/history-restore-after-legacy-record.png) |
 
 ---
 

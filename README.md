@@ -45,7 +45,7 @@ Evaluated against canonical `main` at merge commit `e298ebb` (Phase 1C completed
 | CFG construction & cyclomatic analysis | Implemented & integrated | Basic-block CFG generation with reachable edge/node accounting, decision point categorization, discrepancy checks, and risk ranking. |
 | Phase 1B.2 unified metrics pipeline | Implemented & integrated | `UnifiedMetricsPipeline` coordinates scope discovery, structural metrics, Halstead analysis, procedural CFGs, correlation analysis, and project aggregation. |
 | Phase 1C frontend dashboard | Implemented & integrated | `MetricsOverview`, `ScopeMetricsTable`, `ScopeInspector`, `ProjectCorrelationSection`, and workspace UX refinements across 4 viewports. |
-| Analysis history persistence | Implemented (legacy fields) | Persists core complexity, legacy statistics, AST structure, and theoretical graph data to SQLite/PostgreSQL. Dynamic Phase 1B.2 metrics are not persisted. |
+| Analysis history persistence | Implemented | Persists core complexity, legacy statistics, AST structure, theoretical graph data and, for records created after migration `a4f2c6e81b93`, the Phase 1B.2 `scope_metrics`/`project_metrics` with their metrics contract version, to SQLite/PostgreSQL. Older records report their metrics as unavailable. |
 | Runtime profiling / execution | Not implemented (by design) | Zero-execution static analysis boundary: submitted code is never executed; no runtime wall-clock benchmarks are generated. |
 | Automatic code rewriting | Not implemented | Optimization suggestions are static analytical hints; no semantic AST rewrite engine is present. |
 

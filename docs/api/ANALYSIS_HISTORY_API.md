@@ -97,9 +97,17 @@ Successful response (`200 OK`):
   "graph_data": {},
   "detected_patterns": [],
   "optimization_suggestions": [],
-  "created_at": "2026-11-25T12:30:00"
+  "comparison_snapshot": {"schema_version": "1.0.0"},
+  "created_at": "2026-11-25T12:30:00",
+  "metrics_status": "AVAILABLE",
+  "metrics_contract_version": "1.0.0",
+  "metrics_status_reason": null,
+  "scope_metrics": [{"scope_id": "<module>", "name": "<module>", "scope_type": "module"}],
+  "project_metrics": {"total_scopes": 1, "procedural_scopes": 0}
 }
 ```
+
+`scope_metrics` and `project_metrics` are abbreviated above; they have exactly the shape returned by `POST /api/analyze`.
 
 ### Response fields
 
@@ -112,7 +120,23 @@ The response uses HistoryDetailResponse and includes:
 - statistics and structure
 - graph_data
 - detected_patterns and optimization_suggestions
+- comparison_snapshot (raw snapshot used by the compare endpoint, or null for older records)
 - created_at
+- metrics_status, metrics_contract_version and metrics_status_reason
+- scope_metrics and project_metrics (persisted Phase 1B.2 metrics)
+
+### Persisted Phase 1B.2 metrics
+
+History retrieval returns the metrics stored when the record was created. It never re-runs the analyzer.
+
+| metrics_status | Meaning | scope_metrics / project_metrics |
+|---|---|---|
+| AVAILABLE | Stored under a supported metrics contract version and read back unchanged | Stored values, identical to the original analyze response |
+| LEGACY_UNAVAILABLE | Record saved before metric persistence (metrics_contract_version is null) | null |
+| UNSUPPORTED_CONTRACT_VERSION | Stored under a contract version this server does not support | null |
+| INVALID_PAYLOAD | Stored payload is missing, fails validation, or would be altered by validation | null |
+
+When the status is not AVAILABLE, metrics_status_reason explains why. Unavailable metrics are never replaced by zeros or empty lists. See docs/architecture/phase-1b-metrics.md §9 for the storage and versioning design.
 
 The title falls back to Untitled and the code falls back to an empty string when the associated submission is unavailable.
 
@@ -190,7 +214,13 @@ The detail response includes all the following fields:
 | graph_data | object |
 | detected_patterns | array of strings |
 | optimization_suggestions | array of strings |
+| comparison_snapshot | object or null |
 | created_at | datetime |
+| metrics_status | string (AVAILABLE, LEGACY_UNAVAILABLE, UNSUPPORTED_CONTRACT_VERSION, INVALID_PAYLOAD) |
+| metrics_contract_version | string or null |
+| metrics_status_reason | string or null |
+| scope_metrics | array of UnifiedScopeMetrics or null |
+| project_metrics | ProjectMetricsSummary or null |
 
 Both response models use Pydantic from-attributes serialization.
 

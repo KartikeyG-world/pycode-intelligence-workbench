@@ -12,6 +12,7 @@ from app.schemas.project import (
     HistoryComparisonResponse,
 )
 from app.services.comparison_service import ComparisonService
+from app.services.metrics_persistence import load_persisted_metrics
 
 router = APIRouter(prefix="/history", tags=["History"])
 
@@ -110,6 +111,12 @@ def get_history_detail(submission_id: str, db: Session = Depends(get_db)):
         )
 
     sub = result.submission
+    # Read the stored metrics as-is; history retrieval never re-runs the analyzer.
+    metrics = load_persisted_metrics(
+        result.metrics_contract_version,
+        result.scope_metrics,
+        result.project_metrics,
+    )
     return HistoryDetailResponse(
         id=result.id,
         submission_id=result.submission_id,
@@ -126,6 +133,11 @@ def get_history_detail(submission_id: str, db: Session = Depends(get_db)):
         optimization_suggestions=result.optimization_suggestions,
         comparison_snapshot=result.comparison_snapshot,
         created_at=result.created_at,
+        metrics_status=metrics.status,
+        metrics_contract_version=metrics.contract_version,
+        metrics_status_reason=metrics.reason,
+        scope_metrics=metrics.scope_metrics,
+        project_metrics=metrics.project_metrics,
     )
 
 

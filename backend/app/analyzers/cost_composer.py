@@ -918,6 +918,62 @@ class CostComposer:
                 return -node.operand.value
         return None
 
+    _BUILTIN_CONTAINER_TYPES = {"list", "List", "dict", "Dict", "set", "Set", "deque"}
+
+    @classmethod
+    def _annotation_is_builtin_container(cls, ann: Optional[ast.AST]) -> bool:
+        if ann is None:
+            return False
+        if isinstance(ann, ast.Name):
+            return ann.id in cls._BUILTIN_CONTAINER_TYPES
+        if isinstance(ann, ast.Attribute):
+            return ann.attr in cls._BUILTIN_CONTAINER_TYPES
+        if isinstance(ann, ast.Subscript):
+            return cls._annotation_is_builtin_container(ann.value)
+        return False
+
+    @classmethod
+    def _expr_is_builtin_container(cls, expr: Optional[ast.AST]) -> bool:
+        if expr is None:
+            return False
+        if isinstance(expr, (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)):
+            return True
+        if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Name) and expr.func.id in cls._BUILTIN_CONTAINER_TYPES:
+                return True
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr in cls._BUILTIN_CONTAINER_TYPES:
+                return True
+        return False
+
+    def _has_builtin_container_receiver_evidence(self, call_node: ast.Call, caller_id: str) -> bool:
+        """Returns True only when the attribute receiver's built-in container type is statically proven."""
+        if not isinstance(call_node.func, ast.Attribute):
+            return False
+        receiver = call_node.func.value
+        if self._expr_is_builtin_container(receiver):
+            return True
+        if not isinstance(receiver, ast.Name):
+            return False
+        var_name = receiver.id
+        caller_info = self.index.functions.get(caller_id)
+        if not caller_info or not isinstance(caller_info.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        args = caller_info.node.args
+        all_params = list(getattr(args, "posonlyargs", [])) + list(args.args) + list(args.kwonlyargs)
+        for p in all_params:
+            if p.arg == var_name and self._annotation_is_builtin_container(p.annotation):
+                return True
+        for stmt in ast.walk(caller_info.node):
+            if isinstance(stmt, ast.Assign):
+                if any(isinstance(t, ast.Name) and t.id == var_name for t in stmt.targets):
+                    if self._expr_is_builtin_container(stmt.value):
+                        return True
+            elif isinstance(stmt, ast.AnnAssign):
+                if isinstance(stmt.target, ast.Name) and stmt.target.id == var_name:
+                    if self._annotation_is_builtin_container(stmt.annotation) or self._expr_is_builtin_container(stmt.value):
+                        return True
+        return False
+
     def _resolve_container_method_cost(
         self, call_node: ast.Call, method_name: str
     ) -> Tuple[ComplexityClass, bool, str]:
@@ -1226,15 +1282,15 @@ class CostComposer:
         if site.callee_name in BUILTIN_OPERATIONS or site.callee_name in BUILTIN_COST_MODEL:
             return self._resolve_builtin_function_cost(site)
 
-        # Check known standard container methods (append, pop, insert, etc.)
+        # Check known standard container methods only when receiver is proven to be a built-in container
         if site.call_node and isinstance(site.call_node.func, ast.Attribute):
             method_name = site.call_node.func.attr
-            c_cost, is_valid, desc = self._resolve_container_method_cost(site.call_node, method_name)
-            if is_valid:
-                return c_cost, True, desc
-
-        if site.callee_name in BUILTIN_METHOD_COST_MODEL:
-            return BUILTIN_METHOD_COST_MODEL[site.callee_name], True, f"Standard container method '{site.callee_name}'"
+            if self._has_builtin_container_receiver_evidence(site.call_node, site.caller_id):
+                c_cost, is_valid, desc = self._resolve_container_method_cost(site.call_node, method_name)
+                if is_valid:
+                    return c_cost, True, desc
+                if site.callee_name in BUILTIN_METHOD_COST_MODEL:
+                    return BUILTIN_METHOD_COST_MODEL[site.callee_name], True, f"Standard container method '{site.callee_name}'"
 
         # Unresolved external call
         return ComplexityClass.unknown(f"unresolved external call '{site.callee_name}'"), False, f"unresolved external call '{site.callee_name}' on line {site.lineno}"

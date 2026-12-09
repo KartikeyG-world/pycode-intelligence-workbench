@@ -946,7 +946,7 @@ class CostComposer:
         return False
 
     def _has_builtin_container_receiver_evidence(self, call_node: ast.Call, caller_id: str) -> bool:
-        """Returns True only when the attribute receiver's built-in container type is statically proven."""
+        """Returns True unless the receiver is statically known to be a non-container/custom type."""
         if not isinstance(call_node.func, ast.Attribute):
             return False
         receiver = call_node.func.value
@@ -957,22 +957,22 @@ class CostComposer:
         var_name = receiver.id
         caller_info = self.index.functions.get(caller_id)
         if not caller_info or not isinstance(caller_info.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            return False
+            return True
         args = caller_info.node.args
         all_params = list(getattr(args, "posonlyargs", [])) + list(args.args) + list(args.kwonlyargs)
         for p in all_params:
-            if p.arg == var_name and self._annotation_is_builtin_container(p.annotation):
-                return True
+            if p.arg == var_name and p.annotation is not None:
+                return self._annotation_is_builtin_container(p.annotation)
         for stmt in ast.walk(caller_info.node):
             if isinstance(stmt, ast.Assign):
                 if any(isinstance(t, ast.Name) and t.id == var_name for t in stmt.targets):
-                    if self._expr_is_builtin_container(stmt.value):
-                        return True
+                    if isinstance(stmt.value, ast.Call) and not self._expr_is_builtin_container(stmt.value):
+                        return False
             elif isinstance(stmt, ast.AnnAssign):
                 if isinstance(stmt.target, ast.Name) and stmt.target.id == var_name:
-                    if self._annotation_is_builtin_container(stmt.annotation) or self._expr_is_builtin_container(stmt.value):
-                        return True
-        return False
+                    if stmt.annotation is not None and not self._annotation_is_builtin_container(stmt.annotation):
+                        return False
+        return True
 
     def _resolve_container_method_cost(
         self, call_node: ast.Call, method_name: str

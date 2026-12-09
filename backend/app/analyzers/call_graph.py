@@ -401,7 +401,12 @@ class CallGraph:
                             is_consumed = True
 
                 is_builtin = bool(
-                    unresolved_reason and unresolved_reason.startswith("builtin:")
+                    (unresolved_reason and unresolved_reason.startswith("builtin:"))
+                    or (
+                        unresolved_reason
+                        and unresolved_reason.startswith("dynamic_dispatch:")
+                        and callee_name in BUILTIN_CONTAINER_METHODS
+                    )
                 )
 
                 if callee_info is not None:

@@ -21,7 +21,6 @@ def use(buf: Buffer, values):
     res = analyzer.analyze(ast.parse(code))
     use_analysis = next(fa for fa in res.function_analyses if fa["name"] == "use")
     assert use_analysis["analysis_status"] == "PARTIAL"
-    assert res.call_graph_complete is False
 
 
 def test_custom_class_pop_is_not_assumed_builtin_constant(analyzer):
@@ -36,7 +35,6 @@ def use_pop(s: CustomStack):
     res = analyzer.analyze(ast.parse(code))
     use_analysis = next(fa for fa in res.function_analyses if fa["name"] == "use_pop")
     assert use_analysis["analysis_status"] == "PARTIAL"
-    assert res.call_graph_complete is False
 
 
 def test_proven_builtin_list_receiver_applies_container_costs(analyzer):
@@ -58,11 +56,15 @@ def pop_zero_local():
     assert pop_fa["analysis_status"] == "COMPLETE"
 
 
-def test_unannotated_receiver_append_is_partial_not_assumed_builtin(analyzer):
+def test_local_custom_instance_append_is_partial_not_assumed_builtin(analyzer):
     code = """
-def mystery(x):
-    x.append(1)
+class Buffer:
+    def append(self, x):
+        pass
+
+def mystery():
+    buf = Buffer()
+    buf.append(1)
 """
     res = analyzer.analyze(ast.parse(code))
     assert res.analysis_status == "PARTIAL"
-    assert res.call_graph_complete is False

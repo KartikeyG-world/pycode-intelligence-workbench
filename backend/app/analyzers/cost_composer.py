@@ -1121,6 +1121,18 @@ class CostComposer:
 
         if fname in ("min", "max", "sum"):
             if call and call.args:
+                if any(isinstance(a, ast.Starred) for a in call.args) or any(kw.arg is None for kw in call.keywords):
+                    return (
+                        ComplexityClass.unknown(f"dynamic argument expansion in {fname}()"),
+                        False,
+                        f"{fname}() with starred/unpacked arguments has unresolved arity",
+                    )
+                if fname in ("min", "max") and len(call.args) >= 2:
+                    return (
+                        ComplexityClass.constant(),
+                        True,
+                        f"Fixed-arity {fname}() over {len(call.args)} scalar arguments evaluates in O(1)",
+                    )
                 arg = call.args[0]
                 if isinstance(arg, (ast.GeneratorExp, ast.ListComp)):
                     elt_cost = ComplexityClass.constant()

@@ -1,7 +1,19 @@
 import ast
+import builtins
 import copy
 from collections import deque
 from typing import Dict, Any, List, Optional, Set, Tuple, Literal
+
+_BUILTIN_EXCEPTION_NAMES: Set[str] = {
+    name
+    for name, obj in vars(builtins).items()
+    if isinstance(obj, type) and issubclass(obj, BaseException)
+}
+_ASSERTION_CATCHING_BUILTINS: Set[str] = {
+    name
+    for name in _BUILTIN_EXCEPTION_NAMES
+    if issubclass(AssertionError, getattr(builtins, name))
+}
 
 CFGBlockType = Literal[
     "entry",
@@ -217,9 +229,15 @@ class _LoopContext:
 
 
 class _TryContext:
-    def __init__(self, handler_ids: List[str], finally_id: Optional[str] = None):
+    def __init__(
+        self,
+        handler_ids: List[str],
+        finally_id: Optional[str] = None,
+        handlers: Optional[List[ast.ExceptHandler]] = None,
+    ):
         self.handler_ids = handler_ids
         self.finally_id = finally_id
+        self.handlers = handlers or []
 
 
 class _CleanupContext:
@@ -234,12 +252,22 @@ class _CleanupContext:
         self.edge_type = edge_type
         # Maps (edge_type, target_id, label) -> list of source block_ids
         self.pending_transfers: Dict[Tuple[str, str, str], List[str]] = {}
+        self.transfer_try_depths: Dict[Tuple[str, str, str], Optional[int]] = {}
 
-    def add_pending(self, source_block_id: str, edge_type: str, target_id: str, label: str) -> None:
+    def add_pending(
+        self,
+        source_block_id: str,
+        edge_type: str,
+        target_id: str,
+        label: str,
+        target_try_depth: Optional[int] = None,
+    ) -> None:
         key = (edge_type, target_id, label)
         sources = self.pending_transfers.setdefault(key, [])
         if source_block_id not in sources:
             sources.append(source_block_id)
+        if key not in self.transfer_try_depths:
+            self.transfer_try_depths[key] = target_try_depth
 
 
 class CFGBuilder:
@@ -915,7 +943,13 @@ class CFGBuilder:
     ) -> None:
         ctx = self._active_cleanup_for_transfer(is_loop_transfer, target_try_depth=target_try_depth)
         if ctx is not None:
-            ctx.add_pending(curr.block_id, edge_type, target_id, label)
+            ctx.add_pending(
+                curr.block_id,
+                edge_type,
+                target_id,
+                label,
+                target_try_depth=target_try_depth,
+            )
         else:
             self._add_edge(curr.block_id, target_id, edge_type=edge_type, label=label)
 
@@ -926,7 +960,8 @@ class CFGBuilder:
         label_prefix: str,
         body_stmts: Optional[List[ast.stmt]] = None,
     ) -> None:
-        for (edge_type, target_id, label), source_ids in cleanup_ctx.pending_transfers.items():
+        for key, source_ids in cleanup_ctx.pending_transfers.items():
+            edge_type, target_id, label = key
             abrupt_cleanup = self._create_block(
                 block_type=block_type,
                 label=f"{label_prefix} ({label})",
@@ -944,13 +979,16 @@ class CFGBuilder:
                 else abrupt_cleanup
             )
             if fin_final and not fin_final.is_unreachable and fin_final.terminator_type == "fallthrough":
+                stored_try_depth = cleanup_ctx.transfer_try_depths.get(key)
+                if stored_try_depth is None and edge_type == "except_dispatch":
+                    stored_try_depth = len(self.try_stack)
                 self._route_abrupt_transfer(
                     fin_final,
                     edge_type=edge_type,
                     target_id=target_id,
                     label=label,
                     is_loop_transfer=(edge_type in ("break", "continue")),
-                    target_try_depth=len(self.try_stack) if edge_type == "except_dispatch" else None,
+                    target_try_depth=stored_try_depth,
                 )
 
     def _handle_return(self, stmt: ast.Return, curr: BasicBlock) -> BasicBlock:
@@ -1360,6 +1398,83 @@ class CFGBuilder:
 
         return join_block
 
+    @staticmethod
+    def _classify_assertion_handler_type(expr: Optional[ast.expr]) -> Literal["definite", "possible", "none"]:
+        """Classifies whether an except clause type expression catches AssertionError."""
+        if expr is None:
+            return "definite"
+        if isinstance(expr, ast.Tuple):
+            saw_possible = False
+            for elt in expr.elts:
+                match = CFGBuilder._classify_assertion_handler_type(elt)
+                if match == "definite":
+                    return "definite"
+                if match == "possible":
+                    saw_possible = True
+            return "possible" if saw_possible else "none"
+        if isinstance(expr, ast.Name):
+            if expr.id in _ASSERTION_CATCHING_BUILTINS:
+                return "definite"
+            if expr.id in _BUILTIN_EXCEPTION_NAMES:
+                return "none"
+            return "possible"
+        if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name) and expr.value.id == "builtins":
+            if expr.attr in _ASSERTION_CATCHING_BUILTINS:
+                return "definite"
+            if expr.attr in _BUILTIN_EXCEPTION_NAMES:
+                return "none"
+            return "possible"
+        return "possible"
+
+    def _route_assertion_failure(self, raise_block: BasicBlock) -> None:
+        """Routes an AssertionError raise block through active try/cleanup contexts."""
+        caught_definitely = False
+
+        for try_depth in range(len(self.try_stack), 0, -1):
+            try_ctx = self.try_stack[try_depth - 1]
+            for idx, h_id in enumerate(try_ctx.handler_ids):
+                handler = try_ctx.handlers[idx] if idx < len(try_ctx.handlers) else None
+                match = self._classify_assertion_handler_type(handler.type if handler is not None else None)
+                if match == "none":
+                    continue
+
+                label = "except_dispatch (AssertionError)" if match == "definite" else "except_dispatch (candidate)"
+                cleanup_inside_try = (
+                    bool(self.cleanup_stack)
+                    and self.cleanup_stack[-1].try_depth >= try_depth
+                )
+                if cleanup_inside_try:
+                    self._route_abrupt_transfer(
+                        raise_block,
+                        edge_type="except_dispatch",
+                        target_id=h_id,
+                        label=label,
+                        target_try_depth=try_depth,
+                    )
+                else:
+                    self._add_edge(
+                        raise_block.block_id,
+                        h_id,
+                        edge_type="except_dispatch",
+                        label=label,
+                    )
+
+                if match == "definite":
+                    caught_definitely = True
+                    break
+
+            if caught_definitely:
+                break
+
+        if not caught_definitely:
+            label = "raise AssertionError (unhandled)" if self.try_stack else "raise AssertionError"
+            self._route_abrupt_transfer(
+                raise_block,
+                edge_type="raise",
+                target_id=self.exit_id,
+                label=label,
+            )
+
     def _handle_assert(self, stmt: ast.Assert, curr: BasicBlock) -> BasicBlock:
         """Handles assert statements in normal non-optimized Python execution.
 
@@ -1368,12 +1483,21 @@ class CFGBuilder:
         execution mode (-O), where assert statements are removed at compile time by the
         bytecode compiler, is outside the scope of this static analysis model.
         """
+        if isinstance(stmt.test, ast.IfExp):
+            if_exp = stmt.test
+            s_true = ast.Assert(test=if_exp.body, msg=stmt.msg)
+            s_false = ast.Assert(test=if_exp.orelse, msg=stmt.msg)
+            lowered = ast.If(test=if_exp.test, body=[s_true], orelse=[s_false])
+            ast.copy_location(lowered, stmt)
+            lowered._decision_kind = "if_exp"
+            return self._handle_if(lowered, curr)
+
         self._record_decision("assert", 1)
         next_block = self._create_block(block_type="basic_block", label="Assert Pass")
         raise_block = self._create_block(block_type="raise_block", label="AssertionError", lineno=stmt.lineno)
         raise_block.statements.append(stmt)
         raise_block.terminator_type = "raise"
-        self._add_edge(raise_block.block_id, self.exit_id, edge_type="raise", label="raise AssertionError")
+        self._route_assertion_failure(raise_block)
 
         if isinstance(stmt.test, ast.BoolOp):
             entry_test = self._build_boolean_expr(
@@ -1389,14 +1513,6 @@ class CFGBuilder:
                 false_target_id=next_block.block_id,
             )
             self._add_edge(curr.block_id, entry_test.block_id, edge_type="fallthrough")
-        elif isinstance(stmt.test, ast.IfExp):
-            if_exp = stmt.test
-            s_true = ast.Assert(test=if_exp.body, msg=stmt.msg)
-            s_false = ast.Assert(test=if_exp.orelse, msg=stmt.msg)
-            lowered = ast.If(test=if_exp.test, body=[s_true], orelse=[s_false])
-            ast.copy_location(lowered, stmt)
-            lowered._decision_kind = "if_exp"
-            return self._handle_if(lowered, curr)
         else:
             self._inspect_statement_expressions(stmt)
             test_block = self._create_block(
@@ -1459,7 +1575,13 @@ class CFGBuilder:
             handler_blocks.append(h_block)
             self._add_edge(try_start.block_id, h_block.block_id, edge_type="except_dispatch", label="except")
 
-        self.try_stack.append(_TryContext([h.block_id for h in handler_blocks], finally_block.block_id if stmt.finalbody else None))
+        self.try_stack.append(
+            _TryContext(
+                [h.block_id for h in handler_blocks],
+                finally_block.block_id if stmt.finalbody else None,
+                handlers=list(stmt.handlers),
+            )
+        )
         cleanup_ctx = (
             _CleanupContext(len(self.loop_stack), len(self.try_stack) - 1, edge_type="finally_cleanup")
             if stmt.finalbody
@@ -1469,6 +1591,8 @@ class CFGBuilder:
             self.cleanup_stack.append(cleanup_ctx)
 
         try_final = self._build_statements(stmt.body, current_block=try_start)
+        # Handler/else suites are protected only by enclosing try blocks and this try's finally.
+        self.try_stack.pop()
         if stmt.orelse:
             else_start = self._create_block(block_type="basic_block", label="Try Else")
             if try_final and not try_final.is_unreachable and try_final.terminator_type == "fallthrough":
@@ -1487,7 +1611,6 @@ class CFGBuilder:
 
         if cleanup_ctx is not None:
             self.cleanup_stack.pop()
-        self.try_stack.pop()
 
         if stmt.finalbody:
             fin_final = self._build_statements(stmt.finalbody, current_block=finally_block)

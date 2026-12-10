@@ -480,6 +480,16 @@ test("serializeScopeMetricsCsv: preserves canonical order, empty null cells, and
   const lines = csv1.trimEnd().split("\n");
   assert.equal(lines[0], SCOPE_METRICS_CSV_HEADERS.join(","));
   assert.ok(lines[1].startsWith("fib@1,fib,function,"));
+  assert.ok(SCOPE_METRICS_CSV_HEADERS.includes("if_statement_count"));
+  assert.ok(SCOPE_METRICS_CSV_HEADERS.includes("if_expression_count"));
+  assert.ok(SCOPE_METRICS_CSV_HEADERS.includes("boolean_operator_count"));
+  assert.ok(SCOPE_METRICS_CSV_HEADERS.includes("assertion_count"));
+  const headerIndex = new Map(SCOPE_METRICS_CSV_HEADERS.map((h, i) => [h, i]));
+  const row1Cells = lines[1].split(",");
+  assert.equal(row1Cells[headerIndex.get("if_statement_count")!], "1");
+  assert.equal(row1Cells[headerIndex.get("if_expression_count")!], "0");
+  assert.equal(row1Cells[headerIndex.get("boolean_operator_count")!], "0");
+  assert.equal(row1Cells[headerIndex.get("assertion_count")!], "0");
   assert.ok(csv1.includes('"helper@10,""x"""'));
   assert.ok(csv1.includes('"helper\nname"'));
   // Null lineno/end_lineno/cyclomatic_complexity must be empty cells, not 0

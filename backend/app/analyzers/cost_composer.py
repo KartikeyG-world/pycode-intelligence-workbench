@@ -1152,6 +1152,8 @@ class CostComposer:
             return False
         if isinstance(expr, (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)):
             return True
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mult):
+            return cls._expr_is_builtin_container(expr.left) or cls._expr_is_builtin_container(expr.right)
         if isinstance(expr, ast.Call):
             if isinstance(expr.func, ast.Name) and expr.func.id in cls._BUILTIN_CONTAINER_TYPES:
                 return True
@@ -1175,8 +1177,8 @@ class CostComposer:
         args = caller_info.node.args
         all_params = list(getattr(args, "posonlyargs", [])) + list(args.args) + list(args.kwonlyargs)
         for p in all_params:
-            if p.arg == var_name:
-                return self._annotation_is_builtin_container(p.annotation)
+            if p.arg == var_name and self._annotation_is_builtin_container(p.annotation):
+                return True
         for stmt in ast.walk(caller_info.node):
             if isinstance(stmt, ast.Assign):
                 if any(isinstance(t, ast.Name) and t.id == var_name for t in stmt.targets):

@@ -93,11 +93,20 @@ def print_scalar(n):
     assert res1.time_complexity == "O(1)"
 
     code_container = """
-def print_container(arr):
+def print_container(arr: list[int]):
     print(arr)
 """
     res2 = parse_and_analyze(code_container)
     assert res2.time_complexity == "O(n)"
+    assert res2.analysis_complete is True
+
+    code_unknown = """
+def print_unknown(value):
+    print(value)
+"""
+    res3 = parse_and_analyze(code_unknown)
+    assert res3.analysis_complete is False
+    assert res3.analysis_status == "PARTIAL"
 
 
 # ==============================================================================

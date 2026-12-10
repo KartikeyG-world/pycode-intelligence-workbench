@@ -68,3 +68,13 @@ def mystery():
 """
     res = analyzer.analyze(ast.parse(code))
     assert res.analysis_status == "PARTIAL"
+
+
+def test_unannotated_parameter_receiver_remains_partial(analyzer):
+    code = """
+def use(buf, values):
+    buf.append(values)
+"""
+    res = analyzer.analyze(ast.parse(code))
+    assert res.analysis_status == "PARTIAL"
+    assert res.time_complexity.startswith("Unknown")

@@ -1160,7 +1160,7 @@ class CostComposer:
         return False
 
     def _has_builtin_container_receiver_evidence(self, call_node: ast.Call, caller_id: str) -> bool:
-        """Returns True unless the receiver is statically known to be a non-container/custom type."""
+        """Returns True only when the receiver's built-in container type is established by positive static evidence."""
         if not isinstance(call_node.func, ast.Attribute):
             return False
         receiver = call_node.func.value
@@ -1171,22 +1171,22 @@ class CostComposer:
         var_name = receiver.id
         caller_info = self.index.functions.get(caller_id)
         if not caller_info or not isinstance(caller_info.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            return True
+            return False
         args = caller_info.node.args
         all_params = list(getattr(args, "posonlyargs", [])) + list(args.args) + list(args.kwonlyargs)
         for p in all_params:
-            if p.arg == var_name and p.annotation is not None:
+            if p.arg == var_name:
                 return self._annotation_is_builtin_container(p.annotation)
         for stmt in ast.walk(caller_info.node):
             if isinstance(stmt, ast.Assign):
                 if any(isinstance(t, ast.Name) and t.id == var_name for t in stmt.targets):
-                    if isinstance(stmt.value, ast.Call) and not self._expr_is_builtin_container(stmt.value):
-                        return False
+                    if self._expr_is_builtin_container(stmt.value):
+                        return True
             elif isinstance(stmt, ast.AnnAssign):
                 if isinstance(stmt.target, ast.Name) and stmt.target.id == var_name:
-                    if stmt.annotation is not None and not self._annotation_is_builtin_container(stmt.annotation):
-                        return False
-        return True
+                    if self._annotation_is_builtin_container(stmt.annotation) or self._expr_is_builtin_container(stmt.value):
+                        return True
+        return False
 
     def _resolve_container_method_cost(
         self, call_node: ast.Call, method_name: str, scope_node: Optional[ast.AST] = None

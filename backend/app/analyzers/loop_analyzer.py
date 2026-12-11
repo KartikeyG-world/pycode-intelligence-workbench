@@ -600,11 +600,9 @@ class LoopAnalyzer:
 
         symbol = self._extract_symbol(bound)
         if symbol == "constant":
-            return (
-                "O(1)",
-                "constant",
-                f"Condition variable '{variable}' moves monotonically toward a fixed bound, so the loop has a constant iteration bound.",
-            )
+            # A literal endpoint still permits a linear bound in the initial
+            # value of the changing variable (for example, n > 0: n -= 1).
+            symbol = variable
         return (
             "O(n)",
             symbol,

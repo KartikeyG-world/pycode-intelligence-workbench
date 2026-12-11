@@ -111,7 +111,7 @@ export function validatePullRequestPolicy({ pr, linkedIssue, prLabels = [] }) {
   }
 
   // 7. Template Section: AI Assistance Disclosure (ALWAYS ENFORCED FOR ALL CONTRIBUTORS AND OWNER)
-  // Section-scoped matching strictly within ## AI Assistance Disclosure
+  // Section-scoped matching strictly within the AI Assistance Disclosure section
   const aiSectionMatch = body.match(/(?:^|\r?\n)#{2,6}\s*AI Assistance Disclosure[^\r\n]*(?:\r?\n([\s\S]*?)(?=(?:\r?\n#{1,6}\s)|$)|$)/i);
   if (!aiSectionMatch) {
     errors.push('AI Assistance Disclosure section is missing from the PR description.');

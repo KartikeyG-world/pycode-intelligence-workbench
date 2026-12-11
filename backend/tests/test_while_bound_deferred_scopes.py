@@ -95,7 +95,9 @@ def test_issue_reproduction_via_analyze_endpoint():
     with TestClient(app) as client:
         data = client.post("/api/analyze", json={"title": "Issue 41", "code": ISSUE_SOURCE}).json()
     assert data["success"] is True
-    assert data["time_complexity"] != "O(log n)"
+    assert data["time_complexity"].startswith("Unknown")
+    assert data["analysis_status"] == "PARTIAL"
+    assert data["limitations"]
     assert all(not loop["is_halving"] for loop in data["loops"])
 
 
@@ -119,7 +121,7 @@ def test_nested_scope_updates_do_not_bound_the_loop(nested):
     source = f"def process(n):\n    while n > 1:\n        {nested}\n"
     loop = _loop(source)
     assert loop.is_halving is False and loop.is_doubling is False
-    assert loop.complexity_class == "O(n)"
+    assert loop.complexity_class == "Unknown"
 
 
 def test_binary_search_inside_nested_function_does_not_mark_outer_loop():

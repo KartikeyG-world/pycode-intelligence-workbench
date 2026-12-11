@@ -273,15 +273,261 @@ class _CleanupContext:
             self.transfer_try_depths[key] = target_try_depth
 
 
+def _extract_param_names(args: ast.arguments) -> List[str]:
+    """Extracts all parameter names from an ast.arguments node."""
+    params: List[str] = []
+    for arg in list(getattr(args, "posonlyargs", [])) + list(args.args) + list(args.kwonlyargs):
+        params.append(arg.arg)
+    if args.vararg is not None:
+        params.append(args.vararg.arg)
+    if args.kwarg is not None:
+        params.append(args.kwarg.arg)
+    return params
+
+
+class _LexicalScopeResolver:
+    """Tracks lexical bindings and shadowing so exception handlers are matched soundly."""
+
+    def __init__(self):
+        self.scope_bindings: Dict[int, Dict[str, Set[str]]] = {}
+        self.scope_globals: Dict[int, Set[str]] = {}
+        self.scope_kinds: Dict[int, Literal["module", "function", "class"]] = {}
+        self.parent_map: Dict[int, Optional[int]] = {}
+        self.module_key: Optional[int] = None
+        self.module_has_wildcard_import: bool = False
+        self.reassigned_origins: Set[str] = set()
+        self.global_bindings: Dict[str, Set[str]] = {}
+        self._scope_bodies: List[Tuple[int, List[ast.stmt], Literal["module", "function", "class"]]] = []
+
+    @classmethod
+    def from_module(cls, tree: ast.Module) -> "_LexicalScopeResolver":
+        from app.analyzers.function_index import annotations_evaluated_eagerly
+
+        resolver = cls()
+        eager_annotations = annotations_evaluated_eagerly(tree)
+        resolver.module_key = id(tree)
+        resolver._collect_scope(
+            stmts=tree.body,
+            scope_key=resolver.module_key,
+            scope_kind="module",
+            parent_key=None,
+            params=(),
+            eager_annotations=eager_annotations,
+        )
+        if resolver.global_bindings:
+            mod_bindings = resolver.scope_bindings.setdefault(resolver.module_key, {})
+            for name, origins in resolver.global_bindings.items():
+                mod_bindings.setdefault(name, set()).update(origins)
+        resolver._collect_reassigned_origins(eager_annotations=eager_annotations)
+        return resolver
+
+    @classmethod
+    def from_body(cls, body: List[ast.stmt], scope_type: str) -> "_LexicalScopeResolver":
+        resolver = cls()
+        scope_kind: Literal["module", "function", "class"] = (
+            "module" if scope_type == "module" else ("class" if scope_type == "class_body" else "function")
+        )
+        scope_key = id(body)
+        if scope_kind == "module":
+            resolver.module_key = scope_key
+        resolver._collect_scope(
+            stmts=body,
+            scope_key=scope_key,
+            scope_kind=scope_kind,
+            parent_key=None,
+            params=(),
+            eager_annotations=True,
+        )
+        if resolver.global_bindings and resolver.module_key is not None:
+            mod_bindings = resolver.scope_bindings.setdefault(resolver.module_key, {})
+            for name, origins in resolver.global_bindings.items():
+                mod_bindings.setdefault(name, set()).update(origins)
+        resolver._collect_reassigned_origins(eager_annotations=True)
+        return resolver
+
+    def _collect_scope(
+        self,
+        stmts: List[ast.stmt],
+        scope_key: int,
+        scope_kind: Literal["module", "function", "class"],
+        parent_key: Optional[int],
+        params: Tuple[str, ...],
+        eager_annotations: bool,
+    ) -> None:
+        from app.analyzers.function_index import bound_names, iter_binding_nodes
+
+        self.scope_kinds[scope_key] = scope_kind
+        self.parent_map[scope_key] = parent_key
+        self._scope_bodies.append((scope_key, stmts, scope_kind))
+
+        bindings: Dict[str, Set[str]] = {}
+        declared_global: Set[str] = set()
+        declared_nonlocal: Set[str] = set()
+
+        for param in params:
+            bindings.setdefault(param, set()).add("<source>")
+
+        for child in iter_binding_nodes(stmts, eager_annotations=eager_annotations):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                bindings.setdefault(child.name, set()).add("<source>")
+                self._collect_scope(
+                    stmts=child.body,
+                    scope_key=id(child),
+                    scope_kind="function",
+                    parent_key=scope_key,
+                    params=tuple(_extract_param_names(child.args)),
+                    eager_annotations=eager_annotations,
+                )
+            elif isinstance(child, ast.ClassDef):
+                bindings.setdefault(child.name, set()).add("<source>")
+                self._collect_scope(
+                    stmts=child.body,
+                    scope_key=id(child),
+                    scope_kind="class",
+                    parent_key=scope_key,
+                    params=(),
+                    eager_annotations=eager_annotations,
+                )
+            elif isinstance(child, ast.Import):
+                for alias in child.names:
+                    if alias.asname:
+                        origin = "builtins" if alias.name == "builtins" else "<source>"
+                        bindings.setdefault(alias.asname, set()).add(origin)
+                    else:
+                        top = alias.name.split(".", 1)[0]
+                        origin = "builtins" if top == "builtins" else "<source>"
+                        bindings.setdefault(top, set()).add(origin)
+            elif isinstance(child, ast.ImportFrom):
+                for alias in child.names:
+                    if alias.name == "*":
+                        if scope_kind == "module":
+                            self.module_has_wildcard_import = True
+                    else:
+                        bound = alias.asname or alias.name
+                        if child.level == 0 and child.module == "builtins":
+                            bindings.setdefault(bound, set()).add(f"builtins.{alias.name}")
+                        else:
+                            bindings.setdefault(bound, set()).add("<source>")
+            elif isinstance(child, ast.Global):
+                declared_global.update(child.names)
+            elif isinstance(child, ast.Nonlocal):
+                declared_nonlocal.update(child.names)
+            elif scope_kind in ("module", "class") and isinstance(child, ast.AnnAssign) and child.value is None:
+                continue
+            else:
+                for name in bound_names(child):
+                    bindings.setdefault(name, set()).add("<source>")
+
+        if scope_kind != "module" and declared_global:
+            self.scope_globals[scope_key] = set(declared_global)
+            for gname in declared_global:
+                if gname in bindings:
+                    self.global_bindings.setdefault(gname, set()).update(bindings.pop(gname))
+
+        self.scope_bindings[scope_key] = bindings
+
+    def _collect_reassigned_origins(self, eager_annotations: bool) -> None:
+        from app.analyzers.function_index import iter_binding_nodes
+
+        for scope_key, stmts, _ in self._scope_bodies:
+            for child in iter_binding_nodes(stmts, eager_annotations=eager_annotations):
+                if isinstance(child, ast.Attribute) and isinstance(child.ctx, (ast.Store, ast.Del)):
+                    origin = self.resolve_builtin_name(child, scope_key)
+                    if origin is not None:
+                        self.reassigned_origins.add(origin)
+                elif (
+                    isinstance(child, ast.Call)
+                    and isinstance(child.func, ast.Name)
+                    and child.func.id in ("setattr", "delattr")
+                    and child.args
+                ):
+                    target = child.args[0]
+                    if isinstance(target, ast.Name):
+                        base_origins = self._lookup_origins(target.id, scope_key)
+                        if base_origins == {"builtins"}:
+                            attr_node = child.args[1] if len(child.args) > 1 else None
+                            if isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str):
+                                self.reassigned_origins.add(f"builtins.{attr_node.value}")
+                            else:
+                                self.reassigned_origins.add("builtins")
+
+    def _lookup_origins(self, name: str, scope_key: Optional[int]) -> Optional[Set[str]]:
+        if scope_key is None:
+            return None
+
+        if name in self.scope_globals.get(scope_key, ()):
+            if self.module_key is None:
+                return None
+            if self.module_has_wildcard_import:
+                return None
+            return set(self.scope_bindings.get(self.module_key, {}).get(name, ()))
+
+        curr: Optional[int] = scope_key
+        while curr is not None:
+            # Python LEGB skips enclosing class namespaces when resolving from inner scopes.
+            if curr != scope_key and self.scope_kinds.get(curr) == "class":
+                curr = self.parent_map.get(curr)
+                continue
+            if curr == self.module_key and self.module_has_wildcard_import:
+                return None
+            origins = self.scope_bindings.get(curr, {}).get(name)
+            if origins:
+                return set(origins)
+            curr = self.parent_map.get(curr)
+
+        return set()
+
+    def resolve_builtin_name(self, expr: ast.expr, scope_key: Optional[int]) -> Optional[str]:
+        """Returns 'builtins.<name>' if expr provably refers to an unshadowed built-in, else None."""
+        if isinstance(expr, ast.Name):
+            origins = self._lookup_origins(expr.id, scope_key)
+            if origins is None:
+                return None
+            if not origins:
+                origin = f"builtins.{expr.id}"
+            elif len(origins) == 1:
+                only = next(iter(origins))
+                if not only.startswith("builtins."):
+                    return None
+                origin = only
+            else:
+                return None
+            if "builtins" in self.reassigned_origins or origin in self.reassigned_origins:
+                return None
+            return origin
+
+        if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
+            base_origins = self._lookup_origins(expr.value.id, scope_key)
+            if base_origins != {"builtins"}:
+                return None
+            origin = f"builtins.{expr.attr}"
+            if "builtins" in self.reassigned_origins or origin in self.reassigned_origins:
+                return None
+            return origin
+
+        return None
+
+
 class CFGBuilder:
     """Constructs control flow graphs with maximal straight-line basic block decomposition."""
 
-    def __init__(self, scope_id: str, name: str, scope_type: str, lineno: Optional[int] = None, end_lineno: Optional[int] = None):
+    def __init__(
+        self,
+        scope_id: str,
+        name: str,
+        scope_type: str,
+        lineno: Optional[int] = None,
+        end_lineno: Optional[int] = None,
+        _lexical_resolver: Optional[_LexicalScopeResolver] = None,
+        _lexical_scope_key: Optional[int] = None,
+    ):
         self.scope_id = scope_id
         self.name = name
         self.scope_type = scope_type
         self.lineno = lineno
         self.end_lineno = end_lineno
+        self._lexical_resolver = _lexical_resolver
+        self._lexical_scope_key = _lexical_scope_key
 
         self.block_counter = 0
         self.edge_counter = 0
@@ -593,6 +839,9 @@ class CFGBuilder:
     def build_from_body(self, body: List[ast.stmt]) -> ControlFlowGraph:
         """Builds the CFG for the provided sequence of statements."""
         self.scope_names = self._collect_scope_names(body)
+        if self._lexical_resolver is None:
+            self._lexical_resolver = _LexicalScopeResolver.from_body(body, self.scope_type)
+            self._lexical_scope_key = id(body)
         if not body:
             # Empty scope: Entry -> Exit
             self._add_edge(self.entry_id, self.exit_id, edge_type="fallthrough")
@@ -1566,32 +1815,31 @@ class CFGBuilder:
 
         return join_block
 
-    @staticmethod
-    def _classify_assertion_handler_type(expr: Optional[ast.expr]) -> Literal["definite", "possible", "none"]:
+    def _classify_assertion_handler_type(self, expr: Optional[ast.expr]) -> Literal["definite", "possible", "none"]:
         """Classifies whether an except clause type expression catches AssertionError."""
         if expr is None:
             return "definite"
         if isinstance(expr, ast.Tuple):
             saw_possible = False
             for elt in expr.elts:
-                match = CFGBuilder._classify_assertion_handler_type(elt)
+                match = self._classify_assertion_handler_type(elt)
                 if match == "definite":
                     return "definite"
                 if match == "possible":
                     saw_possible = True
             return "possible" if saw_possible else "none"
-        if isinstance(expr, ast.Name):
-            if expr.id in _ASSERTION_CATCHING_BUILTINS:
-                return "definite"
-            if expr.id in _BUILTIN_EXCEPTION_NAMES:
-                return "none"
+        if self._lexical_resolver is None:
             return "possible"
-        if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name) and expr.value.id == "builtins":
-            if expr.attr in _ASSERTION_CATCHING_BUILTINS:
-                return "definite"
-            if expr.attr in _BUILTIN_EXCEPTION_NAMES:
-                return "none"
+
+        origin = self._lexical_resolver.resolve_builtin_name(expr, self._lexical_scope_key)
+        if origin is None or not origin.startswith("builtins."):
             return "possible"
+
+        builtin_name = origin[len("builtins."):]
+        if builtin_name in _ASSERTION_CATCHING_BUILTINS:
+            return "definite"
+        if builtin_name in _BUILTIN_EXCEPTION_NAMES:
+            return "none"
         return "possible"
 
     def _route_assertion_failure(self, raise_block: BasicBlock) -> None:
@@ -1925,6 +2173,12 @@ class CFGBuilder:
 
         cfgs: Dict[str, ControlFlowGraph] = {}
         index = FunctionIndex.from_ast(tree)
+        lexical_resolver = (
+            _LexicalScopeResolver.from_module(tree)
+            if isinstance(tree, ast.Module)
+            else _LexicalScopeResolver.from_body(getattr(tree, "body", []), "module")
+        )
+        module_scope_key = id(tree) if isinstance(tree, ast.Module) else lexical_resolver.module_key
 
         # 1. Module-level CFG
         module_lineno = 1
@@ -1935,6 +2189,8 @@ class CFGBuilder:
             scope_type="module",
             lineno=module_lineno,
             end_lineno=module_end_lineno,
+            _lexical_resolver=lexical_resolver,
+            _lexical_scope_key=module_scope_key,
         )
         cfgs["<module>"] = mod_builder.build_from_body(getattr(tree, "body", []))
 
@@ -1955,6 +2211,8 @@ class CFGBuilder:
                 scope_type=cfg_scope_type,
                 lineno=func_info.lineno,
                 end_lineno=func_info.end_lineno,
+                _lexical_resolver=lexical_resolver,
+                _lexical_scope_key=id(f_node),
             )
             cfgs[func_id] = f_builder.build_from_body(f_body)
 
@@ -1972,6 +2230,8 @@ class CFGBuilder:
                     scope_type="class_body",
                     lineno=node.lineno,
                     end_lineno=getattr(node, "end_lineno", node.lineno),
+                    _lexical_resolver=lexical_resolver,
+                    _lexical_scope_key=id(node),
                 )
                 cfgs[class_scope_id] = cb_builder.build_from_body(class_body_stmts)
 

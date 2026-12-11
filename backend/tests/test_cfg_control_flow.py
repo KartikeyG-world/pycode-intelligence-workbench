@@ -2320,3 +2320,248 @@ def assert_ifexp_in_try(cond, a, b):
             assert cfg.decision_cyclomatic == 4
             assert cfg.cyclomatic_discrepancy == 0
             assert cfg.unreachable_basic_blocks == 0
+
+    def test_assert_shadowed_assertion_error_continues_propagation(self):
+        code_with_fallback = """
+AssertionError = ValueError
+
+def validate(flag):
+    try:
+        assert flag
+    except AssertionError:
+        return False
+    except Exception:
+        return True
+"""
+        cfg = CFGBuilder.build_all(ast.parse(code_with_fallback))["validate@4"]
+        rb = next(b for b in cfg.nodes.values() if b.block_type == "raise_block")
+        first_handler = next(b for b in cfg.nodes.values() if b.label == "except AssertionError")
+        second_handler = next(b for b in cfg.nodes.values() if b.label == "except Exception")
+
+        # Shadowed AssertionError retains a candidate path AND continues to unshadowed Exception.
+        assert any(
+            e.source == rb.block_id
+            and e.target == first_handler.block_id
+            and e.edge_type == "except_dispatch"
+            and e.label == "except_dispatch (candidate)"
+            for e in cfg.edges
+        )
+        assert any(
+            e.source == rb.block_id
+            and e.target == second_handler.block_id
+            and e.edge_type == "except_dispatch"
+            and e.label == "except_dispatch (AssertionError)"
+            for e in cfg.edges
+        )
+        assert not any(e.source == rb.block_id and e.target == cfg.exit_id for e in cfg.edges)
+
+        code_without_fallback = """
+def local_shadow(flag):
+    AssertionError = CustomError
+    try:
+        assert flag
+    except AssertionError:
+        return False
+    return True
+
+def param_shadow(flag, AssertionError=ValueError):
+    try:
+        assert flag
+    except AssertionError:
+        return False
+    return True
+
+def late_local_shadow(flag):
+    try:
+        assert flag
+    except AssertionError:
+        return False
+    AssertionError = ValueError
+    return True
+"""
+        cfgs = CFGBuilder.build_all(ast.parse(code_without_fallback))
+        for name in ("local_shadow@2", "param_shadow@10", "late_local_shadow@17"):
+            c = cfgs[name]
+            c_rb = next(b for b in c.nodes.values() if b.block_type == "raise_block")
+            c_handler = next(b for b in c.nodes.values() if b.label == "except AssertionError")
+            assert any(e.source == c_rb.block_id and e.target == c_handler.block_id and e.edge_type == "except_dispatch" for e in c.edges)
+            assert any(e.source == c_rb.block_id and e.target == c.exit_id and e.edge_type == "raise" for e in c.edges)
+
+    def test_assert_shadowed_exception_and_enclosing_scope_shadowing(self):
+        code = """
+Exception = ValueError
+
+def module_shadowed_exc(flag):
+    try:
+        assert flag
+    except Exception:
+        return False
+    return True
+
+def outer():
+    Exception = ValueError
+    def inner(flag):
+        try:
+            assert flag
+        except Exception:
+            return False
+        except:
+            return None
+    return inner
+
+def shadowed_non_catching_builtin(flag):
+    ValueError = AssertionError
+    try:
+        assert flag
+    except ValueError:
+        return False
+    return True
+"""
+        cfgs = CFGBuilder.build_all(ast.parse(code))
+
+        mod_cfg = cfgs["module_shadowed_exc@4"]
+        rb_mod = next(b for b in mod_cfg.nodes.values() if b.block_type == "raise_block")
+        h_mod = next(b for b in mod_cfg.nodes.values() if b.label == "except Exception")
+        assert any(e.source == rb_mod.block_id and e.target == h_mod.block_id and e.edge_type == "except_dispatch" for e in mod_cfg.edges)
+        assert any(e.source == rb_mod.block_id and e.target == mod_cfg.exit_id and e.edge_type == "raise" for e in mod_cfg.edges)
+
+        inner_cfg = cfgs["outer.inner@13"]
+        rb_inner = next(b for b in inner_cfg.nodes.values() if b.block_type == "raise_block")
+        handlers = [b for b in inner_cfg.nodes.values() if b.block_type == "except_handler"]
+        assert len(handlers) == 2
+        assert any(e.source == rb_inner.block_id and e.target == handlers[0].block_id and e.edge_type == "except_dispatch" for e in inner_cfg.edges)
+        # Bare except: has no name lookup and definitely catches AssertionError.
+        assert any(e.source == rb_inner.block_id and e.target == handlers[1].block_id and e.edge_type == "except_dispatch" for e in inner_cfg.edges)
+        assert not any(e.source == rb_inner.block_id and e.target == inner_cfg.exit_id for e in inner_cfg.edges)
+
+        val_cfg = cfgs["shadowed_non_catching_builtin@22"]
+        rb_val = next(b for b in val_cfg.nodes.values() if b.block_type == "raise_block")
+        h_val = next(b for b in val_cfg.nodes.values() if b.label == "except ValueError")
+        assert any(e.source == rb_val.block_id and e.target == h_val.block_id and e.edge_type == "except_dispatch" for e in val_cfg.edges)
+        assert any(e.source == rb_val.block_id and e.target == val_cfg.exit_id and e.edge_type == "raise" for e in val_cfg.edges)
+
+    def test_assert_shadowed_and_unshadowed_builtins_attribute(self):
+        shadowed_mod = """
+class FakeBuiltins:
+    AssertionError = ValueError
+
+builtins = FakeBuiltins()
+
+def validate(flag):
+    try:
+        assert flag
+    except builtins.AssertionError:
+        return False
+    except Exception:
+        return True
+"""
+        cfg_shadow = CFGBuilder.build_all(ast.parse(shadowed_mod))["validate@7"]
+        rb_s = next(b for b in cfg_shadow.nodes.values() if b.block_type == "raise_block")
+        h1_s = next(b for b in cfg_shadow.nodes.values() if b.label == "except builtins.AssertionError")
+        h2_s = next(b for b in cfg_shadow.nodes.values() if b.label == "except Exception")
+        assert any(e.source == rb_s.block_id and e.target == h1_s.block_id and e.edge_type == "except_dispatch" for e in cfg_shadow.edges)
+        assert any(e.source == rb_s.block_id and e.target == h2_s.block_id and e.edge_type == "except_dispatch" for e in cfg_shadow.edges)
+        assert not any(e.source == rb_s.block_id and e.target == cfg_shadow.exit_id for e in cfg_shadow.edges)
+
+        param_shadow = """
+import builtins
+
+def validate(flag, builtins):
+    try:
+        assert flag
+    except builtins.AssertionError:
+        return False
+    return True
+"""
+        cfg_param = CFGBuilder.build_all(ast.parse(param_shadow))["validate@4"]
+        rb_p = next(b for b in cfg_param.nodes.values() if b.block_type == "raise_block")
+        h_p = next(b for b in cfg_param.nodes.values() if b.label == "except builtins.AssertionError")
+        assert any(e.source == rb_p.block_id and e.target == h_p.block_id and e.edge_type == "except_dispatch" for e in cfg_param.edges)
+        assert any(e.source == rb_p.block_id and e.target == cfg_param.exit_id and e.edge_type == "raise" for e in cfg_param.edges)
+
+        reassigned_attr = """
+import builtins
+builtins.AssertionError = ValueError
+
+def validate(flag):
+    try:
+        assert flag
+    except builtins.AssertionError:
+        return False
+    return True
+"""
+        cfg_reattr = CFGBuilder.build_all(ast.parse(reassigned_attr))["validate@5"]
+        rb_r = next(b for b in cfg_reattr.nodes.values() if b.block_type == "raise_block")
+        assert any(e.source == rb_r.block_id and e.target == cfg_reattr.exit_id and e.edge_type == "raise" for e in cfg_reattr.edges)
+
+        unbound_builtins = """
+def validate(flag):
+    try:
+        assert flag
+    except builtins.AssertionError:
+        return False
+    return True
+"""
+        cfg_unbound = CFGBuilder.build_all(ast.parse(unbound_builtins))["validate@2"]
+        rb_u = next(b for b in cfg_unbound.nodes.values() if b.block_type == "raise_block")
+        assert any(e.source == rb_u.block_id and e.target == cfg_unbound.exit_id and e.edge_type == "raise" for e in cfg_unbound.edges)
+
+        real_builtins = """
+import builtins
+
+def validate(flag):
+    try:
+        assert flag
+    except builtins.AssertionError:
+        return False
+    return True
+"""
+        cfg_real = CFGBuilder.build_all(ast.parse(real_builtins))["validate@4"]
+        rb_real = next(b for b in cfg_real.nodes.values() if b.block_type == "raise_block")
+        h_real = next(b for b in cfg_real.nodes.values() if b.label == "except builtins.AssertionError")
+        assert any(e.source == rb_real.block_id and e.target == h_real.block_id and e.edge_type == "except_dispatch" for e in cfg_real.edges)
+        assert not any(e.source == rb_real.block_id and e.target == cfg_real.exit_id for e in cfg_real.edges)
+
+    def test_assert_wildcard_import_and_class_legb_scoping(self):
+        wildcard_code = """
+from custom_errors import *
+
+def validate(flag):
+    try:
+        assert flag
+    except AssertionError:
+        return False
+    return True
+"""
+        cfg_wc = CFGBuilder.build_all(ast.parse(wildcard_code))["validate@4"]
+        rb_wc = next(b for b in cfg_wc.nodes.values() if b.block_type == "raise_block")
+        h_wc = next(b for b in cfg_wc.nodes.values() if b.label == "except AssertionError")
+        assert any(e.source == rb_wc.block_id and e.target == h_wc.block_id and e.edge_type == "except_dispatch" for e in cfg_wc.edges)
+        assert any(e.source == rb_wc.block_id and e.target == cfg_wc.exit_id and e.edge_type == "raise" for e in cfg_wc.edges)
+
+        class_legb_code = """
+class Checker:
+    AssertionError = ValueError
+    try:
+        assert False
+    except AssertionError:
+        pass
+
+    def validate(self, flag):
+        try:
+            assert flag
+        except AssertionError:
+            return False
+        return True
+"""
+        cfgs_cls = CFGBuilder.build_all(ast.parse(class_legb_code))
+        cb_cfg = cfgs_cls["class_body:Checker@2"]
+        rb_cb = next(b for b in cb_cfg.nodes.values() if b.block_type == "raise_block")
+        assert any(e.source == rb_cb.block_id and e.target == cb_cfg.exit_id and e.edge_type == "raise" for e in cb_cfg.edges)
+
+        # Method skips enclosing class namespace under Python LEGB and sees built-in AssertionError.
+        m_cfg = cfgs_cls["Checker.validate@9"]
+        rb_m = next(b for b in m_cfg.nodes.values() if b.block_type == "raise_block")
+        h_m = next(b for b in m_cfg.nodes.values() if b.label == "except AssertionError")
+        assert any(e.source == rb_m.block_id and e.target == h_m.block_id and e.edge_type == "except_dispatch" for e in m_cfg.edges)
+        assert not any(e.source == rb_m.block_id and e.target == m_cfg.exit_id for e in m_cfg.edges)

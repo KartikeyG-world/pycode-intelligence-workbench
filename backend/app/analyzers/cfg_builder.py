@@ -1,19 +1,13 @@
 import ast
-import builtins
 import copy
 from collections import deque
 from typing import Dict, Any, List, Optional, Set, Tuple, Literal
 
-_BUILTIN_EXCEPTION_NAMES: Set[str] = {
-    name
-    for name, obj in vars(builtins).items()
-    if isinstance(obj, type) and issubclass(obj, BaseException)
-}
-_ASSERTION_CATCHING_BUILTINS: Set[str] = {
-    name
-    for name in _BUILTIN_EXCEPTION_NAMES
-    if issubclass(AssertionError, getattr(builtins, name))
-}
+from app.analyzers.exception_types import ExceptionTypes
+
+_ASSERTION_ANCESTORS = tuple(
+    base for base in AssertionError.__mro__ if issubclass(base, BaseException)
+)
 
 CFGBlockType = Literal[
     "entry",
@@ -232,15 +226,9 @@ class _LoopContext:
 
 
 class _TryContext:
-    def __init__(
-        self,
-        handler_ids: List[str],
-        finally_id: Optional[str] = None,
-        handlers: Optional[List[ast.ExceptHandler]] = None,
-    ):
-        self.handler_ids = handler_ids
-        self.finally_id = finally_id
-        self.handlers = handlers or []
+    def __init__(self, handlers, is_star: bool):
+        self.handlers = handlers
+        self.is_star = is_star
 
 
 class _CleanupContext:
@@ -253,281 +241,25 @@ class _CleanupContext:
         self.loop_depth = loop_depth
         self.try_depth = try_depth
         self.edge_type = edge_type
-        # Maps (edge_type, target_id, label) -> list of source block_ids
-        self.pending_transfers: Dict[Tuple[str, str, str], List[str]] = {}
-        self.transfer_try_depths: Dict[Tuple[str, str, str], Optional[int]] = {}
+        # Maps (edge_type, target_id, label, target_try_depth) -> list of source block_ids
+        self.pending_transfers: Dict[Tuple[str, str, str, Optional[int]], List[str]] = {}
 
-    def add_pending(
-        self,
-        source_block_id: str,
-        edge_type: str,
-        target_id: str,
-        label: str,
-        target_try_depth: Optional[int] = None,
-    ) -> None:
-        key = (edge_type, target_id, label)
+    def add_pending(self, source_block_id, edge_type, target_id, label, target_try_depth) -> None:
+        key = (edge_type, target_id, label, target_try_depth)
         sources = self.pending_transfers.setdefault(key, [])
         if source_block_id not in sources:
             sources.append(source_block_id)
-        if key not in self.transfer_try_depths:
-            self.transfer_try_depths[key] = target_try_depth
-
-
-def _extract_param_names(args: ast.arguments) -> List[str]:
-    """Extracts all parameter names from an ast.arguments node."""
-    params: List[str] = []
-    for arg in list(getattr(args, "posonlyargs", [])) + list(args.args) + list(args.kwonlyargs):
-        params.append(arg.arg)
-    if args.vararg is not None:
-        params.append(args.vararg.arg)
-    if args.kwarg is not None:
-        params.append(args.kwarg.arg)
-    return params
-
-
-class _LexicalScopeResolver:
-    """Tracks lexical bindings and shadowing so exception handlers are matched soundly."""
-
-    def __init__(self):
-        self.scope_bindings: Dict[int, Dict[str, Set[str]]] = {}
-        self.scope_globals: Dict[int, Set[str]] = {}
-        self.scope_kinds: Dict[int, Literal["module", "function", "class"]] = {}
-        self.parent_map: Dict[int, Optional[int]] = {}
-        self.module_key: Optional[int] = None
-        self.module_has_wildcard_import: bool = False
-        self.reassigned_origins: Set[str] = set()
-        self.global_bindings: Dict[str, Set[str]] = {}
-        self._scope_bodies: List[Tuple[int, List[ast.stmt], Literal["module", "function", "class"]]] = []
-
-    @classmethod
-    def from_module(cls, tree: ast.Module) -> "_LexicalScopeResolver":
-        from app.analyzers.function_index import annotations_evaluated_eagerly
-
-        resolver = cls()
-        eager_annotations = annotations_evaluated_eagerly(tree)
-        resolver.module_key = id(tree)
-        resolver._collect_scope(
-            stmts=tree.body,
-            scope_key=resolver.module_key,
-            scope_kind="module",
-            parent_key=None,
-            params=(),
-            eager_annotations=eager_annotations,
-        )
-        if resolver.global_bindings:
-            mod_bindings = resolver.scope_bindings.setdefault(resolver.module_key, {})
-            for name, origins in resolver.global_bindings.items():
-                mod_bindings.setdefault(name, set()).update(origins)
-        resolver._collect_reassigned_origins(eager_annotations=eager_annotations)
-        return resolver
-
-    @classmethod
-    def from_body(cls, body: List[ast.stmt], scope_type: str) -> "_LexicalScopeResolver":
-        resolver = cls()
-        scope_kind: Literal["module", "function", "class"] = (
-            "module" if scope_type == "module" else ("class" if scope_type == "class_body" else "function")
-        )
-        scope_key = id(body)
-        if scope_kind == "module":
-            resolver.module_key = scope_key
-        resolver._collect_scope(
-            stmts=body,
-            scope_key=scope_key,
-            scope_kind=scope_kind,
-            parent_key=None,
-            params=(),
-            eager_annotations=True,
-        )
-        if resolver.global_bindings and resolver.module_key is not None:
-            mod_bindings = resolver.scope_bindings.setdefault(resolver.module_key, {})
-            for name, origins in resolver.global_bindings.items():
-                mod_bindings.setdefault(name, set()).update(origins)
-        resolver._collect_reassigned_origins(eager_annotations=True)
-        return resolver
-
-    def _collect_scope(
-        self,
-        stmts: List[ast.stmt],
-        scope_key: int,
-        scope_kind: Literal["module", "function", "class"],
-        parent_key: Optional[int],
-        params: Tuple[str, ...],
-        eager_annotations: bool,
-    ) -> None:
-        from app.analyzers.function_index import bound_names, iter_binding_nodes
-
-        self.scope_kinds[scope_key] = scope_kind
-        self.parent_map[scope_key] = parent_key
-        self._scope_bodies.append((scope_key, stmts, scope_kind))
-
-        bindings: Dict[str, Set[str]] = {}
-        declared_global: Set[str] = set()
-        declared_nonlocal: Set[str] = set()
-
-        for param in params:
-            bindings.setdefault(param, set()).add("<source>")
-
-        for child in iter_binding_nodes(stmts, eager_annotations=eager_annotations):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                bindings.setdefault(child.name, set()).add("<source>")
-                self._collect_scope(
-                    stmts=child.body,
-                    scope_key=id(child),
-                    scope_kind="function",
-                    parent_key=scope_key,
-                    params=tuple(_extract_param_names(child.args)),
-                    eager_annotations=eager_annotations,
-                )
-            elif isinstance(child, ast.ClassDef):
-                bindings.setdefault(child.name, set()).add("<source>")
-                self._collect_scope(
-                    stmts=child.body,
-                    scope_key=id(child),
-                    scope_kind="class",
-                    parent_key=scope_key,
-                    params=(),
-                    eager_annotations=eager_annotations,
-                )
-            elif isinstance(child, ast.Import):
-                for alias in child.names:
-                    if alias.asname:
-                        origin = "builtins" if alias.name == "builtins" else "<source>"
-                        bindings.setdefault(alias.asname, set()).add(origin)
-                    else:
-                        top = alias.name.split(".", 1)[0]
-                        origin = "builtins" if top == "builtins" else "<source>"
-                        bindings.setdefault(top, set()).add(origin)
-            elif isinstance(child, ast.ImportFrom):
-                for alias in child.names:
-                    if alias.name == "*":
-                        if scope_kind == "module":
-                            self.module_has_wildcard_import = True
-                    else:
-                        bound = alias.asname or alias.name
-                        if child.level == 0 and child.module == "builtins":
-                            bindings.setdefault(bound, set()).add(f"builtins.{alias.name}")
-                        else:
-                            bindings.setdefault(bound, set()).add("<source>")
-            elif isinstance(child, ast.Global):
-                declared_global.update(child.names)
-            elif isinstance(child, ast.Nonlocal):
-                declared_nonlocal.update(child.names)
-            elif scope_kind in ("module", "class") and isinstance(child, ast.AnnAssign) and child.value is None:
-                continue
-            else:
-                for name in bound_names(child):
-                    bindings.setdefault(name, set()).add("<source>")
-
-        if scope_kind != "module" and declared_global:
-            self.scope_globals[scope_key] = set(declared_global)
-            for gname in declared_global:
-                if gname in bindings:
-                    self.global_bindings.setdefault(gname, set()).update(bindings.pop(gname))
-
-        self.scope_bindings[scope_key] = bindings
-
-    def _collect_reassigned_origins(self, eager_annotations: bool) -> None:
-        from app.analyzers.function_index import iter_binding_nodes
-
-        for scope_key, stmts, _ in self._scope_bodies:
-            for child in iter_binding_nodes(stmts, eager_annotations=eager_annotations):
-                if isinstance(child, ast.Attribute) and isinstance(child.ctx, (ast.Store, ast.Del)):
-                    origin = self.resolve_builtin_name(child, scope_key)
-                    if origin is not None:
-                        self.reassigned_origins.add(origin)
-                elif (
-                    isinstance(child, ast.Call)
-                    and isinstance(child.func, ast.Name)
-                    and child.func.id in ("setattr", "delattr")
-                    and child.args
-                ):
-                    target = child.args[0]
-                    if isinstance(target, ast.Name):
-                        base_origins = self._lookup_origins(target.id, scope_key)
-                        if base_origins == {"builtins"}:
-                            attr_node = child.args[1] if len(child.args) > 1 else None
-                            if isinstance(attr_node, ast.Constant) and isinstance(attr_node.value, str):
-                                self.reassigned_origins.add(f"builtins.{attr_node.value}")
-                            else:
-                                self.reassigned_origins.add("builtins")
-
-    def _lookup_origins(self, name: str, scope_key: Optional[int]) -> Optional[Set[str]]:
-        if scope_key is None:
-            return None
-
-        if name in self.scope_globals.get(scope_key, ()):
-            if self.module_key is None:
-                return None
-            if self.module_has_wildcard_import:
-                return None
-            return set(self.scope_bindings.get(self.module_key, {}).get(name, ()))
-
-        curr: Optional[int] = scope_key
-        while curr is not None:
-            # Python LEGB skips enclosing class namespaces when resolving from inner scopes.
-            if curr != scope_key and self.scope_kinds.get(curr) == "class":
-                curr = self.parent_map.get(curr)
-                continue
-            if curr == self.module_key and self.module_has_wildcard_import:
-                return None
-            origins = self.scope_bindings.get(curr, {}).get(name)
-            if origins:
-                return set(origins)
-            curr = self.parent_map.get(curr)
-
-        return set()
-
-    def resolve_builtin_name(self, expr: ast.expr, scope_key: Optional[int]) -> Optional[str]:
-        """Returns 'builtins.<name>' if expr provably refers to an unshadowed built-in, else None."""
-        if isinstance(expr, ast.Name):
-            origins = self._lookup_origins(expr.id, scope_key)
-            if origins is None:
-                return None
-            if not origins:
-                origin = f"builtins.{expr.id}"
-            elif len(origins) == 1:
-                only = next(iter(origins))
-                if not only.startswith("builtins."):
-                    return None
-                origin = only
-            else:
-                return None
-            if "builtins" in self.reassigned_origins or origin in self.reassigned_origins:
-                return None
-            return origin
-
-        if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name):
-            base_origins = self._lookup_origins(expr.value.id, scope_key)
-            if base_origins != {"builtins"}:
-                return None
-            origin = f"builtins.{expr.attr}"
-            if "builtins" in self.reassigned_origins or origin in self.reassigned_origins:
-                return None
-            return origin
-
-        return None
 
 
 class CFGBuilder:
     """Constructs control flow graphs with maximal straight-line basic block decomposition."""
 
-    def __init__(
-        self,
-        scope_id: str,
-        name: str,
-        scope_type: str,
-        lineno: Optional[int] = None,
-        end_lineno: Optional[int] = None,
-        _lexical_resolver: Optional[_LexicalScopeResolver] = None,
-        _lexical_scope_key: Optional[int] = None,
-    ):
+    def __init__(self, scope_id: str, name: str, scope_type: str, lineno: Optional[int] = None, end_lineno: Optional[int] = None):
         self.scope_id = scope_id
         self.name = name
         self.scope_type = scope_type
         self.lineno = lineno
         self.end_lineno = end_lineno
-        self._lexical_resolver = _lexical_resolver
-        self._lexical_scope_key = _lexical_scope_key
 
         self.block_counter = 0
         self.edge_counter = 0
@@ -556,6 +288,8 @@ class CFGBuilder:
         self.limitations: List[str] = []
         self.expr_temp_counter = 0
         self.scope_names: Set[str] = set()
+        self.exception_types = None
+        self.exception_scope = None
 
     def _collect_scope_names(self, body: List[ast.stmt]) -> Set[str]:
         names: Set[str] = set()
@@ -839,9 +573,10 @@ class CFGBuilder:
     def build_from_body(self, body: List[ast.stmt]) -> ControlFlowGraph:
         """Builds the CFG for the provided sequence of statements."""
         self.scope_names = self._collect_scope_names(body)
-        if self._lexical_resolver is None:
-            self._lexical_resolver = _LexicalScopeResolver.from_body(body, self.scope_type)
-            self._lexical_scope_key = id(body)
+        if self.exception_types is None:
+            synthetic_mod = ast.Module(body=body, type_ignores=[])
+            self.exception_types = ExceptionTypes(synthetic_mod)
+            self.exception_scope = self.exception_types.scopes[synthetic_mod]
         if not body:
             # Empty scope: Entry -> Exit
             self._add_edge(self.entry_id, self.exit_id, edge_type="fallthrough")
@@ -1360,13 +1095,7 @@ class CFGBuilder:
     ) -> None:
         ctx = self._active_cleanup_for_transfer(is_loop_transfer, target_try_depth=target_try_depth)
         if ctx is not None:
-            ctx.add_pending(
-                curr.block_id,
-                edge_type,
-                target_id,
-                label,
-                target_try_depth=target_try_depth,
-            )
+            ctx.add_pending(curr.block_id, edge_type, target_id, label, target_try_depth)
         else:
             self._add_edge(curr.block_id, target_id, edge_type=edge_type, label=label)
 
@@ -1377,8 +1106,7 @@ class CFGBuilder:
         label_prefix: str,
         body_stmts: Optional[List[ast.stmt]] = None,
     ) -> None:
-        for key, source_ids in cleanup_ctx.pending_transfers.items():
-            edge_type, target_id, label = key
+        for (edge_type, target_id, label, target_try_depth), source_ids in cleanup_ctx.pending_transfers.items():
             abrupt_cleanup = self._create_block(
                 block_type=block_type,
                 label=f"{label_prefix} ({label})",
@@ -1396,16 +1124,13 @@ class CFGBuilder:
                 else abrupt_cleanup
             )
             if fin_final and not fin_final.is_unreachable and fin_final.terminator_type == "fallthrough":
-                stored_try_depth = cleanup_ctx.transfer_try_depths.get(key)
-                if stored_try_depth is None and edge_type == "except_dispatch":
-                    stored_try_depth = len(self.try_stack)
                 self._route_abrupt_transfer(
                     fin_final,
                     edge_type=edge_type,
                     target_id=target_id,
                     label=label,
                     is_loop_transfer=(edge_type in ("break", "continue")),
-                    target_try_depth=stored_try_depth,
+                    target_try_depth=target_try_depth,
                 )
 
     def _handle_return(self, stmt: ast.Return, curr: BasicBlock) -> BasicBlock:
@@ -1415,32 +1140,102 @@ class CFGBuilder:
         self._route_abrupt_transfer(curr, edge_type="return", target_id=self.exit_id, label="return")
         return curr
 
+    def _raised_type(self, stmt: ast.Raise):
+        expression = stmt.exc
+        if self.exception_types is None or stmt.cause is not None:
+            return None
+        if isinstance(expression, ast.Call):
+            if expression.keywords or not all(isinstance(arg, ast.Constant) for arg in expression.args):
+                return None
+            expression = expression.func
+        resolved = self.exception_types.resolve(expression, self.exception_scope, stmt.lineno)
+        return resolved[0] if resolved and resolved[1] else None
+
+    def _handler_matches(self, handler, ancestors):
+        if handler.type is None:
+            return True
+        if ancestors is None or self.exception_types is None:
+            return None
+        expressions = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+        candidates = [
+            self.exception_types.resolve(expression, self.exception_scope, handler.lineno)
+            for expression in expressions
+        ]
+        if any(candidate is None for candidate in candidates):
+            return None
+        return any(candidate[0][0] in ancestors for candidate in candidates)
+
+    def _dispatch_exception(
+        self,
+        curr: BasicBlock,
+        ancestors,
+        *,
+        unhandled_label: str,
+    ) -> BasicBlock:
+        """Routes a raising block through active try/cleanup contexts."""
+        uncertain = ancestors is None
+        if uncertain:
+            self._add_limitation("Explicit exception type or handler order could not be resolved statically")
+
+        for depth in range(len(self.try_stack), 0, -1):
+            context = self.try_stack[depth - 1]
+            for handler, target in context.handlers:
+                if context.is_star:
+                    match = None
+                else:
+                    match = self._handler_matches(handler, ancestors)
+                if match is False:
+                    continue
+                if match is None:
+                    uncertain = True
+                    self._add_limitation("Explicit exception type or handler order could not be resolved statically")
+                self._route_abrupt_transfer(
+                    curr,
+                    "except_dispatch",
+                    target,
+                    "except_dispatch (candidate)" if uncertain else "except_dispatch (matched)",
+                    target_try_depth=depth,
+                )
+                if match is True:
+                    return curr
+
+        self._route_abrupt_transfer(curr, "raise", self.exit_id, unhandled_label)
+        return curr
+
     def _handle_raise(self, stmt: ast.Raise, curr: BasicBlock) -> BasicBlock:
         self._inspect_statement_expressions(stmt)
+        if self.try_stack and curr.statements:
+            # Keep candidate edges for earlier operations separate from
+            # the explicit raise's outgoing edges.
+            raise_block = self._create_block(block_type="raise_block", label="Raise", lineno=stmt.lineno)
+            self._add_edge(curr.block_id, raise_block.block_id, edge_type="fallthrough")
+            curr = raise_block
         curr.add_statement(stmt)
         curr.terminator_type = "raise"
-        if self.try_stack:
-            try_ctx = self.try_stack[-1]
-            cleanup_inside_try = (
-                bool(self.cleanup_stack)
-                and self.cleanup_stack[-1].try_depth >= len(self.try_stack)
-            )
-            for h_id in try_ctx.handler_ids:
-                if cleanup_inside_try:
-                    self._route_abrupt_transfer(
-                        curr,
-                        edge_type="except_dispatch",
-                        target_id=h_id,
-                        label="except_dispatch (candidate)",
-                        target_try_depth=len(self.try_stack),
-                    )
-                else:
-                    self._add_edge(curr.block_id, h_id, edge_type="except_dispatch", label="except_dispatch (candidate)")
-            self._route_abrupt_transfer(curr, edge_type="raise", target_id=self.exit_id, label="raise (unhandled)")
-            self._add_limitation("Exception flow does not represent all statement-level implicit exceptions")
-        else:
-            self._route_abrupt_transfer(curr, edge_type="raise", target_id=self.exit_id, label="raise")
-        return curr
+        ancestors = self._raised_type(stmt)
+        label = "raise (unhandled)" if self.try_stack else "raise"
+        return self._dispatch_exception(curr, ancestors, unhandled_label=label)
+
+    def _may_raise_implicitly(self, statements) -> bool:
+        # Explicit raises have their own dispatch. A nested try can still
+        # propagate an implicit exception from any of its suites.
+        for stmt in statements:
+            if isinstance(stmt, (ast.Break, ast.Continue, ast.Raise)):
+                return False
+            if isinstance(stmt, ast.Pass):
+                continue
+            if isinstance(stmt, (ast.Return, ast.Expr)):
+                value = stmt.value
+                if value is None or isinstance(value, ast.Constant):
+                    if isinstance(stmt, ast.Return):
+                        return False
+                    continue
+            if isinstance(stmt, ast.Try):
+                suites = [stmt.body, stmt.orelse, stmt.finalbody, *(h.body for h in stmt.handlers)]
+                if not self._may_raise_implicitly([item for suite in suites for item in suite]):
+                    continue
+            return True
+        return False
 
     def _handle_break(self, stmt: ast.Break, curr: BasicBlock) -> BasicBlock:
         curr.add_statement(stmt)
@@ -1815,82 +1610,6 @@ class CFGBuilder:
 
         return join_block
 
-    def _classify_assertion_handler_type(self, expr: Optional[ast.expr]) -> Literal["definite", "possible", "none"]:
-        """Classifies whether an except clause type expression catches AssertionError."""
-        if expr is None:
-            return "definite"
-        if isinstance(expr, ast.Tuple):
-            saw_possible = False
-            for elt in expr.elts:
-                match = self._classify_assertion_handler_type(elt)
-                if match == "definite":
-                    return "definite"
-                if match == "possible":
-                    saw_possible = True
-            return "possible" if saw_possible else "none"
-        if self._lexical_resolver is None:
-            return "possible"
-
-        origin = self._lexical_resolver.resolve_builtin_name(expr, self._lexical_scope_key)
-        if origin is None or not origin.startswith("builtins."):
-            return "possible"
-
-        builtin_name = origin[len("builtins."):]
-        if builtin_name in _ASSERTION_CATCHING_BUILTINS:
-            return "definite"
-        if builtin_name in _BUILTIN_EXCEPTION_NAMES:
-            return "none"
-        return "possible"
-
-    def _route_assertion_failure(self, raise_block: BasicBlock) -> None:
-        """Routes an AssertionError raise block through active try/cleanup contexts."""
-        caught_definitely = False
-
-        for try_depth in range(len(self.try_stack), 0, -1):
-            try_ctx = self.try_stack[try_depth - 1]
-            for idx, h_id in enumerate(try_ctx.handler_ids):
-                handler = try_ctx.handlers[idx] if idx < len(try_ctx.handlers) else None
-                match = self._classify_assertion_handler_type(handler.type if handler is not None else None)
-                if match == "none":
-                    continue
-
-                label = "except_dispatch (AssertionError)" if match == "definite" else "except_dispatch (candidate)"
-                cleanup_inside_try = (
-                    bool(self.cleanup_stack)
-                    and self.cleanup_stack[-1].try_depth >= try_depth
-                )
-                if cleanup_inside_try:
-                    self._route_abrupt_transfer(
-                        raise_block,
-                        edge_type="except_dispatch",
-                        target_id=h_id,
-                        label=label,
-                        target_try_depth=try_depth,
-                    )
-                else:
-                    self._add_edge(
-                        raise_block.block_id,
-                        h_id,
-                        edge_type="except_dispatch",
-                        label=label,
-                    )
-
-                if match == "definite":
-                    caught_definitely = True
-                    break
-
-            if caught_definitely:
-                break
-
-        if not caught_definitely:
-            label = "raise AssertionError (unhandled)" if self.try_stack else "raise AssertionError"
-            self._route_abrupt_transfer(
-                raise_block,
-                edge_type="raise",
-                target_id=self.exit_id,
-                label=label,
-            )
-
     def _handle_assert(self, stmt: ast.Assert, curr: BasicBlock) -> BasicBlock:
         """Handles assert statements in normal non-optimized Python execution.
 
@@ -1913,7 +1632,8 @@ class CFGBuilder:
         raise_block = self._create_block(block_type="raise_block", label="AssertionError", lineno=stmt.lineno)
         raise_block.statements.append(stmt)
         raise_block.terminator_type = "raise"
-        self._route_assertion_failure(raise_block)
+        unhandled_label = "raise AssertionError (unhandled)" if self.try_stack else "raise AssertionError"
+        self._dispatch_exception(raise_block, _ASSERTION_ANCESTORS, unhandled_label=unhandled_label)
 
         if isinstance(stmt.test, ast.BoolOp):
             entry_test = self._build_boolean_expr(
@@ -1961,7 +1681,7 @@ class CFGBuilder:
         if body_final and not body_final.is_unreachable and body_final.terminator_type == "fallthrough":
             self._add_edge(body_final.block_id, cleanup_block.block_id, edge_type="fallthrough")
 
-        if any(edge_type == "raise" for edge_type, _, _ in cleanup_ctx.pending_transfers):
+        if any(edge_type in ("raise", "except_dispatch") for edge_type, _, _, _ in cleanup_ctx.pending_transfers):
             self._add_limitation(
                 "Context-manager __exit__/__aexit__ exception suppression cannot be statically proven without execution"
             )
@@ -1975,8 +1695,6 @@ class CFGBuilder:
 
     def _handle_try(self, stmt: ast.stmt, curr: BasicBlock) -> BasicBlock:
         self._add_limitation("Exception flow does not represent all statement-level implicit exceptions")
-        handler_count = len(stmt.handlers)
-        self._record_decision("except_handler", handler_count)
 
         try_start = self._create_block(block_type="basic_block", label="Try Body", lineno=stmt.lineno)
         self._add_edge(curr.block_id, try_start.block_id, edge_type="fallthrough")
@@ -1985,19 +1703,19 @@ class CFGBuilder:
         finally_block = self._create_block(block_type="finally_block", label="Finally") if stmt.finalbody else join_block
 
         handler_blocks: List[BasicBlock] = []
+        implicit_candidate = self._may_raise_implicitly(stmt.body)
         for h in stmt.handlers:
-            h_type_str = ast.unparse(h.type) if h.type else "Exception"
-            h_block = self._create_block(block_type="except_handler", label=f"except {h_type_str}", lineno=h.lineno)
+            prefix = "except" if isinstance(stmt, ast.Try) else "except*"
+            label = f"{prefix} {ast.unparse(h.type)}" if h.type is not None else prefix
+            h_block = self._create_block(block_type="except_handler", label=label, lineno=h.lineno)
             handler_blocks.append(h_block)
-            self._add_edge(try_start.block_id, h_block.block_id, edge_type="except_dispatch", label="except")
+            if implicit_candidate:
+                self._add_edge(try_start.block_id, h_block.block_id, edge_type="except_dispatch", label="except (implicit candidate)")
 
-        self.try_stack.append(
-            _TryContext(
-                [h.block_id for h in handler_blocks],
-                finally_block.block_id if stmt.finalbody else None,
-                handlers=list(stmt.handlers),
-            )
-        )
+        self.try_stack.append(_TryContext(
+            [(handler, block.block_id) for handler, block in zip(stmt.handlers, handler_blocks)],
+            is_star=not isinstance(stmt, ast.Try),
+        ))
         cleanup_ctx = (
             _CleanupContext(len(self.loop_stack), len(self.try_stack) - 1, edge_type="finally_cleanup")
             if stmt.finalbody
@@ -2078,6 +1796,12 @@ class CFGBuilder:
         self.cfg.reachable_nodes = len(reachable_ids)
         self.cfg.reachable_edges = reachable_edges_count
         self.cfg.unreachable_basic_blocks = unreachable_blocks_count
+        reachable_handlers = {
+            block.lineno for block in self.cfg.nodes.values()
+            if block.block_type == "except_handler" and block.block_id in reachable_ids
+        }
+        if reachable_handlers:
+            self.decision_points["except_handler"] = len(reachable_handlers)
         self.cfg.decision_points = dict(self.decision_points)
         self.cfg.limitations = list(self.limitations)
 
@@ -2173,12 +1897,7 @@ class CFGBuilder:
 
         cfgs: Dict[str, ControlFlowGraph] = {}
         index = FunctionIndex.from_ast(tree)
-        lexical_resolver = (
-            _LexicalScopeResolver.from_module(tree)
-            if isinstance(tree, ast.Module)
-            else _LexicalScopeResolver.from_body(getattr(tree, "body", []), "module")
-        )
-        module_scope_key = id(tree) if isinstance(tree, ast.Module) else lexical_resolver.module_key
+        exception_types = ExceptionTypes(tree)
 
         # 1. Module-level CFG
         module_lineno = 1
@@ -2189,9 +1908,9 @@ class CFGBuilder:
             scope_type="module",
             lineno=module_lineno,
             end_lineno=module_end_lineno,
-            _lexical_resolver=lexical_resolver,
-            _lexical_scope_key=module_scope_key,
         )
+        mod_builder.exception_types = exception_types
+        mod_builder.exception_scope = exception_types.scopes[tree]
         cfgs["<module>"] = mod_builder.build_from_body(getattr(tree, "body", []))
 
         # 2. Procedural Scopes (functions, methods, generators, async functions)
@@ -2211,9 +1930,9 @@ class CFGBuilder:
                 scope_type=cfg_scope_type,
                 lineno=func_info.lineno,
                 end_lineno=func_info.end_lineno,
-                _lexical_resolver=lexical_resolver,
-                _lexical_scope_key=id(f_node),
             )
+            f_builder.exception_types = exception_types
+            f_builder.exception_scope = exception_types.scopes.get(f_node)
             cfgs[func_id] = f_builder.build_from_body(f_body)
 
         # 3. Class Bodies (statements directly inside class definition, excluding methods)
@@ -2230,9 +1949,9 @@ class CFGBuilder:
                     scope_type="class_body",
                     lineno=node.lineno,
                     end_lineno=getattr(node, "end_lineno", node.lineno),
-                    _lexical_resolver=lexical_resolver,
-                    _lexical_scope_key=id(node),
                 )
+                cb_builder.exception_types = exception_types
+                cb_builder.exception_scope = exception_types.scopes.get(node)
                 cfgs[class_scope_id] = cb_builder.build_from_body(class_body_stmts)
 
         return cfgs

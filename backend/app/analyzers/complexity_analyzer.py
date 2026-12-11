@@ -416,7 +416,10 @@ class ComplexityAnalyzer:
             if conf != "HIGH":
                 overall_conf = conf
 
-        if has_unknown and best_class == ComplexityClass.constant():
+        if has_unknown:
+            # An unbounded/unknown sequential loop can dominate any known
+            # sibling loop, so a known O(n) block cannot make the total bound
+            # known.
             unknown_res = [c for c, _, _, _, _, _ in tree_results if c.category in ("unknown", "unsupported")]
             best_class = unknown_res[0] if unknown_res else ComplexityClass.unknown()
 

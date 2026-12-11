@@ -498,6 +498,33 @@ class LoopAnalyzer:
         has_break = _has_own_break(node)
 
         is_halving, is_doubling, is_binary_search, var_modified = self._inspect_while_body(node)
+        condition_names = {
+            n.id for n in ast.walk(node.test) if isinstance(n, ast.Name)
+        }
+        comparison = node.test if isinstance(node.test, ast.Compare) else None
+
+        # A body update is relevant only when it advances state used by the
+        # loop condition. Binary search must compare both moving boundaries.
+        if is_binary_search:
+            is_binary_search = {"low", "high"}.issubset(condition_names)
+        if is_halving:
+            is_halving = (
+                var_modified in condition_names
+                and comparison is not None
+                and len(comparison.ops) == 1
+                and isinstance(comparison.left, ast.Name)
+                and comparison.left.id == var_modified
+                and isinstance(comparison.ops[0], (ast.Gt, ast.GtE))
+            )
+        if is_doubling:
+            is_doubling = (
+                var_modified in condition_names
+                and comparison is not None
+                and len(comparison.ops) == 1
+                and isinstance(comparison.left, ast.Name)
+                and comparison.left.id == var_modified
+                and isinstance(comparison.ops[0], (ast.Lt, ast.LtE))
+            )
         bound_symbol = var_modified or "n"
 
         if is_binary_search:
@@ -560,8 +587,26 @@ class LoopAnalyzer:
 
         variable = test.left.id
         bound = test.comparators[0]
-        if any(isinstance(n, ast.Name) and n.id == variable for n in ast.walk(bound)):
+        bound_names = {n.id for n in ast.walk(bound) if isinstance(n, ast.Name)}
+        if variable in bound_names:
             return None
+        # The comparison endpoint must remain invariant throughout the loop.
+        if any(
+            isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id in bound_names
+            for n in iter_scope_nodes(while_node.body)
+        ):
+            return None
+        # Only the built-in len() call is treated as a statically stable
+        # input-size expression; arbitrary calls may mutate or vary the bound.
+        for call in (n for n in ast.walk(bound) if isinstance(n, ast.Call)):
+            if not (
+                isinstance(call.func, ast.Name)
+                and call.func.id == "len"
+                and call.func.id not in self._shadowed_names
+                and len(call.args) == 1
+                and not call.keywords
+            ):
+                return None
 
         op = test.ops[0]
         if isinstance(op, (ast.Lt, ast.LtE)):

@@ -1502,6 +1502,25 @@ class CostComposer:
 
         if fname in ("min", "max", "sum"):
             if call and call.args:
+                if any(isinstance(a, ast.Starred) for a in call.args) or any(kw.arg is None for kw in call.keywords):
+                    return (
+                        ComplexityClass.unknown(f"dynamic argument expansion in {fname}()"),
+                        False,
+                        f"{fname}() with starred/unpacked arguments has unresolved arity",
+                    )
+                if fname in ("min", "max") and len(call.args) >= 2:
+                    key_kw = next((kw.value for kw in call.keywords if kw.arg == "key"), None)
+                    if key_kw is not None and not (isinstance(key_kw, ast.Constant) and key_kw.value is None):
+                        return (
+                            ComplexityClass.unknown(f"unproven key callback in {fname}()"),
+                            False,
+                            f"Fixed-arity {fname}() with non-None key callback has unresolved key() cost",
+                        )
+                    return (
+                        ComplexityClass.constant(),
+                        True,
+                        f"Fixed-arity {fname}() over {len(call.args)} scalar arguments evaluates in O(1)",
+                    )
                 arg = call.args[0]
                 if isinstance(arg, (ast.GeneratorExp, ast.ListComp)):
                     elt_cost = ComplexityClass.constant()

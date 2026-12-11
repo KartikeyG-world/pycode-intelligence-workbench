@@ -137,6 +137,13 @@ def grows_away_from_boundary(n):
     while n > 0:
         n *= 2
 """,
+        """
+def skips_progress(i, end, skip):
+    while i < end:
+        if skip:
+            continue
+        i += 1
+""",
     ],
 )
 def test_unproven_while_bounds_are_unknown(analyzer, parser, code):

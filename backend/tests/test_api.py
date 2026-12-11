@@ -50,6 +50,8 @@ def test_analyze_api_reports_unproven_while_bounds_as_partial(client: TestClient
     data = response.json()
     assert data["time_complexity"].startswith("Unknown")
     assert data["known_time_complexity"] == "Unknown"
+    assert any(item["context"] == "while_loop" for item in data["unresolved_costs"])
+    assert all("Asynchronous iteration" not in item for item in data["limitations"])
     assert data["analysis_status"] == "PARTIAL"
     assert data["analysis_complete"] is False
     assert data["confidence"] in ("MEDIUM", "LOW")

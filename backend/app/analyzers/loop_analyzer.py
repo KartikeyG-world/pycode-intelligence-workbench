@@ -598,8 +598,8 @@ class LoopAnalyzer:
         ):
             return None
         # Calls may mutate an input-derived endpoint (for example, append to
-        # the collection used by len(arr)); their effects are not modelled.
-        if any(isinstance(n, ast.Call) for n in body_nodes):
+        # the collection used by len(arr)); continue may bypass progress.
+        if any(isinstance(n, (ast.Call, ast.Continue)) for n in body_nodes):
             return None
         # Only the built-in len() call is treated as a statically stable
         # input-size expression; arbitrary calls may mutate or vary the bound.

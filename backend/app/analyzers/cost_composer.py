@@ -615,7 +615,20 @@ class CostComposer:
         if async_comp_count > 0:
             cost.detected_patterns.append(f"{async_comp_count} asynchronous comprehension(s) (Unknown cardinality)")
 
-        has_async_loop = any(l.loop_type == "async_for" or l.bound_symbol == "unknown" for l in loops)
+        unknown_while_loops = [
+            loop for loop in loops
+            if loop.loop_type == "while" and loop.complexity_class == "Unknown"
+        ]
+        for loop in unknown_while_loops:
+            cost.unresolved_costs.append({
+                "operation": "while",
+                "line": loop.lineno,
+                "context": "while_loop",
+                "loop_depth": loop.depth,
+                "reason": loop.reasoning,
+            })
+
+        has_async_loop = any(l.loop_type == "async_for" for l in loops)
         has_async_iter = has_async_loop or (async_comp_count > 0) or any(s.caller_id == func_id and s.is_in_async_loop for s in self.call_graph.call_sites)
 
         if has_async_iter:
@@ -677,10 +690,20 @@ class CostComposer:
                 known_classes.append(rec_class)
 
         known_lower_bound = ComplexityClass.dominant_of(*known_classes) if known_classes else ComplexityClass.constant()
-        cost.known_time_complexity = known_lower_bound.big_o
+        cost.known_time_complexity = (
+            "Unknown"
+            if unknown_while_loops and known_lower_bound.category == "constant"
+            else known_lower_bound.big_o
+        )
 
         if has_async_iter or cost.unresolved_calls or cost.unresolved_costs:
-            cost.time_complexity = ComplexityClass.unknown("Unknown async iteration cardinality" if has_async_iter else "contains unresolved operations")
+            if has_async_iter:
+                unknown_reason = "Unknown async iteration cardinality"
+            elif unknown_while_loops:
+                unknown_reason = "Unknown while-loop iteration bound"
+            else:
+                unknown_reason = "contains unresolved operations"
+            cost.time_complexity = ComplexityClass.unknown(unknown_reason)
             cost.tight_bound = "Unknown"
             cost.analysis_complete = False
             cost.cost_model_complete = False
@@ -758,7 +781,7 @@ class CostComposer:
             if self._detect_retained_loop_appends(func_info.node) and loops:
                 has_unknown_loop = any(l.loop_type == "async_for" or l.bound_symbol == "unknown" for l in loops)
                 if has_unknown_loop:
-                    loop_multiplier = ComplexityClass.unknown("Unknown async iteration cardinality")
+                    loop_multiplier = ComplexityClass.unknown("Unknown loop iteration bound")
                 else:
                     loop_multiplier = ComplexityClass.polynomial(float(len(loops)))
                 for site in self.call_graph.call_sites:

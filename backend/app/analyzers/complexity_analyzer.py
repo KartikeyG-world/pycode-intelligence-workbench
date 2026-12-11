@@ -97,7 +97,13 @@ class ComplexityAnalyzer:
                 target_name = ", ".join(root_names)
                 root_costs = [composer.computed_costs[r] for r in roots if r in composer.computed_costs]
                 if root_costs:
-                    chosen_cost = max(root_costs, key=lambda c: c.time_complexity.rank_score())
+                    chosen_cost = max(
+                        root_costs,
+                        key=lambda c: (
+                            any(u.get("context") == "while_loop" for u in c.unresolved_costs),
+                            c.time_complexity.rank_score(),
+                        ),
+                    )
                 else:
                     chosen_cost = composer.computed_costs.get("<module>", FunctionCost("<module>", "<module>"))
         else:
@@ -164,7 +170,7 @@ class ComplexityAnalyzer:
         known_space_comp = chosen_cost.known_space_complexity or space_comp
         analysis_limitations = list(chosen_cost.limitations)
         for loop in loops:
-            if loop.complexity_class.startswith(("Unknown", "Unsupported")):
+            if loop.loop_type == "while" and loop.complexity_class == "Unknown":
                 limitation = (
                     f"While loop at line {loop.lineno} has no statically proven iteration bound: "
                     f"{loop.reasoning}"

@@ -62,7 +62,7 @@ def test_uncalled_nested_update_does_not_establish_log_bound():
     loop = _loop(ISSUE_SOURCE)
     assert loop.is_halving is False
     assert loop.complexity_class == "Unknown"
-    assert "proven iteration bound" in loop.reasoning
+    assert "Cannot prove a finite iteration bound" in loop.reasoning
     result, process = _process(ISSUE_SOURCE)
     assert process["time_complexity"].startswith("Unknown")
     assert result.analysis_status == "PARTIAL"

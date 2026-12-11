@@ -1,7 +1,12 @@
 import ast
+import io
+import tokenize
 from typing import Optional, Tuple
 from app.schemas.analysis import SyntaxErrorInfo
 from app.core.config import settings
+
+_OPEN_DELIMITERS = {"(": ")", "[": "]", "{": "}"}
+_CLOSE_DELIMITERS = {")", "]", "}"}
 
 
 class SafeASTParser:
@@ -10,8 +15,45 @@ class SafeASTParser:
     MAX_CODE_BYTES: int = 100_000
     MAX_CODE_LENGTH_BYTES: int = 100_000
     MAX_CODE_LINES: int = 3_000
+    MAX_BRACKET_NESTING: int = 128
     MAX_AST_NODES: int = 10_000
     MAX_AST_DEPTH: int = 200
+
+    @staticmethod
+    def _check_nesting_depth(code: str, max_nesting: int) -> Optional[SyntaxErrorInfo]:
+        """Scan delimiter nesting with Python's tokenizer before invoking ast.parse().
+
+        Strings and comments are ignored by the tokenizer, preventing false positives
+        while protecting CPython's parser from pathological bracket nesting.
+        """
+        depth = 0
+        lines = code.splitlines()
+        try:
+            for tok in tokenize.generate_tokens(io.StringIO(code).readline):
+                if tok.type != tokenize.OP:
+                    continue
+                if tok.string in _OPEN_DELIMITERS:
+                    depth += 1
+                    if depth > max_nesting:
+                        line_no, col_no = tok.start
+                        snippet = lines[line_no - 1] if 1 <= line_no <= len(lines) else None
+                        return SyntaxErrorInfo(
+                            line=line_no,
+                            column=col_no + 1,
+                            message=(
+                                f"Static analysis resource limit reached: "
+                                f"bracket nesting depth exceeded limit ({max_nesting} levels)."
+                            ),
+                            snippet=snippet,
+                        )
+                elif tok.string in _CLOSE_DELIMITERS:
+                    if depth > 0:
+                        depth -= 1
+        except (tokenize.TokenError, IndentationError):
+            # Incomplete strings/unmatched brackets fall through to ast.parse()
+            # so callers receive the standard line-accurate SyntaxErrorInfo.
+            return None
+        return None
 
     @staticmethod
     def parse_code(code: str) -> Tuple[Optional[ast.AST], Optional[SyntaxErrorInfo]]:
@@ -43,6 +85,11 @@ class SafeASTParser:
                 message=f"Source code exceeds maximum allowed line count ({max_lines} lines).",
                 snippet=f"{line_count} lines"
             )
+
+        max_nesting = getattr(settings, "MAX_BRACKET_NESTING", SafeASTParser.MAX_BRACKET_NESTING)
+        nesting_error = SafeASTParser._check_nesting_depth(code, max_nesting)
+        if nesting_error is not None:
+            return None, nesting_error
 
         # Tier 2: Parser-stage execution with recoverable exception handling
         try:

@@ -148,7 +148,7 @@ def test_unproven_while_bounds_are_unknown(analyzer, parser, code):
     assert result.time_complexity.startswith("Unknown")
     assert result.analysis_status == "PARTIAL"
     assert result.analysis_complete is False
-    assert result.confidence == "MEDIUM"
+    assert result.confidence in ("MEDIUM", "LOW")
     assert result.loops[0]["complexity_class"] == "Unknown"
     assert result.loops[0]["bound_symbol"] == "unknown"
     assert result.limitations

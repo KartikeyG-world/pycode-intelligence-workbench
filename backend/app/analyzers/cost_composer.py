@@ -1132,63 +1132,138 @@ class CostComposer:
                 return -node.operand.value
         return None
 
-    _BUILTIN_CONTAINER_TYPES = {"list", "List", "dict", "Dict", "set", "Set", "deque"}
+    _BUILTIN_CONTAINER_TYPES = {"list", "List", "dict", "Dict", "set", "Set", "deque", "Deque"}
+    _TYPING_QUALIFIED_CONTAINERS = {
+        ("typing", "List"),
+        ("typing", "Dict"),
+        ("typing", "Set"),
+        ("typing", "Deque"),
+        ("collections", "deque"),
+    }
 
     @classmethod
-    def _annotation_is_builtin_container(cls, ann: Optional[ast.AST]) -> bool:
+    def _annotation_is_builtin_container(
+        cls, ann: Optional[ast.AST], shadowed_names: Optional[Set[str]] = None
+    ) -> bool:
         if ann is None:
             return False
+        shadowed = shadowed_names or set()
         if isinstance(ann, ast.Name):
-            return ann.id in cls._BUILTIN_CONTAINER_TYPES
+            return ann.id in cls._BUILTIN_CONTAINER_TYPES and ann.id not in shadowed
         if isinstance(ann, ast.Attribute):
-            return ann.attr in cls._BUILTIN_CONTAINER_TYPES
+            if isinstance(ann.value, ast.Name):
+                return (ann.value.id, ann.attr) in cls._TYPING_QUALIFIED_CONTAINERS and ann.value.id not in shadowed
+            return False
         if isinstance(ann, ast.Subscript):
-            return cls._annotation_is_builtin_container(ann.value)
+            return cls._annotation_is_builtin_container(ann.value, shadowed)
         return False
 
     @classmethod
-    def _expr_is_builtin_container(cls, expr: Optional[ast.AST]) -> bool:
+    def _expr_is_builtin_container(
+        cls, expr: Optional[ast.AST], shadowed_names: Optional[Set[str]] = None
+    ) -> bool:
         if expr is None:
             return False
+        shadowed = shadowed_names or set()
         if isinstance(expr, (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)):
             return True
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mult):
-            return cls._expr_is_builtin_container(expr.left) or cls._expr_is_builtin_container(expr.right)
+            return cls._expr_is_builtin_container(expr.left, shadowed) or cls._expr_is_builtin_container(expr.right, shadowed)
         if isinstance(expr, ast.Call):
-            if isinstance(expr.func, ast.Name) and expr.func.id in cls._BUILTIN_CONTAINER_TYPES:
-                return True
-            if isinstance(expr.func, ast.Attribute) and expr.func.attr in cls._BUILTIN_CONTAINER_TYPES:
-                return True
+            if isinstance(expr.func, ast.Name):
+                return expr.func.id in cls._BUILTIN_CONTAINER_TYPES and expr.func.id not in shadowed
+            if isinstance(expr.func, ast.Attribute) and isinstance(expr.func.value, ast.Name):
+                return (
+                    (expr.func.value.id, expr.func.attr) in cls._TYPING_QUALIFIED_CONTAINERS
+                    and expr.func.value.id not in shadowed
+                )
         return False
 
+    @staticmethod
+    def _iter_own_scope_statements(stmts: List[ast.stmt]):
+        """Yields statements in lexical order within the current scope, skipping nested defs/classes."""
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                yield stmt
+                continue
+            yield stmt
+            for child_attr in ("body", "orelse", "finalbody"):
+                child = getattr(stmt, child_attr, None)
+                if isinstance(child, list):
+                    yield from CostComposer._iter_own_scope_statements(child)
+            handlers = getattr(stmt, "handlers", None)
+            if isinstance(handlers, list):
+                for h in handlers:
+                    if isinstance(h, ast.ExceptHandler):
+                        yield from CostComposer._iter_own_scope_statements(h.body)
+
     def _has_builtin_container_receiver_evidence(self, call_node: ast.Call, caller_id: str) -> bool:
-        """Returns True only when the receiver's built-in container type is established by positive static evidence."""
+        """Returns True only when the receiver's built-in container type is proven at the call site."""
         if not isinstance(call_node.func, ast.Attribute):
             return False
         receiver = call_node.func.value
-        if self._expr_is_builtin_container(receiver):
+        caller_info = self.index.functions.get(caller_id)
+
+        shadowed_names: Set[str] = set()
+        if caller_info and isinstance(caller_info.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            args = caller_info.node.args
+            all_params = list(getattr(args, "posonlyargs", [])) + list(args.args) + list(args.kwonlyargs)
+            for p in all_params:
+                if p.arg in self._BUILTIN_CONTAINER_TYPES:
+                    shadowed_names.add(p.arg)
+
+        if self._expr_is_builtin_container(receiver, shadowed_names):
             return True
         if not isinstance(receiver, ast.Name):
             return False
         var_name = receiver.id
-        caller_info = self.index.functions.get(caller_id)
         if not caller_info or not isinstance(caller_info.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             return False
+
+        proven_builtin = False
         args = caller_info.node.args
         all_params = list(getattr(args, "posonlyargs", [])) + list(args.args) + list(args.kwonlyargs)
         for p in all_params:
-            if p.arg == var_name and self._annotation_is_builtin_container(p.annotation):
-                return True
-        for stmt in ast.walk(caller_info.node):
+            if p.arg == var_name:
+                proven_builtin = self._annotation_is_builtin_container(p.annotation, shadowed_names)
+
+        call_pos = (getattr(call_node, "lineno", 0), getattr(call_node, "col_offset", 0))
+        for stmt in self._iter_own_scope_statements(caller_info.node.body):
+            stmt_pos = (getattr(stmt, "lineno", 0), getattr(stmt, "col_offset", 0))
+            if stmt_pos >= call_pos:
+                break
+
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if stmt.name == var_name:
+                    proven_builtin = False
+                if stmt.name in self._BUILTIN_CONTAINER_TYPES:
+                    shadowed_names.add(stmt.name)
+                continue
+
             if isinstance(stmt, ast.Assign):
-                if any(isinstance(t, ast.Name) and t.id == var_name for t in stmt.targets):
-                    if self._expr_is_builtin_container(stmt.value):
-                        return True
+                for t in stmt.targets:
+                    if isinstance(t, ast.Name):
+                        if t.id in self._BUILTIN_CONTAINER_TYPES:
+                            shadowed_names.add(t.id)
+                        if t.id == var_name:
+                            proven_builtin = self._expr_is_builtin_container(stmt.value, shadowed_names)
             elif isinstance(stmt, ast.AnnAssign):
-                if isinstance(stmt.target, ast.Name) and stmt.target.id == var_name:
-                    if self._annotation_is_builtin_container(stmt.annotation) or self._expr_is_builtin_container(stmt.value):
-                        return True
-        return False
+                if isinstance(stmt.target, ast.Name):
+                    if stmt.target.id in self._BUILTIN_CONTAINER_TYPES:
+                        shadowed_names.add(stmt.target.id)
+                    if stmt.target.id == var_name:
+                        proven_builtin = (
+                            self._annotation_is_builtin_container(stmt.annotation, shadowed_names)
+                            or self._expr_is_builtin_container(stmt.value, shadowed_names)
+                        )
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                if isinstance(stmt.target, ast.Name):
+                    if stmt.target.id in self._BUILTIN_CONTAINER_TYPES:
+                        shadowed_names.add(stmt.target.id)
+                    if stmt.target.id == var_name:
+                        proven_builtin = False
+
+        return proven_builtin
 
     def _resolve_container_method_cost(
         self, call_node: ast.Call, method_name: str, scope_node: Optional[ast.AST] = None

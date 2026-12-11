@@ -78,3 +78,53 @@ def use(buf, values):
     res = analyzer.analyze(ast.parse(code))
     assert res.analysis_status == "PARTIAL"
     assert res.time_complexity.startswith("Unknown")
+
+
+def test_nested_scope_list_assignment_does_not_leak_to_enclosing_receiver(analyzer):
+    code = """
+def use(buf):
+    def helper():
+        buf = []
+    buf.append(1)
+"""
+    res = analyzer.analyze(ast.parse(code))
+    use_fa = next(fa for fa in res.function_analyses if fa["name"] == "use")
+    assert use_fa["analysis_status"] == "PARTIAL"
+    assert use_fa["time_complexity"].startswith("Unknown")
+
+
+def test_later_custom_rebinding_invalidates_prior_list_evidence(analyzer):
+    code = """
+class CustomBuffer:
+    def append(self, x):
+        pass
+
+def use():
+    buf = []
+    buf = CustomBuffer()
+    buf.append(1)
+"""
+    res = analyzer.analyze(ast.parse(code))
+    use_fa = next(fa for fa in res.function_analyses if fa["name"] == "use")
+    assert use_fa["analysis_status"] == "PARTIAL"
+    assert use_fa["time_complexity"].startswith("Unknown")
+
+
+def test_shadowed_constructor_and_attribute_are_not_treated_as_builtin(analyzer):
+    code_shadowed = """
+def use(list):
+    buf = list()
+    buf.append(1)
+"""
+    res_shadowed = analyzer.analyze(ast.parse(code_shadowed))
+    assert res_shadowed.analysis_status == "PARTIAL"
+    assert res_shadowed.time_complexity.startswith("Unknown")
+
+    code_attr = """
+def use_attr(mod):
+    buf = mod.list()
+    buf.append(1)
+"""
+    res_attr = analyzer.analyze(ast.parse(code_attr))
+    assert res_attr.analysis_status == "PARTIAL"
+    assert res_attr.time_complexity.startswith("Unknown")

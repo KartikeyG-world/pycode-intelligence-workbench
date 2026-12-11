@@ -20,40 +20,139 @@ class SafeASTParser:
     MAX_AST_DEPTH: int = 200
 
     @staticmethod
-    def _check_nesting_depth(code: str, max_nesting: int) -> Optional[SyntaxErrorInfo]:
-        """Scan delimiter nesting with Python's tokenizer before invoking ast.parse().
+    def _extract_fstring_expressions(token_text: str) -> list[str]:
+        """Extract replacement expression substrings from a pre-PEP-701 f-string literal."""
+        quote_idx = -1
+        for idx, ch in enumerate(token_text):
+            if ch in ("'", '"'):
+                quote_idx = idx
+                break
+        if quote_idx <= 0:
+            return []
+        prefix = token_text[:quote_idx].lower()
+        if "f" not in prefix:
+            return []
 
-        Strings and comments are ignored by the tokenizer, preventing false positives
-        while protecting CPython's parser from pathological bracket nesting.
-        """
-        depth = 0
-        lines = code.splitlines()
+        rest = token_text[quote_idx:]
+        quote = rest[:3] if rest.startswith(("'''", '"""')) else rest[0]
+        if len(rest) < 2 * len(quote) or not rest.endswith(quote):
+            return []
+        body = rest[len(quote) : -len(quote)]
+
+        expressions: list[str] = []
+        i = 0
+        n = len(body)
+        while i < n:
+            ch = body[i]
+            if ch == "{":
+                if i + 1 < n and body[i + 1] == "{":
+                    i += 2
+                    continue
+                # Scan replacement field {...} respecting nested braces and inner quotes
+                i += 1
+                start = i
+                brace_depth = 1
+                in_quote: Optional[str] = None
+                while i < n and brace_depth > 0:
+                    c = body[i]
+                    if in_quote:
+                        if c == "\\":
+                            i += 2
+                            continue
+                        if body.startswith(in_quote, i):
+                            i += len(in_quote)
+                            in_quote = None
+                            continue
+                        i += 1
+                    else:
+                        if body.startswith(("'''", '"""'), i):
+                            in_quote = body[i : i + 3]
+                            i += 3
+                        elif c in ("'", '"'):
+                            in_quote = c
+                            i += 1
+                        elif c == "{":
+                            brace_depth += 1
+                            i += 1
+                        elif c == "}":
+                            brace_depth -= 1
+                            if brace_depth == 0:
+                                expressions.append(body[start:i])
+                            i += 1
+                        else:
+                            i += 1
+            elif ch == "}" and i + 1 < n and body[i + 1] == "}":
+                i += 2
+            else:
+                i += 1
+        return expressions
+
+    @staticmethod
+    def _nesting_limit_error(
+        max_nesting: int, line_no: int, col_no: int, lines: list[str]
+    ) -> SyntaxErrorInfo:
+        snippet = lines[line_no - 1] if 1 <= line_no <= len(lines) else None
+        return SyntaxErrorInfo(
+            line=line_no,
+            column=col_no + 1,
+            message=(
+                f"Static analysis resource limit reached: "
+                f"bracket nesting depth exceeded limit ({max_nesting} levels)."
+            ),
+            snippet=snippet,
+        )
+
+    @staticmethod
+    def _scan_nesting(
+        code: str,
+        max_nesting: int,
+        base_depth: int = 0,
+        line_offset: int = 0,
+        source_lines: Optional[list[str]] = None,
+    ) -> Optional[SyntaxErrorInfo]:
+        depth = base_depth
+        lines = source_lines if source_lines is not None else code.splitlines()
         try:
             for tok in tokenize.generate_tokens(io.StringIO(code).readline):
+                if tok.type == tokenize.STRING:
+                    for expr in SafeASTParser._extract_fstring_expressions(tok.string):
+                        if depth + 1 > max_nesting:
+                            return SafeASTParser._nesting_limit_error(
+                                max_nesting, tok.start[0] + line_offset, tok.start[1], lines
+                            )
+                        err = SafeASTParser._scan_nesting(
+                            expr,
+                            max_nesting,
+                            base_depth=depth + 1,
+                            line_offset=tok.start[0] + line_offset - 1,
+                            source_lines=lines,
+                        )
+                        if err is not None:
+                            return err
+                    continue
                 if tok.type != tokenize.OP:
                     continue
                 if tok.string in _OPEN_DELIMITERS:
                     depth += 1
                     if depth > max_nesting:
-                        line_no, col_no = tok.start
-                        snippet = lines[line_no - 1] if 1 <= line_no <= len(lines) else None
-                        return SyntaxErrorInfo(
-                            line=line_no,
-                            column=col_no + 1,
-                            message=(
-                                f"Static analysis resource limit reached: "
-                                f"bracket nesting depth exceeded limit ({max_nesting} levels)."
-                            ),
-                            snippet=snippet,
+                        return SafeASTParser._nesting_limit_error(
+                            max_nesting, tok.start[0] + line_offset, tok.start[1], lines
                         )
                 elif tok.string in _CLOSE_DELIMITERS:
-                    if depth > 0:
+                    if depth > base_depth:
                         depth -= 1
         except (tokenize.TokenError, IndentationError):
-            # Incomplete strings/unmatched brackets fall through to ast.parse()
-            # so callers receive the standard line-accurate SyntaxErrorInfo.
             return None
         return None
+
+    @staticmethod
+    def _check_nesting_depth(code: str, max_nesting: int) -> Optional[SyntaxErrorInfo]:
+        """Scan delimiter nesting with Python's tokenizer before invoking ast.parse().
+
+        Ordinary strings and comments are ignored by the tokenizer, while f-string
+        replacement expressions are scanned recursively for Python 3.11+ compatibility.
+        """
+        return SafeASTParser._scan_nesting(code, max_nesting)
 
     @staticmethod
     def parse_code(code: str) -> Tuple[Optional[ast.AST], Optional[SyntaxErrorInfo]]:

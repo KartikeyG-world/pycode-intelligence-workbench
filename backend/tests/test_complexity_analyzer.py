@@ -252,3 +252,33 @@ def test_preparse_nesting_unmatched_and_malformed_inputs(parser):
         tree, err = parser.parse_code(bad_code)
         assert tree is None
         assert err is not None
+
+
+def test_preparse_nesting_detects_excessive_fstring_expression_nesting(parser, monkeypatch):
+    from app.core.config import settings
+    import ast as _ast
+
+    limit = settings.MAX_BRACKET_NESTING
+
+    # Literal braces inside an f-string ({{...}}) and plain strings must remain allowed
+    safe_fstring = 'msg = f"{{' + ("(" * (limit + 20)) + (")" * (limit + 20)) + '}}"'
+    tree, err = parser.parse_code(safe_fstring)
+    assert err is None
+    assert tree is not None
+
+    # Excessive nesting inside an f-string replacement expression must be rejected before ast.parse()
+    called = False
+
+    def fail_if_called(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("ast.parse should not be called for over-nested f-string expression")
+
+    monkeypatch.setattr(_ast, "parse", fail_if_called)
+
+    over_fstring = 'msg = f"{' + ("(" * limit) + "1" + (")" * limit) + '}"'
+    tree, err = parser.parse_code(over_fstring)
+    assert tree is None
+    assert err is not None
+    assert called is False
+    assert "bracket nesting depth" in err.message.lower()

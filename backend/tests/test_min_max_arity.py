@@ -50,3 +50,13 @@ def smallest_starred(items):
     res = analyzer.analyze(ast.parse(code))
     assert res.analysis_status == "PARTIAL"
     assert res.time_complexity.startswith("Unknown")
+
+
+def test_fixed_arity_min_with_dynamic_key_is_partial(analyzer):
+    code = """
+def choose(a, b, key):
+    return min(a, b, key=key)
+"""
+    res = analyzer.analyze(ast.parse(code))
+    assert res.analysis_status == "PARTIAL"
+    assert res.time_complexity.startswith("Unknown")

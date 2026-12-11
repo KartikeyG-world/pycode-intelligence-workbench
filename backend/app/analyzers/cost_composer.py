@@ -1376,6 +1376,13 @@ class CostComposer:
                         f"{fname}() with starred/unpacked arguments has unresolved arity",
                     )
                 if fname in ("min", "max") and len(call.args) >= 2:
+                    key_kw = next((kw.value for kw in call.keywords if kw.arg == "key"), None)
+                    if key_kw is not None and not (isinstance(key_kw, ast.Constant) and key_kw.value is None):
+                        return (
+                            ComplexityClass.unknown(f"unproven key callback in {fname}()"),
+                            False,
+                            f"Fixed-arity {fname}() with non-None key callback has unresolved key() cost",
+                        )
                     return (
                         ComplexityClass.constant(),
                         True,

@@ -103,6 +103,89 @@ def halve(n):
     assert res.time_complexity == "O(log n)"
 
 
+@pytest.mark.parametrize(
+    "code",
+    [
+        """
+def poll(ready):
+    while ready:
+        check_status()
+""",
+        """
+def wait_forever():
+    while True:
+        pass
+""",
+        """
+def wait_for_signal(signal):
+    while signal.is_set():
+        signal.wait()
+""",
+        """
+def maybe_progress(flag):
+    while flag:
+        if should_continue():
+            flag = False
+""",
+    ],
+)
+def test_unproven_while_bounds_are_unknown(analyzer, parser, code):
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    result = analyzer.analyze(tree)
+
+    assert result.time_complexity.startswith("Unknown")
+    assert result.analysis_status == "PARTIAL"
+    assert result.analysis_complete is False
+    assert result.confidence == "MEDIUM"
+    assert result.loops[0]["complexity_class"] == "Unknown"
+    assert result.loops[0]["bound_symbol"] == "unknown"
+    assert result.limitations
+    assert any("no statically proven iteration bound" in item for item in result.limitations)
+
+
+@pytest.mark.parametrize(
+    ("code", "expected_bound"),
+    [
+        (
+            """
+def count_up(n):
+    i = 0
+    while i < n:
+        i += 1
+""",
+            "n",
+        ),
+        (
+            """
+def count_down(n):
+    while n > 0:
+        n -= 1
+""",
+            "n",
+        ),
+        (
+            """
+def count_down_assignment(n):
+    while n > 0:
+        n = n - 2
+""",
+            "n",
+        ),
+    ],
+)
+def test_proven_linear_while_updates_remain_linear(analyzer, parser, code, expected_bound):
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    result = analyzer.analyze(tree)
+
+    assert result.time_complexity == "O(n)"
+    assert result.loops[0]["complexity_class"] == "O(n)"
+    assert result.loops[0]["bound_symbol"] == expected_bound
+
+
 def test_binary_search(analyzer, parser):
     code = """
 def binary_search(arr, target):

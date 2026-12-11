@@ -148,8 +148,20 @@ class ComplexityAnalyzer:
         else:
             analysis_status = "PARTIAL"
 
-        known_time_comp = chosen_cost.known_time_complexity or (time_comp if analysis_complete else "O(1)")
+        known_time_comp = chosen_cost.known_time_complexity or (
+            "Unknown" if time_comp.startswith(("Unknown", "Unsupported"))
+            else time_comp if analysis_complete else "O(1)"
+        )
         known_space_comp = chosen_cost.known_space_complexity or space_comp
+        analysis_limitations = list(chosen_cost.limitations)
+        for loop in loops:
+            if loop.complexity_class.startswith(("Unknown", "Unsupported")):
+                limitation = (
+                    f"While loop at line {loop.lineno} has no statically proven iteration bound: "
+                    f"{loop.reasoning}"
+                )
+                if limitation not in analysis_limitations:
+                    analysis_limitations.append(limitation)
 
         return AnalyzeResponse(
             success=(confidence != "UNSUPPORTED"),
@@ -182,7 +194,7 @@ class ComplexityAnalyzer:
             unresolved_costs=unresolved_costs,
             unresolved_calls=unresolved_calls,
             unsupported_patterns=[],
-            limitations=chosen_cost.limitations,
+            limitations=analysis_limitations,
             call_graph=call_graph.to_dict(),
             scope_metrics=scope_metrics,
             project_metrics=project_metrics,

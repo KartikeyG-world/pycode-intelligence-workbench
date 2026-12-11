@@ -1211,6 +1211,9 @@ class CostComposer:
         fname = site.callee_name
         call = site.call_node
 
+        if fname == "next" and call and call.args and isinstance(call.args[0], ast.GeneratorExp):
+            return ComplexityClass.unknown(), False, "Work before the first yield of a generator expression is unresolved"
+
         if fname == "print":
             has_custom_stream = False
             if call and call.keywords:
@@ -1455,6 +1458,42 @@ class CostComposer:
 
         return ComplexityClass.unknown(f"unknown built-in '{fname}'"), False, f"Unknown built-in '{fname}'"
 
+    def _has_constant_first_generator_step(self, callee_info: FunctionInfo) -> bool:
+        """Recognize a scalar yield, including the first iteration of builtin range."""
+        body = list(callee_info.node.body)
+        if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+            body = body[1:]
+        if not body:
+            return False
+
+        first = body[0]
+        if isinstance(first, ast.For):
+            iterator = first.iter
+            if not isinstance(first.target, ast.Name) or not (
+                isinstance(iterator, ast.Call)
+                and isinstance(iterator.func, ast.Name)
+                and iterator.func.id == "range"
+                and 1 <= len(iterator.args) <= 3
+                and not iterator.keywords
+                and all(isinstance(arg, (ast.Name, ast.Constant)) for arg in iterator.args)
+            ):
+                return False
+            _, reason = self.index.resolve_call(callee_info.func_id, iterator)
+            if (
+                reason != "builtin:range"
+                or "range" in self._shadowed_names_for_caller(callee_info.func_id, iterator)
+                or first.orelse
+                or len(body) != 1
+                or not first.body
+            ):
+                return False
+            first = first.body[0]
+        return (
+            isinstance(first, ast.Expr)
+            and isinstance(first.value, ast.Yield)
+            and (first.value.value is None or isinstance(first.value.value, (ast.Name, ast.Constant)))
+        )
+
     def _resolve_call_site_cost(
         self, site: CallSite
     ) -> Tuple[ComplexityClass, bool, str]:
@@ -1466,6 +1505,14 @@ class CostComposer:
             # BUT its call arguments are evaluated eagerly at call site!
             if callee_info and callee_info.is_generator:
                 arg_work, _, _ = self._evaluate_nested_call_args(site.call_node)
+                if site.generator_consumption == "one":
+                    if self._has_constant_first_generator_step(callee_info):
+                        return arg_work, True, f"Generator '{site.callee_name}' advances once with constant body work"
+                    reason = f"Work before the first yield of generator '{site.callee_name}' cannot be bounded statically"
+                    return ComplexityClass.unknown(), False, reason
+                if site.generator_consumption == "unknown":
+                    reason = f"Consumption of generator '{site.callee_name}' by a dynamic consumer is unresolved"
+                    return ComplexityClass.unknown(), False, reason
                 if not site.is_consumed_generator:
                     if arg_work > ComplexityClass.constant():
                         return arg_work, True, f"Generator '{site.callee_name}' unconsumed (body deferred), but call arguments evaluated in {arg_work.big_o}"

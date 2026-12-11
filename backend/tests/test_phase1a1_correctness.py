@@ -786,7 +786,7 @@ def populate(n):
 
 def test_g2_list_pop_at_end():
     code = """
-def drain(arr):
+def drain(arr: list):
     for i in range(len(arr)):
         arr.pop()
 """
@@ -796,7 +796,7 @@ def drain(arr):
 
 def test_g3_list_pop_at_index_zero():
     code = """
-def drain_front(arr):
+def drain_front(arr: list):
     for i in range(len(arr)):
         arr.pop(0)
 """
@@ -806,7 +806,7 @@ def drain_front(arr):
 
 def test_g4_list_insert_at_index_zero():
     code = """
-def prepend_all(arr, items):
+def prepend_all(arr: list, items):
     for x in items:
         arr.insert(0, x)
 """
@@ -816,7 +816,7 @@ def prepend_all(arr, items):
 
 def test_g5_list_copy():
     code = """
-def duplicate(arr):
+def duplicate(arr: list):
     for i in range(len(arr)):
         arr.copy()
 """
@@ -847,7 +847,7 @@ def slice_all(arr):
 
 def test_g8_dictionary_lookup():
     code = """
-def lookup_keys(mapping, keys):
+def lookup_keys(mapping: dict, keys):
     for k in keys:
         mapping.get(k)
 """

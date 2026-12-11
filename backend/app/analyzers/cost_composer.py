@@ -1132,6 +1132,209 @@ class CostComposer:
                 return -node.operand.value
         return None
 
+    _BUILTIN_CONTAINER_TYPES = {"list", "List", "dict", "Dict", "set", "Set", "deque", "Deque"}
+    _TYPING_QUALIFIED_CONTAINERS = {
+        ("typing", "List"),
+        ("typing", "Dict"),
+        ("typing", "Set"),
+        ("typing", "Deque"),
+        ("collections", "deque"),
+    }
+
+    @classmethod
+    def _annotation_is_builtin_container(
+        cls, ann: Optional[ast.AST], shadowed_names: Optional[Set[str]] = None
+    ) -> bool:
+        if ann is None:
+            return False
+        shadowed = shadowed_names or set()
+        if isinstance(ann, ast.Name):
+            return ann.id in cls._BUILTIN_CONTAINER_TYPES and ann.id not in shadowed
+        if isinstance(ann, ast.Attribute):
+            if isinstance(ann.value, ast.Name):
+                return (ann.value.id, ann.attr) in cls._TYPING_QUALIFIED_CONTAINERS and ann.value.id not in shadowed
+            return False
+        if isinstance(ann, ast.Subscript):
+            return cls._annotation_is_builtin_container(ann.value, shadowed)
+        return False
+
+    @classmethod
+    def _expr_is_builtin_container(
+        cls, expr: Optional[ast.AST], shadowed_names: Optional[Set[str]] = None
+    ) -> bool:
+        if expr is None:
+            return False
+        shadowed = shadowed_names or set()
+        if isinstance(expr, (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)):
+            return True
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mult):
+            return cls._expr_is_builtin_container(expr.left, shadowed) or cls._expr_is_builtin_container(expr.right, shadowed)
+        if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Name):
+                return expr.func.id in cls._BUILTIN_CONTAINER_TYPES and expr.func.id not in shadowed
+            if isinstance(expr.func, ast.Attribute) and isinstance(expr.func.value, ast.Name):
+                return (
+                    (expr.func.value.id, expr.func.attr) in cls._TYPING_QUALIFIED_CONTAINERS
+                    and expr.func.value.id not in shadowed
+                )
+        return False
+
+    @staticmethod
+    def _iter_own_scope_statements(stmts: List[ast.stmt]):
+        """Yields statements in lexical order within the current scope, skipping nested defs/classes."""
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                yield stmt
+                continue
+            yield stmt
+            for child_attr in ("body", "orelse", "finalbody"):
+                child = getattr(stmt, child_attr, None)
+                if isinstance(child, list):
+                    yield from CostComposer._iter_own_scope_statements(child)
+            handlers = getattr(stmt, "handlers", None)
+            if isinstance(handlers, list):
+                for h in handlers:
+                    if isinstance(h, ast.ExceptHandler):
+                        yield from CostComposer._iter_own_scope_statements(h.body)
+
+    def _module_shadowed_names(self) -> Set[str]:
+        """Returns built-in container or module-root names shadowed at module level."""
+        shadowed: Set[str] = set()
+        protected = self._BUILTIN_CONTAINER_TYPES | {"typing", "collections"}
+        for stmt in getattr(self.index, "module_statements", []):
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    if isinstance(t, ast.Name) and t.id in protected:
+                        shadowed.add(t.id)
+            elif isinstance(stmt, ast.AnnAssign):
+                if isinstance(stmt.target, ast.Name) and stmt.target.id in protected:
+                    shadowed.add(stmt.target.id)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if stmt.name in protected:
+                    shadowed.add(stmt.name)
+            elif isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    bound = alias.asname or alias.name.split(".")[0]
+                    if bound in protected and alias.name != bound:
+                        shadowed.add(bound)
+            elif isinstance(stmt, ast.ImportFrom):
+                mod = stmt.module or ""
+                for alias in stmt.names:
+                    bound = alias.asname or alias.name
+                    if bound in protected and (mod, alias.name) not in self._TYPING_QUALIFIED_CONTAINERS:
+                        shadowed.add(bound)
+        return shadowed
+
+    @staticmethod
+    def _is_none_guard_init(stmt: ast.If, var_name: str) -> bool:
+        """True for `if var is None:` guards initializing a None-defaulted parameter."""
+        return (
+            isinstance(stmt.test, ast.Compare)
+            and isinstance(stmt.test.left, ast.Name)
+            and stmt.test.left.id == var_name
+            and len(stmt.test.ops) == 1
+            and isinstance(stmt.test.ops[0], ast.Is)
+            and len(stmt.test.comparators) == 1
+            and isinstance(stmt.test.comparators[0], ast.Constant)
+            and stmt.test.comparators[0].value is None
+            and not stmt.orelse
+        )
+
+    def _has_builtin_container_receiver_evidence(self, call_node: ast.Call, caller_id: str) -> bool:
+        """Returns True only when the receiver's built-in container type is proven at the call site."""
+        if not isinstance(call_node.func, ast.Attribute):
+            return False
+        receiver = call_node.func.value
+        caller_info = self.index.functions.get(caller_id)
+
+        shadowed_names: Set[str] = self._module_shadowed_names()
+        if caller_info and isinstance(caller_info.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            args = caller_info.node.args
+            all_params = list(getattr(args, "posonlyargs", [])) + list(args.args) + list(args.kwonlyargs)
+            for p in all_params:
+                if p.arg in (self._BUILTIN_CONTAINER_TYPES | {"typing", "collections"}):
+                    shadowed_names.add(p.arg)
+
+        if self._expr_is_builtin_container(receiver, shadowed_names):
+            return True
+        if not isinstance(receiver, ast.Name):
+            return False
+        var_name = receiver.id
+        if not caller_info or not isinstance(caller_info.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+
+        proven_builtin = False
+        args = caller_info.node.args
+        all_params = list(getattr(args, "posonlyargs", [])) + list(args.args) + list(args.kwonlyargs)
+        for p in all_params:
+            if p.arg == var_name:
+                proven_builtin = self._annotation_is_builtin_container(p.annotation, shadowed_names)
+
+        call_pos = (getattr(call_node, "lineno", 0), getattr(call_node, "col_offset", 0))
+        for stmt in caller_info.node.body:
+            stmt_pos = (getattr(stmt, "lineno", 0), getattr(stmt, "col_offset", 0))
+            if stmt_pos >= call_pos:
+                break
+
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if stmt.name == var_name:
+                    proven_builtin = False
+                if stmt.name in (self._BUILTIN_CONTAINER_TYPES | {"typing", "collections"}):
+                    shadowed_names.add(stmt.name)
+                continue
+
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    if isinstance(t, ast.Name):
+                        if t.id in (self._BUILTIN_CONTAINER_TYPES | {"typing", "collections"}):
+                            shadowed_names.add(t.id)
+                        if t.id == var_name:
+                            proven_builtin = self._expr_is_builtin_container(stmt.value, shadowed_names)
+            elif isinstance(stmt, ast.AnnAssign):
+                if isinstance(stmt.target, ast.Name):
+                    if stmt.target.id in (self._BUILTIN_CONTAINER_TYPES | {"typing", "collections"}):
+                        shadowed_names.add(stmt.target.id)
+                    if stmt.target.id == var_name:
+                        proven_builtin = (
+                            self._annotation_is_builtin_container(stmt.annotation, shadowed_names)
+                            or self._expr_is_builtin_container(stmt.value, shadowed_names)
+                        )
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                if isinstance(stmt.target, ast.Name):
+                    if stmt.target.id in (self._BUILTIN_CONTAINER_TYPES | {"typing", "collections"}):
+                        shadowed_names.add(stmt.target.id)
+                    if stmt.target.id == var_name:
+                        proven_builtin = False
+                for sub in self._iter_own_scope_statements(stmt.body + stmt.orelse):
+                    if (getattr(sub, "lineno", 0), getattr(sub, "col_offset", 0)) >= call_pos:
+                        break
+                    if isinstance(sub, ast.Assign) and any(isinstance(t, ast.Name) and t.id == var_name for t in sub.targets):
+                        if not self._expr_is_builtin_container(sub.value, shadowed_names):
+                            proven_builtin = False
+            elif isinstance(stmt, ast.If) and self._is_none_guard_init(stmt, var_name):
+                for sub in stmt.body:
+                    if (getattr(sub, "lineno", 0), getattr(sub, "col_offset", 0)) >= call_pos:
+                        break
+                    if isinstance(sub, ast.Assign) and any(isinstance(t, ast.Name) and t.id == var_name for t in sub.targets):
+                        proven_builtin = self._expr_is_builtin_container(sub.value, shadowed_names)
+            else:
+                # Conditional/branching statements cannot establish definite evidence,
+                # but can invalidate prior evidence if they rebind var_name to a non-container.
+                for sub in self._iter_own_scope_statements([stmt]):
+                    if (getattr(sub, "lineno", 0), getattr(sub, "col_offset", 0)) >= call_pos:
+                        break
+                    if isinstance(sub, ast.Assign) and any(isinstance(t, ast.Name) and t.id == var_name for t in sub.targets):
+                        if not self._expr_is_builtin_container(sub.value, shadowed_names):
+                            proven_builtin = False
+                    elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.target.id == var_name:
+                        if not (
+                            self._annotation_is_builtin_container(sub.annotation, shadowed_names)
+                            or self._expr_is_builtin_container(sub.value, shadowed_names)
+                        ):
+                            proven_builtin = False
+
+        return proven_builtin
+
     def _resolve_container_method_cost(
         self, call_node: ast.Call, method_name: str, scope_node: Optional[ast.AST] = None
     ) -> Tuple[ComplexityClass, bool, str]:
@@ -1504,22 +1707,20 @@ class CostComposer:
         if site.callee_name in BUILTIN_OPERATIONS or site.callee_name in BUILTIN_COST_MODEL:
             return self._resolve_builtin_function_cost(site)
 
-        # Check known standard container methods (append, pop, insert, etc.)
+        # Check known standard container methods only when receiver is not a custom/non-container type
         if site.call_node and isinstance(site.call_node.func, ast.Attribute):
             method_name = site.call_node.func.attr
-            caller_info = self.index.functions.get(site.caller_id)
-            c_cost, is_valid, desc = self._resolve_container_method_cost(
-                site.call_node, method_name, caller_info.node if caller_info else None
-            )
-            if is_valid:
-                return c_cost, True, desc
-            if method_name == "clear":
-                # The receiver is not proven to be a built-in container: keep it
-                # unresolved instead of applying the built-in method model by name.
-                return c_cost, False, desc
-
-        if site.callee_name in BUILTIN_METHOD_COST_MODEL:
-            return BUILTIN_METHOD_COST_MODEL[site.callee_name], True, f"Standard container method '{site.callee_name}'"
+            if self._has_builtin_container_receiver_evidence(site.call_node, site.caller_id):
+                caller_info = self.index.functions.get(site.caller_id)
+                c_cost, is_valid, desc = self._resolve_container_method_cost(
+                    site.call_node, method_name, caller_info.node if caller_info else None
+                )
+                if is_valid:
+                    return c_cost, True, desc
+                if method_name == "clear":
+                    return c_cost, False, desc
+                if site.callee_name in BUILTIN_METHOD_COST_MODEL:
+                    return BUILTIN_METHOD_COST_MODEL[site.callee_name], True, f"Standard container method '{site.callee_name}'"
 
         # Unresolved external call
         return ComplexityClass.unknown(f"unresolved external call '{site.callee_name}'"), False, f"unresolved external call '{site.callee_name}' on line {site.lineno}"

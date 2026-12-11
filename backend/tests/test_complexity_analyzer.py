@@ -155,6 +155,24 @@ def test_unproven_while_bounds_are_unknown(analyzer, parser, code):
     assert any("no statically proven iteration bound" in item for item in result.limitations)
 
 
+def test_unknown_sequential_while_loop_dominates_known_linear_loop(analyzer, parser):
+    code = """
+def mixed_work(n, ready):
+    for item in range(n):
+        process(item)
+    while ready:
+        check_status()
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    result = analyzer.analyze(tree)
+
+    assert result.time_complexity.startswith("Unknown")
+    assert result.analysis_status == "PARTIAL"
+    assert result.limitations
+
+
 @pytest.mark.parametrize(
     ("code", "expected_bound"),
     [
@@ -185,24 +203,6 @@ def count_down_assignment(n):
         ),
     ],
 )
-def test_unknown_sequential_while_loop_dominates_known_linear_loop(analyzer, parser):
-    code = """
-def mixed_work(n, ready):
-    for item in range(n):
-        process(item)
-    while ready:
-        check_status()
-"""
-    tree, err = parser.parse_code(code)
-    assert err is None
-
-    result = analyzer.analyze(tree)
-
-    assert result.time_complexity.startswith("Unknown")
-    assert result.analysis_status == "PARTIAL"
-    assert result.limitations
-
-
 def test_proven_linear_while_updates_remain_linear(analyzer, parser, code, expected_bound):
     tree, err = parser.parse_code(code)
     assert err is None

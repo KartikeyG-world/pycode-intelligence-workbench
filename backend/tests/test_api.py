@@ -39,8 +39,8 @@ def test_analyze_valid_code(client: TestClient):
 @pytest.mark.parametrize(
     "code",
     [
-        "def poll(ready):\\n    while ready:\\n        check_status()\\n",
-        "def wait_forever():\\n    while True:\\n        pass\\n",
+        "def poll(ready):\n    while ready:\n        check_status()\n",
+        "def wait_forever():\n    while True:\n        pass\n",
     ],
 )
 def test_analyze_api_reports_unproven_while_bounds_as_partial(client: TestClient, code: str):

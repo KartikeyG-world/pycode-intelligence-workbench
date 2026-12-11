@@ -104,6 +104,33 @@ describe('Pull Request Policy Tests', () => {
     assert.deepEqual(result.errors, []);
   });
 
+  test('accepts alternate section heading levels and verification heading format', () => {
+    const body = makeValidPrBody()
+      .replace('## Verification & Testing\n\n### Verification Commands & Environment\n', '### Verification & Testing\n')
+      .replace('## AI Assistance Disclosure', '### AI Assistance Disclosure');
+    const result = validatePullRequestPolicy({
+      pr: makePr({ body }),
+      linkedIssue: makeIssue(),
+      prLabels: ['wocs', 'level 2']
+    });
+
+    assert.equal(result.valid, true);
+    assert.deepEqual(result.errors, []);
+  });
+
+  test('alternate AI heading level still requires both confirmations', () => {
+    const body = makeValidPrBody({ noCopiedConfirmed: false })
+      .replace('## AI Assistance Disclosure', '### AI Assistance Disclosure');
+    const result = validatePullRequestPolicy({
+      pr: makePr({ body }),
+      linkedIssue: makeIssue(),
+      prLabels: ['wocs', 'level 2']
+    });
+
+    assert.equal(result.valid, false);
+    assert.match(result.errors.join(' '), /no mass-generated, copied, or unverified code.*must be checked/i);
+  });
+
   test('valid PR with Level 1 passes', () => {
     const pr = makePr();
     const issue = makeIssue({ labels: [{ name: 'wocs' }, { name: 'level 1' }] });

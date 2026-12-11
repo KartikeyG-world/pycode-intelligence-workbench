@@ -112,7 +112,7 @@ export function validatePullRequestPolicy({ pr, linkedIssue, prLabels = [] }) {
 
   // 7. Template Section: AI Assistance Disclosure (ALWAYS ENFORCED FOR ALL CONTRIBUTORS AND OWNER)
   // Section-scoped matching strictly within ## AI Assistance Disclosure
-  const aiSectionMatch = body.match(/(?:^|\r?\n)##\s*AI Assistance Disclosure[^\r\n]*(?:\r?\n([\s\S]*?)(?=(?:\r?\n##\s)|$)|$)/i);
+  const aiSectionMatch = body.match(/(?:^|\r?\n)#{2,6}\s*AI Assistance Disclosure[^\r\n]*(?:\r?\n([\s\S]*?)(?=(?:\r?\n#{1,6}\s)|$)|$)/i);
   if (!aiSectionMatch) {
     errors.push('AI Assistance Disclosure section is missing from the PR description.');
     errors.push('AI Disclosure confirmation missing: "I confirm that I understand, have personally verified, and can explain every line of code..." must be checked.');
@@ -205,7 +205,8 @@ export function validatePullRequestPolicy({ pr, linkedIssue, prLabels = [] }) {
   }
 
   // 9. Verification Info (ALWAYS ENFORCED)
-  const verificationMatch = body.match(/### Verification Commands & Environment\s*([\s\S]*?)(?=### Verification Outcome|$)/i);
+  const verificationMatch = body.match(/(?:^|\r?\n)#{2,6}\s*Verification Commands & Environment[^\r\n]*(?:\r?\n([\s\S]*?)(?=(?:\r?\n#{1,6}\s)|$)|$)/i)
+    || body.match(/(?:^|\r?\n)#{2,6}\s*Verification & Testing[^\r\n]*(?:\r?\n([\s\S]*?)(?=(?:\r?\n#{1,6}\s)|$)|$)/i);
   let verificationText = verificationMatch ? stripMarkdownComments(verificationMatch[1]) : '';
   // Strip code block backticks (e.g. ```powershell ... ```) to inspect actual commands
   verificationText = verificationText.replace(/```[a-zA-Z0-9_-]*|```/g, '').trim();

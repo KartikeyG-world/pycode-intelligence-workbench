@@ -591,10 +591,15 @@ class LoopAnalyzer:
         if variable in bound_names:
             return None
         # The comparison endpoint must remain invariant throughout the loop.
+        body_nodes = list(iter_scope_nodes(while_node.body))
         if any(
-            isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id in bound_names
-            for n in iter_scope_nodes(while_node.body)
+            isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)) and n.id in bound_names
+            for n in body_nodes
         ):
+            return None
+        # Calls may mutate an input-derived endpoint (for example, append to
+        # the collection used by len(arr)); their effects are not modelled.
+        if any(isinstance(n, ast.Call) for n in body_nodes):
             return None
         # Only the built-in len() call is treated as a statically stable
         # input-size expression; arbitrary calls may mutate or vary the bound.

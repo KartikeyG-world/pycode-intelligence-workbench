@@ -97,7 +97,13 @@ class ComplexityAnalyzer:
                 target_name = ", ".join(root_names)
                 root_costs = [composer.computed_costs[r] for r in roots if r in composer.computed_costs]
                 if root_costs:
-                    chosen_cost = max(root_costs, key=lambda c: c.time_complexity.rank_score())
+                    chosen_cost = max(
+                        root_costs,
+                        key=lambda c: (
+                            any(u.get("context") == "while_loop" for u in c.unresolved_costs),
+                            c.time_complexity.rank_score(),
+                        ),
+                    )
                 else:
                     chosen_cost = composer.computed_costs.get("<module>", FunctionCost("<module>", "<module>"))
         else:
@@ -140,7 +146,16 @@ class ComplexityAnalyzer:
         unresolved_costs = [u for cost in composer.computed_costs.values() for u in cost.unresolved_costs]
         call_graph_complete = len(call_graph.unresolved_calls) == 0
         cost_model_complete = chosen_cost.cost_model_complete and len(unresolved_costs) == 0
-        analysis_complete = call_graph_complete and cost_model_complete and (confidence != "UNSUPPORTED")
+        has_unknown_loop_bound = any(
+            loop.complexity_class.startswith(("Unknown", "Unsupported"))
+            for loop in loops
+        )
+        analysis_complete = (
+            call_graph_complete
+            and cost_model_complete
+            and confidence != "UNSUPPORTED"
+            and not has_unknown_loop_bound
+        )
         if confidence == "UNSUPPORTED":
             analysis_status = "UNSUPPORTED"
         elif analysis_complete:
@@ -148,8 +163,20 @@ class ComplexityAnalyzer:
         else:
             analysis_status = "PARTIAL"
 
-        known_time_comp = chosen_cost.known_time_complexity or (time_comp if analysis_complete else "O(1)")
+        known_time_comp = chosen_cost.known_time_complexity or (
+            "Unknown" if time_comp.startswith(("Unknown", "Unsupported"))
+            else time_comp if analysis_complete else "O(1)"
+        )
         known_space_comp = chosen_cost.known_space_complexity or space_comp
+        analysis_limitations = list(chosen_cost.limitations)
+        for loop in loops:
+            if loop.loop_type == "while" and loop.complexity_class == "Unknown":
+                limitation = (
+                    f"While loop at line {loop.lineno} has no statically proven iteration bound: "
+                    f"{loop.reasoning}"
+                )
+                if limitation not in analysis_limitations:
+                    analysis_limitations.append(limitation)
 
         return AnalyzeResponse(
             success=(confidence != "UNSUPPORTED"),
@@ -182,7 +209,7 @@ class ComplexityAnalyzer:
             unresolved_costs=unresolved_costs,
             unresolved_calls=unresolved_calls,
             unsupported_patterns=[],
-            limitations=chosen_cost.limitations,
+            limitations=analysis_limitations,
             call_graph=call_graph.to_dict(),
             scope_metrics=scope_metrics,
             project_metrics=project_metrics,
@@ -395,7 +422,10 @@ class ComplexityAnalyzer:
             if conf != "HIGH":
                 overall_conf = conf
 
-        if has_unknown and best_class == ComplexityClass.constant():
+        if has_unknown:
+            # An unbounded/unknown sequential loop can dominate any known
+            # sibling loop, so a known O(n) block cannot make the total bound
+            # known.
             unknown_res = [c for c, _, _, _, _, _ in tree_results if c.category in ("unknown", "unsupported")]
             best_class = unknown_res[0] if unknown_res else ComplexityClass.unknown()
 

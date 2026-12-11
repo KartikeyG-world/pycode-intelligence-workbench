@@ -174,10 +174,8 @@ def merge_sort(arr):
     
     # Linear merge work
     merged = []
-    i = 0
-    while i < len(left):
-        merged.append(left[i])
-        i += 1
+    for item in left:
+        merged.append(item)
     return merged
 """
     tree, err = parser.parse_code(code)

@@ -61,10 +61,11 @@ def process(n):
 def test_uncalled_nested_update_does_not_establish_log_bound():
     loop = _loop(ISSUE_SOURCE)
     assert loop.is_halving is False
-    assert loop.complexity_class == "O(n)"
-    assert "halves" not in loop.reasoning
-    _, process = _process(ISSUE_SOURCE)
-    assert process["time_complexity"] != "O(log n)"
+    assert loop.complexity_class == "Unknown"
+    assert "Cannot prove a finite iteration bound" in loop.reasoning
+    result, process = _process(ISSUE_SOURCE)
+    assert process["time_complexity"].startswith("Unknown")
+    assert result.analysis_status == "PARTIAL"
 
 
 def test_direct_update_is_still_logarithmic():
@@ -78,7 +79,7 @@ def test_direct_update_is_still_logarithmic():
 def test_called_helper_update_is_reported_not_assumed():
     loop = _loop(CALLED_HELPER_SOURCE)
     assert loop.is_halving is False
-    assert loop.complexity_class == "O(n)"
+    assert loop.complexity_class == "Unknown"
     assert "Condition variable 'n' is updated only through nested callable 'halve'" in loop.reasoning
     assert "Interprocedural loop-bound effects are not modelled" in loop.reasoning
 
@@ -94,7 +95,9 @@ def test_issue_reproduction_via_analyze_endpoint():
     with TestClient(app) as client:
         data = client.post("/api/analyze", json={"title": "Issue 41", "code": ISSUE_SOURCE}).json()
     assert data["success"] is True
-    assert data["time_complexity"] != "O(log n)"
+    assert data["time_complexity"].startswith("Unknown")
+    assert data["analysis_status"] == "PARTIAL"
+    assert data["limitations"]
     assert all(not loop["is_halving"] for loop in data["loops"])
 
 
@@ -118,7 +121,7 @@ def test_nested_scope_updates_do_not_bound_the_loop(nested):
     source = f"def process(n):\n    while n > 1:\n        {nested}\n"
     loop = _loop(source)
     assert loop.is_halving is False and loop.is_doubling is False
-    assert loop.complexity_class == "O(n)"
+    assert loop.complexity_class == "Unknown"
 
 
 def test_binary_search_inside_nested_function_does_not_mark_outer_loop():
@@ -132,7 +135,7 @@ def test_binary_search_inside_nested_function_does_not_mark_outer_loop():
                     return mid
     """)
     assert loop.is_binary_search is False
-    assert loop.complexity_class == "O(n)"
+    assert loop.complexity_class == "Unknown"
 
 
 def test_direct_binary_search_is_still_detected():
@@ -177,7 +180,7 @@ def test_nested_while_inside_helper_is_analysed_on_its_own():
     inner = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "inner")
     loop = LoopAnalyzer().analyze(inner, skip_nested_functions=True)[0]
     assert loop.complexity_class == "O(log n)"
-    assert _loop(source).complexity_class == "O(n)"
+    assert _loop(source).complexity_class == "Unknown"
 
 
 # ------------------------------------------------------------------------------

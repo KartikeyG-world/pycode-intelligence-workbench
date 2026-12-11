@@ -140,7 +140,16 @@ class ComplexityAnalyzer:
         unresolved_costs = [u for cost in composer.computed_costs.values() for u in cost.unresolved_costs]
         call_graph_complete = len(call_graph.unresolved_calls) == 0
         cost_model_complete = chosen_cost.cost_model_complete and len(unresolved_costs) == 0
-        analysis_complete = call_graph_complete and cost_model_complete and (confidence != "UNSUPPORTED")
+        has_unknown_loop_bound = any(
+            loop.complexity_class.startswith(("Unknown", "Unsupported"))
+            for loop in loops
+        )
+        analysis_complete = (
+            call_graph_complete
+            and cost_model_complete
+            and confidence != "UNSUPPORTED"
+            and not has_unknown_loop_bound
+        )
         if confidence == "UNSUPPORTED":
             analysis_status = "UNSUPPORTED"
         elif analysis_complete:

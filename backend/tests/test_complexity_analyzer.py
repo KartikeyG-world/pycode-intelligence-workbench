@@ -178,6 +178,347 @@ def create_grid(n):
     assert res.space_complexity == "O(n²)"
 
 
+def test_polynomial_square_range(analyzer, parser):
+    """range(n * n) -> O(n²)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n * n):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n²)"
+    assert res.confidence == "HIGH"
+
+
+def test_multivariate_product_range(analyzer, parser):
+    """range(n * m) -> O(n*m)"""
+    code = """
+def run(n, m):
+    count = 0
+    for _ in range(n * m):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n*m)"
+    assert res.confidence == "HIGH"
+
+
+def test_polynomial_cube_range(analyzer, parser):
+    """range(n ** 3) -> O(n³)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n ** 3):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n³)"
+    assert res.confidence == "HIGH"
+
+
+def test_zero_exponent_range_guard(analyzer, parser):
+    """range(n ** 0) -> O(1) (n^0 = 1, constant bound)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n ** 0):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(1)"
+
+
+def test_multi_variable_sum_range_guard(analyzer, parser):
+    """range(n + m) -> O(n+m) (existing supported behavior)"""
+    code = """
+def run(n, m):
+    count = 0
+    for _ in range(n + m):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n+m)"
+
+
+def test_constant_range_guard(analyzer, parser):
+    """range(5) -> O(1) (existing supported behavior)"""
+    code = """
+def run():
+    count = 0
+    for _ in range(5):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(1)"
+
+
+def test_unsupported_variable_exponent_same_var(analyzer, parser):
+    """range(n ** n) -> Unknown (variable exponent, not classifiable)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n ** n):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity.startswith("Unknown")
+
+
+def test_unsupported_variable_exponent_two_vars(analyzer, parser):
+    """range(n ** m) -> Unknown (variable exponent, not classifiable)"""
+    code = """
+def run(n, m):
+    count = 0
+    for _ in range(n ** m):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity.startswith("Unknown")
+
+
+def test_unsupported_exponential_range(analyzer, parser):
+    """range(2 ** n) -> Unknown (exponential range)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(2 ** n):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity.startswith("Unknown")
+
+
+def test_unsupported_division_range(analyzer, parser):
+    """range(n / n) -> Unknown (division range)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n / n):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity.startswith("Unknown")
+
+
+def test_nested_polynomial_subtraction_range(analyzer, parser):
+    """range(n * n - n) -> O(n²) (nested polynomial subtraction keeps quadratic growth)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n * n - n):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n²)"
+    assert res.confidence == "HIGH"
+
+
+def test_nested_polynomial_sum_range(analyzer, parser):
+    """range(n * n + n) -> O(n²) (multiplication's growth must be preserved)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n * n + n):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n²)"
+    assert res.confidence == "HIGH"
+
+
+def test_unsupported_subtraction_two_symbols_range(analyzer, parser):
+    """range(n - m) -> Unknown (subtraction of two symbols is not classifiable)"""
+    code = """
+def run(n, m):
+    count = 0
+    for _ in range(n - m):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity.startswith("Unknown")
+
+
+def test_unsupported_modulo_range(analyzer, parser):
+    """range(n % m) -> Unknown (modulo is unsupported)"""
+    code = """
+def run(n, m):
+    count = 0
+    for _ in range(n % m):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity.startswith("Unknown")
+
+
+def test_unsupported_bitshift_range(analyzer, parser):
+    """range(n << 1) -> Unknown (bit-shift is unsupported)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n << 1):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity.startswith("Unknown")
+
+
+def test_linear_subtraction_constant_guard(analyzer, parser):
+    """range(n - 1) -> O(n) (constant subtraction stays linear)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n - 1):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n)"
+
+
+def test_linear_len_call_arithmetic_guard(analyzer, parser):
+    """range(len(a) + 1) -> O(n) (len() call inside arithmetic stays linear)"""
+    code = """
+def run(a):
+    count = 0
+    for _ in range(len(a) + 1):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n)"
+
+
+def test_constant_multiplier_guard(analyzer, parser):
+    """range(2 * n) -> O(n) (constant multiplier stays linear)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(2 * n):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n)"
+
+
+def test_polynomial_cancellation_leaves_linear_range(analyzer, parser):
+    """range(n * n + n - n * n) -> O(n) (quadratic terms cancel, remainder is linear)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n * n + n - n * n):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n)"
+
+
+def test_polynomial_exact_cancellation_constant_range(analyzer, parser):
+    """range(n * n - n * n) -> O(1) (exact cancellation leaves a constant bound)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n * n - n * n):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(1)"
+
+
+def test_unsupported_defined_call_in_range_arithmetic(analyzer, parser):
+    """range(foo(n) + 1) -> Unknown (call growth is not proven linear)"""
+    code = """
+def foo(n):
+    return n
+
+def run(n):
+    count = 0
+    for _ in range(foo(n) + 1):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity.startswith("Unknown")
+
+
+def test_unsupported_defined_call_multiplier_range(analyzer, parser):
+    """range(foo(n) * 2) -> Unknown (call growth is not proven linear)"""
+    code = """
+def foo(n):
+    return n
+
+def run(n):
+    count = 0
+    for _ in range(foo(n) * 2):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity.startswith("Unknown")
+
+
 def test_syntax_error_handling(parser):
     invalid_code = "def broken_func(:\n    return 42"
     tree, err = parser.parse_code(invalid_code)

@@ -1197,6 +1197,49 @@ class CostComposer:
                     if isinstance(h, ast.ExceptHandler):
                         yield from CostComposer._iter_own_scope_statements(h.body)
 
+    def _module_shadowed_names(self) -> Set[str]:
+        """Returns built-in container or module-root names shadowed at module level."""
+        shadowed: Set[str] = set()
+        protected = self._BUILTIN_CONTAINER_TYPES | {"typing", "collections"}
+        for stmt in getattr(self.index, "module_statements", []):
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    if isinstance(t, ast.Name) and t.id in protected:
+                        shadowed.add(t.id)
+            elif isinstance(stmt, ast.AnnAssign):
+                if isinstance(stmt.target, ast.Name) and stmt.target.id in protected:
+                    shadowed.add(stmt.target.id)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if stmt.name in protected:
+                    shadowed.add(stmt.name)
+            elif isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    bound = alias.asname or alias.name.split(".")[0]
+                    if bound in protected and alias.name != bound:
+                        shadowed.add(bound)
+            elif isinstance(stmt, ast.ImportFrom):
+                mod = stmt.module or ""
+                for alias in stmt.names:
+                    bound = alias.asname or alias.name
+                    if bound in protected and (mod, alias.name) not in self._TYPING_QUALIFIED_CONTAINERS:
+                        shadowed.add(bound)
+        return shadowed
+
+    @staticmethod
+    def _is_none_guard_init(stmt: ast.If, var_name: str) -> bool:
+        """True for `if var is None:` guards initializing a None-defaulted parameter."""
+        return (
+            isinstance(stmt.test, ast.Compare)
+            and isinstance(stmt.test.left, ast.Name)
+            and stmt.test.left.id == var_name
+            and len(stmt.test.ops) == 1
+            and isinstance(stmt.test.ops[0], ast.Is)
+            and len(stmt.test.comparators) == 1
+            and isinstance(stmt.test.comparators[0], ast.Constant)
+            and stmt.test.comparators[0].value is None
+            and not stmt.orelse
+        )
+
     def _has_builtin_container_receiver_evidence(self, call_node: ast.Call, caller_id: str) -> bool:
         """Returns True only when the receiver's built-in container type is proven at the call site."""
         if not isinstance(call_node.func, ast.Attribute):
@@ -1204,12 +1247,12 @@ class CostComposer:
         receiver = call_node.func.value
         caller_info = self.index.functions.get(caller_id)
 
-        shadowed_names: Set[str] = set()
+        shadowed_names: Set[str] = self._module_shadowed_names()
         if caller_info and isinstance(caller_info.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             args = caller_info.node.args
             all_params = list(getattr(args, "posonlyargs", [])) + list(args.args) + list(args.kwonlyargs)
             for p in all_params:
-                if p.arg in self._BUILTIN_CONTAINER_TYPES:
+                if p.arg in (self._BUILTIN_CONTAINER_TYPES | {"typing", "collections"}):
                     shadowed_names.add(p.arg)
 
         if self._expr_is_builtin_container(receiver, shadowed_names):
@@ -1228,7 +1271,7 @@ class CostComposer:
                 proven_builtin = self._annotation_is_builtin_container(p.annotation, shadowed_names)
 
         call_pos = (getattr(call_node, "lineno", 0), getattr(call_node, "col_offset", 0))
-        for stmt in self._iter_own_scope_statements(caller_info.node.body):
+        for stmt in caller_info.node.body:
             stmt_pos = (getattr(stmt, "lineno", 0), getattr(stmt, "col_offset", 0))
             if stmt_pos >= call_pos:
                 break
@@ -1236,20 +1279,20 @@ class CostComposer:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 if stmt.name == var_name:
                     proven_builtin = False
-                if stmt.name in self._BUILTIN_CONTAINER_TYPES:
+                if stmt.name in (self._BUILTIN_CONTAINER_TYPES | {"typing", "collections"}):
                     shadowed_names.add(stmt.name)
                 continue
 
             if isinstance(stmt, ast.Assign):
                 for t in stmt.targets:
                     if isinstance(t, ast.Name):
-                        if t.id in self._BUILTIN_CONTAINER_TYPES:
+                        if t.id in (self._BUILTIN_CONTAINER_TYPES | {"typing", "collections"}):
                             shadowed_names.add(t.id)
                         if t.id == var_name:
                             proven_builtin = self._expr_is_builtin_container(stmt.value, shadowed_names)
             elif isinstance(stmt, ast.AnnAssign):
                 if isinstance(stmt.target, ast.Name):
-                    if stmt.target.id in self._BUILTIN_CONTAINER_TYPES:
+                    if stmt.target.id in (self._BUILTIN_CONTAINER_TYPES | {"typing", "collections"}):
                         shadowed_names.add(stmt.target.id)
                     if stmt.target.id == var_name:
                         proven_builtin = (
@@ -1258,10 +1301,37 @@ class CostComposer:
                         )
             elif isinstance(stmt, (ast.For, ast.AsyncFor)):
                 if isinstance(stmt.target, ast.Name):
-                    if stmt.target.id in self._BUILTIN_CONTAINER_TYPES:
+                    if stmt.target.id in (self._BUILTIN_CONTAINER_TYPES | {"typing", "collections"}):
                         shadowed_names.add(stmt.target.id)
                     if stmt.target.id == var_name:
                         proven_builtin = False
+                for sub in self._iter_own_scope_statements(stmt.body + stmt.orelse):
+                    if (getattr(sub, "lineno", 0), getattr(sub, "col_offset", 0)) >= call_pos:
+                        break
+                    if isinstance(sub, ast.Assign) and any(isinstance(t, ast.Name) and t.id == var_name for t in sub.targets):
+                        if not self._expr_is_builtin_container(sub.value, shadowed_names):
+                            proven_builtin = False
+            elif isinstance(stmt, ast.If) and self._is_none_guard_init(stmt, var_name):
+                for sub in stmt.body:
+                    if (getattr(sub, "lineno", 0), getattr(sub, "col_offset", 0)) >= call_pos:
+                        break
+                    if isinstance(sub, ast.Assign) and any(isinstance(t, ast.Name) and t.id == var_name for t in sub.targets):
+                        proven_builtin = self._expr_is_builtin_container(sub.value, shadowed_names)
+            else:
+                # Conditional/branching statements cannot establish definite evidence,
+                # but can invalidate prior evidence if they rebind var_name to a non-container.
+                for sub in self._iter_own_scope_statements([stmt]):
+                    if (getattr(sub, "lineno", 0), getattr(sub, "col_offset", 0)) >= call_pos:
+                        break
+                    if isinstance(sub, ast.Assign) and any(isinstance(t, ast.Name) and t.id == var_name for t in sub.targets):
+                        if not self._expr_is_builtin_container(sub.value, shadowed_names):
+                            proven_builtin = False
+                    elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.target.id == var_name:
+                        if not (
+                            self._annotation_is_builtin_container(sub.annotation, shadowed_names)
+                            or self._expr_is_builtin_container(sub.value, shadowed_names)
+                        ):
+                            proven_builtin = False
 
         return proven_builtin
 

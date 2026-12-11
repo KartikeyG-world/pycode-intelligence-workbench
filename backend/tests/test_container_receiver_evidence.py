@@ -128,3 +128,41 @@ def use_attr(mod):
     res_attr = analyzer.analyze(ast.parse(code_attr))
     assert res_attr.analysis_status == "PARTIAL"
     assert res_attr.time_complexity.startswith("Unknown")
+
+
+def test_conditional_assignment_does_not_establish_definite_builtin_evidence(analyzer):
+    code = """
+def use(buf, condition):
+    if condition:
+        buf = []
+    buf.append(1)
+"""
+    res = analyzer.analyze(ast.parse(code))
+    use_fa = next(fa for fa in res.function_analyses if fa["name"] == "use")
+    assert use_fa["analysis_status"] == "PARTIAL"
+    assert use_fa["time_complexity"].startswith("Unknown")
+
+
+def test_module_level_constructor_and_qualified_root_shadowing(analyzer):
+    code_list = """
+list = CustomFactory
+
+def use():
+    buf = list()
+    buf.append(1)
+"""
+    res_list = analyzer.analyze(ast.parse(code_list))
+    use_fa = next(fa for fa in res_list.function_analyses if fa["name"] == "use")
+    assert use_fa["analysis_status"] == "PARTIAL"
+    assert use_fa["time_complexity"].startswith("Unknown")
+
+    code_typing = """
+typing = CustomMod
+
+def use_typed(buf: typing.List):
+    buf.append(1)
+"""
+    res_typing = analyzer.analyze(ast.parse(code_typing))
+    typed_fa = next(fa for fa in res_typing.function_analyses if fa["name"] == "use_typed")
+    assert typed_fa["analysis_status"] == "PARTIAL"
+    assert typed_fa["time_complexity"].startswith("Unknown")

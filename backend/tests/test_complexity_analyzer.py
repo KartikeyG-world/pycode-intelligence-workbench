@@ -127,6 +127,16 @@ def maybe_progress(flag):
         if should_continue():
             flag = False
 """,
+        """
+def unrelated_halving(ready, value):
+    while ready:
+        value //= 2
+""",
+        """
+def grows_away_from_boundary(n):
+    while n > 0:
+        n *= 2
+""",
     ],
 )
 def test_unproven_while_bounds_are_unknown(analyzer, parser, code):

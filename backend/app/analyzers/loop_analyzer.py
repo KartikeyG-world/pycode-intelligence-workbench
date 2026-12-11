@@ -510,13 +510,21 @@ class LoopAnalyzer:
             complexity_class = "O(log n)"
             reasoning = f"Loop repeatedly doubles variable '{bound_symbol}', reaching boundary in O(log n) steps."
         else:
-            complexity_class = "O(n)"
-            reasoning = f"While loop condition '{cond_str}' appears to iterate proportionally to input size."
+            linear_bound = self._proven_linear_while_bound(node)
+            if linear_bound is not None:
+                complexity_class, bound_symbol, reasoning = linear_bound
+            else:
+                complexity_class = "Unknown"
+                bound_symbol = "unknown"
+                reasoning = (
+                    f"Cannot prove a finite iteration bound for while condition '{cond_str}'. "
+                    "The loop's termination or progress is not established by a recognized "
+                    "condition-variable update; its asymptotic time complexity is unknown."
+                )
             deferred = self._deferred_condition_updates(node)
             if deferred:
                 reasoning += (
-                    " " + "; ".join(deferred) + ". Interprocedural loop-bound effects are not modelled, "
-                    "so no logarithmic bound is assumed (conservative fallback)."
+                    " " + "; ".join(deferred) + ". Interprocedural loop-bound effects are not modelled."
                 )
 
         return LoopInfo(
@@ -534,6 +542,73 @@ class LoopAnalyzer:
             is_doubling=is_doubling,
             is_binary_search=is_binary_search,
             has_break=has_break,
+        )
+
+    def _proven_linear_while_bound(self, while_node: ast.While) -> Optional[Tuple[str, str, str]]:
+        """Return a linear/constant bound only for a simple, unconditional progress update.
+
+        The condition must compare one variable with an invariant bound, and the
+        loop's own top-level body must update that variable by a positive constant
+        step in the direction required by the comparison. More complex control
+        flow is deliberately left unknown.
+        """
+        test = while_node.test
+        if not isinstance(test, ast.Compare) or len(test.ops) != 1 or len(test.comparators) != 1:
+            return None
+        if not isinstance(test.left, ast.Name):
+            return None
+
+        variable = test.left.id
+        bound = test.comparators[0]
+        if any(isinstance(n, ast.Name) and n.id == variable for n in ast.walk(bound)):
+            return None
+
+        op = test.ops[0]
+        if isinstance(op, (ast.Lt, ast.LtE)):
+            required_direction = "increase"
+        elif isinstance(op, (ast.Gt, ast.GtE)):
+            required_direction = "decrease"
+        else:
+            return None
+
+        updates = []
+        for statement in while_node.body:
+            if isinstance(statement, ast.AugAssign) and isinstance(statement.target, ast.Name) and statement.target.id == variable:
+                step = self._int_literal(statement.value)
+                if step is not None and step > 0 and isinstance(statement.op, (ast.Add, ast.Sub)):
+                    direction = "increase" if isinstance(statement.op, ast.Add) else "decrease"
+                    updates.append(direction == required_direction)
+            elif isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+                target = statement.targets[0]
+                value = statement.value
+                if isinstance(target, ast.Name) and target.id == variable and isinstance(value, ast.BinOp):
+                    if isinstance(value.left, ast.Name) and value.left.id == variable:
+                        step = self._int_literal(value.right)
+                        if step is not None and step > 0 and isinstance(value.op, (ast.Add, ast.Sub)):
+                            direction = "increase" if isinstance(value.op, ast.Add) else "decrease"
+                            updates.append(direction == required_direction)
+
+        # Exactly one write to the condition variable is required, and it must
+        # be the recognized update directly in the loop body (not conditional
+        # or delegated to a nested callable).
+        stores = [
+            n for n in iter_scope_nodes(while_node.body)
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id == variable
+        ]
+        if len(stores) != 1 or len(updates) != 1 or not updates[0]:
+            return None
+
+        symbol = self._extract_symbol(bound)
+        if symbol == "constant":
+            return (
+                "O(1)",
+                "constant",
+                f"Condition variable '{variable}' moves monotonically toward a fixed bound, so the loop has a constant iteration bound.",
+            )
+        return (
+            "O(n)",
+            symbol,
+            f"Condition variable '{variable}' advances by a constant step toward invariant bound '{ast.unparse(bound)}', establishing a linear iteration bound in {symbol}.",
         )
 
     def _inspect_while_body(self, while_node: ast.While) -> Tuple[bool, bool, bool, Optional[str]]:

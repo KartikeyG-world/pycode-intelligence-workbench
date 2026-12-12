@@ -814,3 +814,220 @@ def fn(x: int, /, *args: str, k: float, **kwargs: bool) -> None:
         "k": "float",
         "kwargs": "bool",
     }
+
+
+def test_property_getter_uses_receiver_context_and_marks_ambiguous(analyzer, parser):
+    """Property getter resolution narrows candidates using receiver type annotations
+    and marks untyped multi-class property reads as ambiguous (issue #118).
+    """
+    code = """
+class Expensive:
+    @property
+    def value(self):
+        total = 0
+        for item in self.items:
+            total += item
+        return total
+
+class Cheap:
+    @property
+    def value(self):
+        return 1
+
+def read_cheap(obj: Cheap):
+    return obj.value
+
+def read_unknown(obj):
+    return obj.value
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["read_cheap"]["time_complexity"] == "O(1)"
+
+    index, graph = _build_index_and_graph(code)
+    cheap_fn = _function_info(index, "read_cheap")
+    assert len(cheap_fn.call_sites) == 1
+    assert cheap_fn.call_sites[0].is_resolved is True
+    assert "Cheap" in cheap_fn.call_sites[0].callee_id
+
+    unknown_fn = _function_info(index, "read_unknown")
+    assert len(unknown_fn.call_sites) == 1
+    assert unknown_fn.call_sites[0].is_resolved is False
+    assert unknown_fn.call_sites[0].unresolved_reason == "ambiguous_property:value"
+
+
+def test_property_getter_inheritance_self_assignment_and_unresolved(analyzer, parser):
+    """Property getter resolution walks class inheritance, tracks self and local
+    receiver assignments, and records unresolved call sites when a known receiver
+    has no matching property (issue #118).
+    """
+    code = """
+class Base:
+    @property
+    def value(self):
+        return 100
+
+class Child(Base):
+    def get_self_value(self):
+        return self.value
+
+class Other:
+    pass
+
+def read_inherited(obj: Child):
+    return obj.value
+
+def read_assigned():
+    local_child = Child()
+    return local_child.value
+
+def read_annotated_assign(raw):
+    local_child: Child = raw
+    return local_child.value
+
+def read_other(obj: Other):
+    return obj.value
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["read_inherited"]["time_complexity"] == "O(1)"
+    assert fa["read_annotated_assign"]["time_complexity"] == "O(1)"
+
+    index, _graph = _build_index_and_graph(code)
+
+    inherited_fn = _function_info(index, "read_inherited")
+    assert len(inherited_fn.call_sites) == 1
+    assert inherited_fn.call_sites[0].is_resolved is True
+    assert "Base.value" in inherited_fn.call_sites[0].callee_id
+
+    self_fn = _function_info(index, "get_self_value")
+    assert len(self_fn.call_sites) == 1
+    assert self_fn.call_sites[0].is_resolved is True
+    assert "Base.value" in self_fn.call_sites[0].callee_id
+
+    assigned_fn = _function_info(index, "read_assigned")
+    assert any(
+        cs.is_resolved and cs.callee_id and "Base.value" in cs.callee_id
+        for cs in assigned_fn.call_sites
+    )
+
+    other_fn = _function_info(index, "read_other")
+    assert len(other_fn.call_sites) == 1
+    assert other_fn.call_sites[0].is_resolved is False
+    assert other_fn.call_sites[0].unresolved_reason == "unresolved_property:Other.value"
+
+
+def test_branched_conflicting_receiver_types_do_not_pick_single_property():
+    """Control-flow branch joins with conflicting receiver types must stay ambiguous/unresolved."""
+    code = """
+class Cheap:
+    @property
+    def value(self):
+        return 1
+
+class Expensive:
+    @property
+    def value(self):
+        return sum(range(100))
+
+def read_value(flag):
+    if flag:
+        obj = Cheap()
+    else:
+        obj = Expensive()
+
+    return obj.value
+"""
+    index, _graph = _build_index_and_graph(code)
+    read_fn = _function_info(index, "read_value")
+
+    prop_sites = [cs for cs in read_fn.call_sites if cs.callee_name == "value"]
+    assert len(prop_sites) == 1
+    assert prop_sites[0].is_resolved is False
+    assert prop_sites[0].callee_id is None
+    assert prop_sites[0].unresolved_reason == "ambiguous_property:Cheap|Expensive.value"
+    assert not any(
+        cs.is_resolved and cs.callee_id and ("Cheap.value" in cs.callee_id or "Expensive.value" in cs.callee_id)
+        for cs in read_fn.call_sites
+    )
+
+
+def test_branched_compatible_subclass_receivers_resolve_shared_inherited_property():
+    """Branch join across subclasses sharing an inherited property resolves safely to Base.value."""
+    code = """
+class Base:
+    @property
+    def value(self):
+        return 42
+
+class ChildA(Base):
+    pass
+
+class ChildB(Base):
+    pass
+
+def read_shared(flag):
+    if flag:
+        obj = ChildA()
+    else:
+        obj = ChildB()
+    return obj.value
+"""
+    index, _graph = _build_index_and_graph(code)
+    read_fn = _function_info(index, "read_shared")
+    prop_sites = [cs for cs in read_fn.call_sites if cs.callee_name == "value"]
+    assert len(prop_sites) == 1
+    assert prop_sites[0].is_resolved is True
+    assert prop_sites[0].callee_id is not None
+    assert "Base.value" in prop_sites[0].callee_id
+
+
+def test_loop_with_and_except_target_rebinding_invalidates_stale_receiver_type():
+    """Rebinding via for/async for, with, or except targets must invalidate prior receiver types."""
+    code = """
+class Cheap:
+    @property
+    def value(self):
+        return 1
+
+class Expensive:
+    @property
+    def value(self):
+        return sum(range(100))
+
+def read_after_for(objects):
+    obj = Cheap()
+    for obj in objects:
+        pass
+    return obj.value
+
+def read_after_with(ctx):
+    obj = Cheap()
+    with ctx() as obj:
+        return obj.value
+
+def read_in_except():
+    obj = Cheap()
+    try:
+        risky()
+    except Exception as obj:
+        return obj.value
+"""
+    index, _graph = _build_index_and_graph(code)
+    for fn_name in ("read_after_for", "read_after_with", "read_in_except"):
+        fn = _function_info(index, fn_name)
+        prop_sites = [cs for cs in fn.call_sites if cs.callee_name == "value"]
+        assert len(prop_sites) == 1
+        assert prop_sites[0].is_resolved is False
+        assert prop_sites[0].callee_id is None
+        assert not any(
+            cs.is_resolved and cs.callee_id and "Cheap.value" in cs.callee_id
+            for cs in fn.call_sites
+        )
+
+
+

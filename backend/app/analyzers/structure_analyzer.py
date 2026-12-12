@@ -228,13 +228,23 @@ class StructureAnalyzer:
                     exception_name = (
                         ast.unparse(handler.type)
                         if handler.type and hasattr(ast, "unparse")
-                        else "Exception"
+                        else None
+                    )
+                    handler_label = (
+                        f"{handler_prefix} {exception_name}"
+                        if exception_name
+                        else f"{handler_prefix}:"
+                    )
+                    handler_details = (
+                        f"{handler_prefix} handler: {exception_name}"
+                        if exception_name
+                        else f"{handler_prefix} handler"
                     )
                     handler_id = self._create_node(
-                        label=f"{handler_prefix} {exception_name}",
+                        label=handler_label,
                         node_type="handler",
                         line=handler.lineno,
-                        details=f"{handler_prefix} handler: {exception_name}"
+                        details=handler_details
                     )
                     self._create_edge(cur_id, handler_id, label=handler_prefix)
 

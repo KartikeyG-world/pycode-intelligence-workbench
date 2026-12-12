@@ -574,7 +574,23 @@ def process(value):
     assert any(n.node_type == "exception" and n.label == "try" for n in hierarchy.nodes)
     assert any(n.node_type == "handler" and "except ValueError" in n.label for n in hierarchy.nodes)
     assert any(e.label == "except" for e in hierarchy.edges)
+def test_structure_analyzer_bare_except():
+    """Bare except handlers should preserve the source construct."""
+    code = """
+def process():
+    try:
+        operation()
+    except:
+        recover()
+"""
+    tree = ast.parse(code)
+    struct_analyzer = StructureAnalyzer()
+    stats, hierarchy = struct_analyzer.analyze(tree)
 
+    assert any(
+        n.node_type == "handler" and n.label == "except:"
+        for n in hierarchy.nodes
+    )
 def test_structure_analyzer_try_star_except():
     """StructureAnalyzer distinguishes except* handlers."""
     code = """

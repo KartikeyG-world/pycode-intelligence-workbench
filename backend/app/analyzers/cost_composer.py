@@ -1703,8 +1703,14 @@ class CostComposer:
                 return callee_cost.time_complexity, True, f"Resolved to user function '{site.callee_name}'"
             return ComplexityClass.constant(), True, f"Self or mutual recursive call to '{site.callee_name}'"
 
-        # Check known built-in functions
-        if site.callee_name in BUILTIN_OPERATIONS or site.callee_name in BUILTIN_COST_MODEL:
+        is_super_call = bool(
+            site.call_node and self.index.is_canonical_builtin_super_call(site.caller_id, site.call_node)
+        )
+
+        # Check known built-in functions (never treat unresolved super().method() as a built-in function)
+        if not is_super_call and (
+            site.callee_name in BUILTIN_OPERATIONS or site.callee_name in BUILTIN_COST_MODEL
+        ):
             return self._resolve_builtin_function_cost(site)
 
         # Check known standard container methods only when receiver is not a custom/non-container type

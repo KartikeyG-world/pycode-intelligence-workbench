@@ -4,12 +4,17 @@ from sqlalchemy.orm import Session
 
 from app.analyzers.ast_parser import SafeASTParser
 from app.analyzers.complexity_analyzer import ComplexityAnalyzer
+from app.analyzers.project_analyzer import ProjectAnalyzer
 from app.schemas.analysis import (
     AnalyzeRequest,
     AnalyzeResponse,
     CodeStatistics,
     CodeStructureData,
     TheoreticalGraphData,
+)
+from app.schemas.project_analysis import (
+    ProjectAnalyzeRequest,
+    ProjectAnalyzeResponse,
 )
 from app.models.models import CodeSubmission, AnalysisResult
 
@@ -20,6 +25,13 @@ class AnalysisService:
     def __init__(self):
         self.parser = SafeASTParser()
         self.analyzer = ComplexityAnalyzer()
+        self.project_analyzer = ProjectAnalyzer(
+            parser=self.parser,
+            complexity_analyzer=self.analyzer,
+        )
+
+    def analyze_project(self, request: ProjectAnalyzeRequest) -> ProjectAnalyzeResponse:
+        return self.project_analyzer.analyze(request.project_id, request.files)
 
     def analyze_code(
         self, request: AnalyzeRequest, db: Optional[Session] = None

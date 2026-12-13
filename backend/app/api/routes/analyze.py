@@ -5,6 +5,12 @@ from sqlalchemy.orm import Session
 
 from app.db.database import get_db
 from app.schemas.analysis import AnalyzeRequest, AnalyzeResponse
+from app.schemas.project_analysis import (
+    ProjectAnalyzeRequest,
+    ProjectAnalyzeResponse,
+    ProjectValidationError,
+    validate_project_request_data,
+)
 from app.services.analysis_service import AnalysisService
 
 router = APIRouter(prefix="/analyze", tags=["Analysis"])
@@ -31,4 +37,26 @@ def analyze_code(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="An unexpected internal error occurred during static analysis."
+        )
+
+
+@router.post(
+    "/project",
+    response_model=ProjectAnalyzeResponse,
+    summary="Analyze related Python modules statically as one project",
+)
+def analyze_project(payload: ProjectAnalyzeRequest):
+    try:
+        validate_project_request_data(payload.project_id, payload.files)
+        return analysis_service.analyze_project(payload)
+    except ProjectValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+    except Exception:
+        logger.exception("Unexpected internal error during static project analysis")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="An unexpected internal error occurred during static project analysis.",
         )

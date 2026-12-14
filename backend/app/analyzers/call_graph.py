@@ -1,4 +1,5 @@
 import ast
+from collections import deque
 from typing import Dict, Any, Iterator, List, Optional, Set, Tuple
 from app.analyzers.function_index import (
     FunctionIndex,
@@ -317,6 +318,10 @@ class CallGraph:
                             self.outer.adj_list.setdefault(caller_id, set()).add(fid)
                             self.outer.reverse_adj_list.setdefault(fid, set()).add(caller_id)
                             self.outer.index.functions[caller_id].call_sites.append(site)
+                if not is_call_func and self.outer.index.is_canonical_builtin_super_receiver(caller_id, node.value):
+                    # Canonical `super()` has no arguments; skipping generic_visit avoids
+                    # emitting a spurious `unresolved_external:super` site on `super().prop`.
+                    return
                 self.generic_visit(node)
 
             def visit_Call(self, node: ast.Call):
@@ -387,16 +392,24 @@ class CallGraph:
                     if isinstance(direct_p, (ast.For, ast.AsyncFor)) and direct_p.iter is node:
                         is_consumed = True
                     elif isinstance(direct_p, ast.Call) and isinstance(direct_p.func, ast.Name):
-                        if direct_p.func.id in ("list", "set", "tuple", "sum", "iter", "next", "sorted", "enumerate", "zip"):
+                        if direct_p.func.id in ("list", "set", "tuple", "sum", "iter", "next", "anext", "sorted", "enumerate", "zip"):
                             is_consumed = True
-                for p in parent_stack[:-1]:
-                    if isinstance(p, ast.comprehension) and p.iter is node:
-                        is_consumed = True
+                    elif isinstance(direct_p, (ast.ListComp, ast.SetComp, ast.DictComp)):
+                        # ast.comprehension nodes are never pushed onto parent_stack
+                        # (_visit_comprehension_construct visits gen.iter directly), so
+                        # the owning comprehension expression is the direct parent.
+                        # List/set/dict comprehensions (sync or async) drain their
+                        # iterables eagerly. A generator expression is lazy and does
+                        # not advance its iterable, so it is deliberately excluded.
+                        if any(gen.iter is node for gen in direct_p.generators):
+                            is_consumed = True
 
+                is_super_call = self.outer.index.is_canonical_builtin_super_call(caller_id, node)
                 is_builtin = bool(
                     (unresolved_reason and unresolved_reason.startswith("builtin:"))
                     or (
-                        unresolved_reason
+                        not is_super_call
+                        and unresolved_reason
                         and unresolved_reason.startswith("dynamic_dispatch:")
                         and callee_name in BUILTIN_CONTAINER_METHODS
                     )
@@ -452,7 +465,15 @@ class CallGraph:
                         self.outer.unresolved_calls.append(site)
                     self.outer.index.functions[caller_id].call_sites.append(site)
 
-                self.generic_visit(node)
+                if is_super_call:
+                    # Visit call arguments only so the inner `super()` expression
+                    # does not create a spurious unresolved_external:super site.
+                    for arg in node.args:
+                        self.visit(arg)
+                    for kw in node.keywords:
+                        self.visit(kw)
+                else:
+                    self.generic_visit(node)
 
         visitor = ScopeCallVisitor(self)
         for stmt in statements:
@@ -553,7 +574,7 @@ class CallGraph:
             index_counter += 1
             stack.append(v)
             on_stack.add(v)
-            return v, iter(self.adj_list.get(v, set()))
+            return v, iter(sorted(self.adj_list.get(v, set())))
 
         for root in vertices:
             if root in indices:
@@ -586,6 +607,7 @@ class CallGraph:
                         scc.append(w)
                         if w == v:
                             break
+                    scc.sort()
                     scc_list.append(scc)
                 if work:
                     parent = work[-1][0]
@@ -626,15 +648,14 @@ class CallGraph:
 
     def get_reachable_from(self, root_id: str) -> Set[str]:
         """Returns the set of all function IDs reachable from root_id in the call graph."""
-        visited: Set[str] = set()
-        queue = [root_id]
+        visited: Set[str] = {root_id}
+        queue = deque([root_id])
         while queue:
-            curr = queue.pop(0)
-            if curr not in visited:
-                visited.add(curr)
-                for callee in self.adj_list.get(curr, set()):
-                    if callee not in visited:
-                        queue.append(callee)
+            curr = queue.popleft()
+            for callee in self.adj_list.get(curr, set()):
+                if callee not in visited:
+                    visited.add(callee)
+                    queue.append(callee)
         return visited
 
     def get_root_functions(self) -> List[str]:

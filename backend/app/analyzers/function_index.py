@@ -5,6 +5,8 @@ from typing import Dict, Any, Iterator, List, Optional, Set, Tuple
 
 # ``except*`` (ast.TryStar) only exists on Python 3.11+.
 _TRY_NODES: Tuple[type, ...] = (ast.Try,) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ())
+# ``type X = ...`` (ast.TypeAlias, PEP 695) only exists on Python 3.12+.
+_TYPE_ALIAS_NODES: Tuple[type, ...] = (ast.TypeAlias,) if hasattr(ast, "TypeAlias") else ()
 
 
 def iter_compound_suites(stmt: ast.stmt) -> Iterator[List[ast.stmt]]:
@@ -209,6 +211,138 @@ def iter_execution_nodes(
             queue.extend((child, kind) for child in ast.iter_child_nodes(node))
 
 
+def iter_binding_nodes(
+    statements: List[ast.stmt], *, eager_annotations: bool = True
+) -> Iterator[ast.AST]:
+    """Walks ``statements`` yielding every node that can bind a name in this scope.
+
+    Like ``iter_scope_nodes`` the walk stays inside a single lexical scope, but
+    the parts of a nested ``def``/``class``/``lambda`` that are evaluated where
+    the definition is written are still walked - decorators, default values
+    and, when annotations are eager (PEP 563/649), parameter and return
+    annotations - because an assignment expression there binds in *this* scope.
+    The nested body is skipped: it owns its own scope.
+
+    Comprehensions need no special case. Their iteration targets belong to the
+    comprehension's own scope and are not binding statements, so ``bound_names``
+    never extracts them, while an assignment expression inside a comprehension
+    binds in the containing scope (PEP 572) and is reached by the plain descent.
+    """
+    stack: List[ast.AST] = list(reversed(statements))
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            children: List[ast.AST] = list(node.decorator_list) + list(node.args.defaults)
+            children += [d for d in node.args.kw_defaults if d is not None]
+            if eager_annotations:
+                children += _function_annotations(node)
+        elif isinstance(node, ast.ClassDef):
+            children = list(node.decorator_list) + list(node.bases)
+            children += [kw.value for kw in node.keywords]
+        elif isinstance(node, ast.Lambda):
+            # Only the defaults run where the lambda is written; the body, and
+            # any binding it contains, belongs to the lambda's own scope.
+            children = list(node.args.defaults)
+            children += [d for d in node.args.kw_defaults if d is not None]
+        else:
+            children = list(ast.iter_child_nodes(node))
+        stack.extend(reversed(children))
+
+
+def _iter_target_names(target: ast.AST) -> Iterator[str]:
+    """Names bound by an assignment-style target expression.
+
+    ``Tuple``/``List`` targets destructure recursively, nested as deeply as
+    written, and a ``*rest`` target binds the starred name. ``obj.attr`` and
+    ``obj[key]`` targets mutate an object that already exists instead of
+    binding a name in this scope, so they bind nothing.
+    """
+    if isinstance(target, ast.Name):
+        yield target.id
+    elif isinstance(target, ast.Starred):
+        yield from _iter_target_names(target.value)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for element in target.elts:
+            yield from _iter_target_names(element)
+
+
+def _iter_alias_names(node: ast.AST, alias: ast.alias) -> Iterator[str]:
+    """The name an ``import`` alias binds in the importing scope.
+
+    ``import a.b.c`` binds only the top-level package name ``a``, because the
+    dotted path is reached through attributes of that one name. ``import
+    a.b as x`` and every ``from`` form bind the alias, or the imported name
+    when no alias is given.
+
+    ``from m import *`` binds names that are known only at run time, so no
+    lexical name is extracted for it - inventing one would be a guess. The
+    uncertainty it creates is modelled separately, against the global
+    functions it may replace; see
+    ``FunctionIndex._collect_wildcard_import_effects``.
+    """
+    if alias.asname:
+        yield alias.asname
+    elif alias.name == "*":
+        return
+    elif isinstance(node, ast.ImportFrom):
+        yield alias.name
+    else:
+        yield alias.name.split(".", 1)[0]
+
+
+def bound_names(node: ast.AST) -> List[str]:
+    """Names that ``node`` binds in the scope containing it.
+
+    Covers the binding constructs of the language reference: assignment
+    (plain, annotated, augmented and destructuring), ``for``/``async for``
+    targets, ``with``/``async with`` targets, ``except``/``except*`` handler
+    names, assignment expressions, ``match`` captures (``case name``,
+    ``*rest`` and ``**rest``), ``import`` aliases, and ``del``, which also
+    classifies a name as local to its scope.
+
+    ``def``/``class`` names are deliberately excluded. FunctionIndex already
+    tracks those as callables, and recording them as shadowing bindings would
+    hide legitimate nested-function and recursive call resolution.
+
+    The result describes function-scope semantics. One construct is scope
+    dependent: an annotation with no value (``x: int``) makes x local inside a
+    function (PEP 526) but binds nothing at module or class scope, where it
+    only records an entry in ``__annotations__``; callers at those scopes
+    filter it out.
+    """
+    if isinstance(node, (ast.Assign, ast.Delete)):
+        return [name for target in node.targets for name in _iter_target_names(target)]
+    if isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+        return list(_iter_target_names(node.target))
+    if isinstance(node, (ast.For, ast.AsyncFor)):
+        return list(_iter_target_names(node.target))
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+        return [
+            name
+            for item in node.items
+            if item.optional_vars is not None
+            for name in _iter_target_names(item.optional_vars)
+        ]
+    if isinstance(node, ast.ExceptHandler):
+        # ``except E as name`` unbinds the name when the handler ends, but the
+        # name stays a local of the enclosing scope for the whole scope.
+        return [node.name] if node.name else []
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        return [name for alias in node.names for name in _iter_alias_names(node, alias)]
+    if isinstance(node, (ast.MatchAs, ast.MatchStar)):
+        # The ``_`` wildcard is a MatchAs with no name and captures nothing.
+        return [node.name] if node.name else []
+    if isinstance(node, ast.MatchMapping):
+        return [node.rest] if node.rest else []
+    if _TYPE_ALIAS_NODES and isinstance(node, _TYPE_ALIAS_NODES):
+        # ``type X = ...`` binds X where it is written; its value and type
+        # parameters live in their own lazily evaluated scopes, and an
+        # assignment expression is a syntax error inside them.
+        return list(_iter_target_names(node.name))
+    return []
+
+
 def _extract_parameters(args: ast.arguments) -> Dict[str, Any]:
     """Extract all five parameter categories from an ast.arguments node.
 
@@ -328,8 +462,15 @@ class FunctionInfo:
         # True when the definition sits inside an if/loop/with/try/match suite,
         # so whether (and which) binding exists depends on control flow.
         self.is_conditional = is_conditional
+        # Names lexically local to this scope (``global``/``nonlocal`` names
+        # are not local: those declarations select a different namespace).
         self.local_variables: Set[str] = set()
+        # Names that provably do not denote the module-level function of the
+        # same name here, so a call through them cannot be resolved to it.
+        # A superset of the local names: it also covers ``nonlocal`` names and
+        # globals this scope rebinds (see _record_scope_bindings).
         self.shadowed_names: Set[str] = set()
+        self.has_wildcard_import: bool = False
         self.is_recursive: bool = False
         self.call_sites: List[Any] = []
 
@@ -356,12 +497,46 @@ class FunctionInfo:
         }
 
 
+class ClassInfo:
+    """Represents a statically indexed Python class definition."""
+
+    def __init__(
+        self,
+        class_id: str,
+        name: str,
+        qualified_name: str,
+        node: ast.ClassDef,
+        lineno: int,
+        parent_scope_id: Optional[str] = None,
+        is_conditional: bool = False,
+        decorators: Optional[List[str]] = None,
+        has_unknown_decorator: bool = False,
+    ):
+        self.class_id = class_id
+        self.name = name
+        self.qualified_name = qualified_name
+        self.node = node
+        self.lineno = lineno
+        self.parent_scope_id = parent_scope_id
+        self.is_conditional = is_conditional
+        self.decorators = decorators or []
+        self.has_unknown_decorator = has_unknown_decorator
+        self.rebound_attributes: Set[str] = set()
+        self.has_wildcard_import: bool = False
+
+
 class FunctionIndex:
     """Indexes functions, classes, and scopes from a Python AST and resolves call targets."""
 
     def __init__(self):
         self.functions: Dict[str, FunctionInfo] = {}
         self.name_to_funcs: Dict[str, List[FunctionInfo]] = {}
+        self.classes: Dict[str, ClassInfo] = {}
+        self.name_to_classes: Dict[str, List[ClassInfo]] = {}
+        self.class_methods: Dict[Tuple[str, str], List[FunctionInfo]] = {}
+        self._module_rebound_names: Set[str] = set()
+        self._has_module_wildcard_import: bool = False
+        self._mi_affected_classes: Set[str] = set()
         self.module_statements: List[ast.stmt] = []
         self.has_executable_module_code: bool = False
         self.module_func: Optional[FunctionInfo] = None
@@ -373,6 +548,19 @@ class FunctionIndex:
         self.name_origins: Dict[str, Set[str]] = {}
         # Class short name -> __init_subclass__ hooks defined on that class.
         self.init_subclass_hooks: Dict[str, List[FunctionInfo]] = {}
+        # ``(line, column)`` of each module-level ``from ... import *``, in
+        # execution order. The column matters because ``;`` puts several
+        # statements on one line.
+        self.wildcard_import_positions: List[Tuple[int, int]] = []
+        # Line spans of module-level loops containing one of those imports: a
+        # call written above the import still reaches it again on a later
+        # iteration, so its source position alone cannot clear it.
+        self.wildcard_reentrant_ranges: List[Tuple[int, int]] = []
+        # Indexed global function name -> the first line from which a
+        # module-level ``from ... import *`` may have replaced that binding,
+        # for the names still uncertain once the module has finished running.
+        # An entry means a rebinding is *possible*, never that one happened.
+        self.wildcard_uncertain_globals: Dict[str, int] = {}
         # Qualified origins the source rebinds through attribute assignment,
         # deletion or setattr() (e.g. ``dataclasses.dataclass = custom``).
         # The origin and everything under it is no longer trusted.
@@ -391,6 +579,7 @@ class FunctionIndex:
         self.eager_annotations = annotations_evaluated_eagerly(tree)
         self.name_origins = self._collect_name_origins(tree)
         self.reassigned_origins = self._collect_reassigned_origins(tree)
+        self._has_module_wildcard_import = self._has_wildcard_import_in_scope(tree.body)
 
         # 1. Create top-level module pseudo-function
         module_id = "<module>"
@@ -405,6 +594,7 @@ class FunctionIndex:
             parent_scope_id=None,
             scope_type="module",
         )
+        self.module_func.has_wildcard_import = self._has_module_wildcard_import
         self.functions[module_id] = self.module_func
 
         # 2. Extract module-level executable statements (excluding defs)
@@ -453,14 +643,25 @@ class FunctionIndex:
             parent_scope_type="module"
         )
 
-        # 4. Map short names to function infos for scope lookups
+        # 4. Map short names to function infos and class methods for scope lookups
         for func_info in self.functions.values():
             if func_info.func_id == "<module>":
                 continue
             self.name_to_funcs.setdefault(func_info.name, []).append(func_info)
+            if func_info.parent_scope_id and func_info.parent_scope_id.startswith("class:"):
+                self.class_methods.setdefault(
+                    (func_info.parent_scope_id, func_info.name), []
+                ).append(func_info)
 
-        # 5. Detect local variables and shadowed function names
+        # 4b. A module-level wildcard import can replace an indexed global
+        #     function with an object that is unknown statically.
+        self._collect_wildcard_import_effects(tree)
+
+        # 5. Detect local variables, shadowed function names, and class-body rebindings
         self._detect_locals_and_shadowing()
+        self._collect_class_rebound_attributes()
+        self._module_rebound_names = self._collect_module_rebound_names()
+        self._mi_affected_classes = self._classes_with_multiple_inheritance_ancestors()
 
         for func in self.functions.values():
             parent = func.parent_scope_id or ""
@@ -492,6 +693,8 @@ class FunctionIndex:
             elif isinstance(node, ast.ImportFrom):
                 module = node.module if node.level == 0 and node.module else _SOURCE_BINDING
                 for alias in node.names:
+                    if alias.name == "*":
+                        continue
                     origin = f"{module}.{alias.name}" if module != _SOURCE_BINDING else _SOURCE_BINDING
                     bind(alias.asname or alias.name, origin)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -504,7 +707,95 @@ class FunctionIndex:
                 bind(node.name, _SOURCE_BINDING)
             elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
                 bind(node.name, _SOURCE_BINDING)
+            elif hasattr(ast, "MatchMapping") and isinstance(node, ast.MatchMapping) and node.rest:
+                bind(node.rest, _SOURCE_BINDING)
         return origins
+
+    def _module_definition_lines(self, name: str) -> List[int]:
+        """Lines of the unconditional module-level definitions binding ``name``.
+
+        A definition inside an ``if``/``try``/loop suite is excluded: whether
+        it runs at all depends on control flow, so it cannot be relied on to
+        establish the module binding.
+        """
+        return [
+            func.lineno
+            for func in self.name_to_funcs.get(name, [])
+            if func.parent_scope_id == "<module>" and not func.is_conditional
+        ]
+
+    def _collect_wildcard_import_effects(self, tree: ast.Module) -> None:
+        """Records what module-level ``from ... import *`` statements put at risk.
+
+        A wildcard import binds whatever names the imported module exports,
+        which static analysis cannot know without importing it. Rather than
+        invent those names, three facts are recorded:
+
+        ``wildcard_import_positions``
+            the ``(line, column)`` where each import executes, in order.
+        ``wildcard_reentrant_ranges``
+            the line spans of module-level loops that contain one. A call
+            written above the import inside such a loop reaches it again on a
+            later iteration, so its position cannot clear it.
+        ``wildcard_uncertain_globals``
+            the indexed global functions still uncertain once the module has
+            finished executing, each mapped to the first line from which its
+            binding stopped being certain. An unconditional top-level ``def``
+            re-establishes certainty, because the module rebinds the name
+            itself when execution reaches it.
+
+        Methods and nested functions are left out. They are bound in a class
+        or function namespace, which a module-level wildcard import cannot
+        reach.
+
+        A wildcard import is just the binding node whose bound names cannot be
+        read, so the imports are found with the same ``iter_binding_nodes``
+        traversal the rest of the binding analysis uses: it stays inside the
+        module scope, covering the compound suites that run there and skipping
+        the ``def`` and ``class`` bodies - and Python allows ``import *`` at
+        module level only.
+        """
+        positions: List[Tuple[int, int]] = []
+        loops: List[ast.stmt] = []
+        for node in iter_binding_nodes(
+            tree.body, eager_annotations=self.eager_annotations
+        ):
+            if isinstance(node, ast.ImportFrom) and any(
+                alias.name == "*" for alias in node.names
+            ):
+                positions.append((node.lineno, node.col_offset))
+            elif isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+                loops.append(node)
+
+        self.wildcard_import_positions = sorted(positions)
+        if not self.wildcard_import_positions:
+            return
+
+        # A statement's line span is contiguous and ``import *`` is illegal
+        # inside a nested scope, so a module-level wildcard import whose line
+        # falls in a loop's span is inside that loop. The span covers a
+        # ``for ... else`` suite too, which only makes the answer safer.
+        for loop in loops:
+            end = getattr(loop, "end_lineno", None) or loop.lineno
+            if any(
+                loop.lineno <= line <= end
+                for line, _ in self.wildcard_import_positions
+            ):
+                self.wildcard_reentrant_ranges.append((loop.lineno, end))
+
+        for name, funcs in self.name_to_funcs.items():
+            if not any(func.parent_scope_id == "<module>" for func in funcs):
+                continue
+            # Line 0 stands for "no unconditional definition at all", so every
+            # wildcard import counts as later than it.
+            certain_from = max(self._module_definition_lines(name), default=0)
+            exposed = [
+                line
+                for line, _ in self.wildcard_import_positions
+                if line > certain_from
+            ]
+            if exposed:
+                self.wildcard_uncertain_globals[name] = exposed[0]
 
     def _collect_reassigned_origins(self, tree: ast.AST) -> Set[str]:
         """Origins rebound by the source through a module attribute.
@@ -559,10 +850,20 @@ class FunctionIndex:
         when the source reassigns that origin (or an enclosing module
         attribute), e.g. ``dataclasses.dataclass = custom``.
         """
+        if self._has_module_wildcard_import:
+            return None
         origin = self._resolve_raw(expr)
         if origin is None or self._is_reassigned(origin):
             return None
         return origin
+
+    def _inspect_decorators(
+        self, decorator_list: List[ast.expr], trusted: frozenset
+    ) -> Tuple[List[str], bool]:
+        """Returns decorator names and whether any decorator is outside ``trusted``."""
+        names = [name for dec in decorator_list if (name := _decorator_name(dec))]
+        has_unknown = any(not self.is_trusted_decorator(dec, trusted) for dec in decorator_list)
+        return names, has_unknown
 
     def is_trusted_decorator(self, dec: ast.AST, trusted: frozenset) -> bool:
         target = dec.func if isinstance(dec, ast.Call) else dec
@@ -712,20 +1013,8 @@ class FunctionIndex:
                     else:
                         func_type = "function"
 
-                decorators: List[str] = []
-                for dec in stmt.decorator_list:
-                    if isinstance(dec, ast.Name):
-                        decorators.append(dec.id)
-                    elif isinstance(dec, ast.Attribute):
-                        decorators.append(dec.attr)
-                    elif isinstance(dec, ast.Call):
-                        if isinstance(dec.func, ast.Name):
-                            decorators.append(dec.func.id)
-                        elif isinstance(dec.func, ast.Attribute):
-                            decorators.append(dec.func.attr)
-
-                has_unknown_dec = any(
-                    not self.is_trusted_decorator(dec, TRUSTED_FUNCTION_DECORATORS) for dec in stmt.decorator_list
+                decorators, has_unknown_dec = self._inspect_decorators(
+                    stmt.decorator_list, TRUSTED_FUNCTION_DECORATORS
                 )
 
                 if parent_scope_type == "class":
@@ -783,6 +1072,22 @@ class FunctionIndex:
                 class_name = stmt.name
                 class_qualname = f"{parent_qualname}.{class_name}" if parent_qualname else class_name
                 class_id = f"class:{class_qualname}@{stmt.lineno}"
+                class_decorators, class_has_unknown_dec = self._inspect_decorators(
+                    stmt.decorator_list, TRUSTED_CLASS_DECORATORS
+                )
+                class_info = ClassInfo(
+                    class_id=class_id,
+                    name=class_name,
+                    qualified_name=class_qualname,
+                    node=stmt,
+                    lineno=stmt.lineno,
+                    parent_scope_id=parent_id,
+                    is_conditional=conditional,
+                    decorators=class_decorators,
+                    has_unknown_decorator=class_has_unknown_dec,
+                )
+                self.classes[class_id] = class_info
+                self.name_to_classes.setdefault(class_name, []).append(class_info)
                 # Recurse for methods inside class
                 self._index_scope(
                     body=stmt.body,
@@ -805,17 +1110,15 @@ class FunctionIndex:
                     )
 
     def _detect_locals_and_shadowing(self):
-        """Walks each function body to discover local variable assignments and detect name shadowing."""
+        """Walks each scope to discover its local bindings and detect name shadowing."""
         known_function_names = set(self.name_to_funcs.keys())
 
         for func_info in self.functions.values():
             if func_info.func_id == "<module>":
-                # For module level, assignments create module-level variables
-                for stmt in self.module_statements:
-                    for target in self._extract_assignment_targets(stmt):
-                        func_info.local_variables.add(target)
-                        if target in known_function_names:
-                            func_info.shadowed_names.add(target)
+                # Module-level bindings are the module's global names.
+                self._record_scope_bindings(
+                    func_info, self.module_statements, known_function_names
+                )
                 continue
 
             node = func_info.node
@@ -828,35 +1131,416 @@ class FunctionIndex:
                 if p in known_function_names:
                     func_info.shadowed_names.add(p)
 
-            # Discover assigned variables within function body (not in nested
-            # defs, classes or lambdas, including those inside compound suites)
-            for child in iter_scope_nodes(node.body):
-                if isinstance(child, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
-                    for target in self._extract_assignment_targets(child):
-                        func_info.local_variables.add(target)
-                        if target in known_function_names:
-                            func_info.shadowed_names.add(target)
+            self._record_scope_bindings(func_info, node.body, known_function_names)
+
+    def _record_scope_bindings(
+        self,
+        func_info: FunctionInfo,
+        statements: List[ast.stmt],
+        known_function_names: Set[str],
+    ):
+        """Fills ``func_info``'s ``local_variables`` and ``shadowed_names``.
+
+        The two sets answer different questions. ``local_variables`` is the
+        lexical one: which names this scope owns. ``shadowed_names`` is the
+        resolution one: which names provably do not denote the module-level
+        function of the same name, so ``resolve_call`` must not link an edge
+        to it. A rebound global belongs to the second set only.
+
+        A name is local to the *whole* scope as soon as one binding construct
+        anywhere in it targets that name, even when the binding statement comes
+        after the use, so the suites of compound statements are all included
+        while nested scopes are excluded (see ``iter_binding_nodes``).
+        """
+        at_module_scope = func_info.func_id == "<module>"
+        declared_global: Set[str] = set()
+        declared_nonlocal: Set[str] = set()
+        bound: Set[str] = set()
+        for child in iter_binding_nodes(
+            statements, eager_annotations=self.eager_annotations
+        ):
+            if isinstance(child, ast.Global):
+                declared_global.update(child.names)
+            elif isinstance(child, ast.Nonlocal):
+                declared_nonlocal.update(child.names)
+            elif (
+                at_module_scope
+                and isinstance(child, ast.AnnAssign)
+                and child.value is None
+            ):
+                # ``x: int`` with no value makes x local inside a function
+                # (PEP 526), but at module scope it only records an entry in
+                # __annotations__ and leaves any existing binding in place.
+                continue
+            else:
+                bound.update(self._extract_assignment_targets(child))
+
+        if at_module_scope:
+            # At module scope the global namespace is the local namespace, so a
+            # ``global`` declaration does not change where a name is bound.
+            declared_global = set()
+
+        # Lexical classification: ``global x`` and ``nonlocal x`` bind x in
+        # another namespace, so x is not a local of this scope.
+        local_bindings = bound - declared_global - declared_nonlocal
+        func_info.local_variables.update(local_bindings)
+
+        # Resolution is blocked by more than lexical locals:
+        # - ``nonlocal x`` points x at an enclosing function's variable;
+        # - ``global x`` plus a binding of x here rebinds the module global.
+        unresolvable = (
+            local_bindings
+            | (declared_nonlocal - declared_global)
+            | (bound & declared_global)
+        )
+        func_info.shadowed_names.update(unresolvable & known_function_names)
 
     def _extract_assignment_targets(self, node: ast.AST) -> List[str]:
-        targets: List[str] = []
-        if isinstance(node, ast.Assign):
-            for t in node.targets:
-                if isinstance(t, ast.Name):
-                    targets.append(t.id)
-        elif isinstance(node, ast.AnnAssign):
-            if isinstance(node.target, ast.Name):
-                targets.append(node.target.id)
-        elif isinstance(node, ast.AugAssign):
-            if isinstance(node.target, ast.Name):
-                targets.append(node.target.id)
-        elif isinstance(node, (ast.For, ast.AsyncFor)):
-            if isinstance(node.target, ast.Name):
-                targets.append(node.target.id)
-            elif isinstance(node.target, ast.Tuple):
-                for elt in node.target.elts:
-                    if isinstance(elt, ast.Name):
-                        targets.append(elt.id)
-        return targets
+        """Names ``node`` binds in the scope containing it (see ``bound_names``)."""
+        return bound_names(node)
+
+    def _wildcard_may_rebind(
+        self, name: str, caller: FunctionInfo, call_position: Tuple[int, int]
+    ) -> bool:
+        """Whether a module-level ``import *`` may have replaced the global ``name`` here."""
+        if caller.func_id != "<module>":
+            return name in self.wildcard_uncertain_globals
+
+        boundary = call_position
+        reentrant_ends = [
+            end
+            for start, end in self.wildcard_reentrant_ranges
+            if start <= call_position[0] <= end
+        ]
+        if reentrant_ends:
+            boundary = (max(reentrant_ends) + 1, 0)
+
+        imports_before = [
+            position
+            for position in self.wildcard_import_positions
+            if position < boundary
+        ]
+        if not imports_before:
+            return False
+        last_import = imports_before[-1]
+        return not any(
+            last_import < (definition, 0) < boundary
+            for definition in self._module_definition_lines(name)
+        )
+
+    def _resolve_global_call(
+        self,
+        caller: FunctionInfo,
+        candidate: FunctionInfo,
+        name: str,
+        call_position: Tuple[int, int],
+    ) -> Tuple[Optional[FunctionInfo], Optional[str]]:
+        """Returns a candidate unless a wildcard import may have replaced it."""
+        if (
+            candidate.parent_scope_id != "<module>"
+            or not self.wildcard_import_positions
+        ):
+            return candidate, None
+        if not self._wildcard_may_rebind(name, caller, call_position):
+            return candidate, None
+        return None, f"ambiguous_wildcard_import:{name}"
+
+    @staticmethod
+    def _has_wildcard_import_in_scope(statements: List[ast.stmt]) -> bool:
+        """True if ``statements`` contains a wildcard import in the current scope."""
+        for child in iter_scope_nodes(statements):
+            if isinstance(child, ast.ImportFrom) and any(alias.name == "*" for alias in child.names):
+                return True
+        return False
+
+    def _collect_module_rebound_names(self) -> Set[str]:
+        """Collects names bound or deleted anywhere in module execution scope."""
+        rebound: Set[str] = set()
+        for child in iter_binding_nodes(
+            self.module_statements,
+            eager_annotations=self.eager_annotations,
+        ):
+            rebound.update(self._extract_assignment_targets(child))
+        return rebound
+
+    def _collect_class_rebound_attributes(self):
+        """Records class-body bindings that can overwrite methods or attributes."""
+        for class_info in self.classes.values():
+            for child in iter_binding_nodes(
+                class_info.node.body,
+                eager_annotations=self.eager_annotations,
+            ):
+                for target in self._extract_assignment_targets(child):
+                    class_info.rebound_attributes.add(target)
+
+                if isinstance(child, ast.ImportFrom) and any(
+                    alias.name == "*" for alias in child.names
+                ):
+                    class_info.has_wildcard_import = True
+
+    @staticmethod
+    def is_canonical_super_receiver(expr: ast.AST) -> bool:
+        """True when ``expr`` is the canonical zero-argument ``super()`` expression."""
+        return (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id == "super"
+            and not expr.args
+            and not expr.keywords
+        )
+
+    @classmethod
+    def is_canonical_super_call(cls, call_node: ast.Call) -> Optional[str]:
+        """Returns the attribute name if ``call_node`` has the canonical ``super().method(...)`` form."""
+        func = call_node.func
+        if not isinstance(func, ast.Attribute):
+            return None
+        if cls.is_canonical_super_receiver(func.value):
+            return func.attr
+        return None
+
+    def is_canonical_builtin_super_receiver(self, caller_id: str, expr: ast.AST) -> bool:
+        """True when ``expr`` is canonical ``super()`` and ``super`` is not shadowed in ``caller_id``."""
+        if not self.is_canonical_super_receiver(expr):
+            return False
+        caller = self.functions.get(caller_id)
+        if caller is None:
+            return False
+        return self._is_builtin_super_in_scope(caller)
+
+    def is_canonical_builtin_super_call(self, caller_id: str, call_node: ast.Call) -> bool:
+        """True when ``call_node`` is canonical ``super().method(...)`` and ``super`` is not shadowed."""
+        if self.is_canonical_super_call(call_node) is None:
+            return False
+        caller = self.functions.get(caller_id)
+        if caller is None:
+            return False
+        return self._is_builtin_super_in_scope(caller)
+
+    def _is_builtin_super_in_scope(self, caller: FunctionInfo) -> bool:
+        """Checks whether ``super`` refers to the Python built-in inside ``caller``'s lexical scope."""
+        if self._has_module_wildcard_import or caller.has_wildcard_import:
+            return False
+        if "super" in caller.local_variables:
+            return False
+        if "super" in self.name_to_funcs or "super" in self.name_to_classes:
+            return False
+        if "super" in self._module_rebound_names or (
+            self.module_func and "super" in self.module_func.local_variables
+        ):
+            return False
+        if self._is_reassigned("builtins.super"):
+            return False
+
+        scope_id = caller.parent_scope_id
+        while scope_id and scope_id != "<module>":
+            if scope_id.startswith("class:"):
+                cls_info = self.classes.get(scope_id)
+                scope_id = cls_info.parent_scope_id if cls_info else None
+            else:
+                fn_info = self.functions.get(scope_id)
+                if fn_info and (fn_info.has_wildcard_import or "super" in fn_info.local_variables):
+                    return False
+                scope_id = fn_info.parent_scope_id if fn_info else None
+        return True
+
+    def _has_custom_metaclass(self, class_info: ClassInfo) -> bool:
+        for kw in class_info.node.keywords:
+            if kw.arg is None:
+                return True
+            if kw.arg == "metaclass" and self.resolve_origin(kw.value) not in KNOWN_METACLASSES:
+                return True
+        return False
+
+    def _has_dynamic_class_modifiers(self, class_info: ClassInfo) -> bool:
+        """True if class creation involves an unknown class decorator or custom metaclass."""
+        return class_info.has_unknown_decorator or self._has_custom_metaclass(class_info)
+
+    def _resolve_lexically_visible_classes(
+        self, owner_class: ClassInfo, base_name: str, *, check_shadowing: bool = False
+    ) -> Tuple[Optional[str], List[ClassInfo]]:
+        """Finds classes named ``base_name`` in the nearest enclosing non-class scope.
+
+        Returns ``(matched_scope_id, candidates)``. When ``check_shadowing`` is
+        True, returns ``(None, [])`` if an enclosing function scope binds
+        ``base_name`` as a local variable/parameter.
+        """
+        scope_id = owner_class.parent_scope_id
+        while scope_id is not None:
+            if scope_id.startswith("class:"):
+                enclosing_cls = self.classes.get(scope_id)
+                if check_shadowing and enclosing_cls and (
+                    enclosing_cls.has_wildcard_import
+                    or base_name in enclosing_cls.rebound_attributes
+                    or any(c.parent_scope_id == scope_id for c in self.name_to_classes.get(base_name, []))
+                ):
+                    return None, []
+                scope_id = enclosing_cls.parent_scope_id if enclosing_cls else None
+                continue
+
+            if check_shadowing:
+                if scope_id == "<module>":
+                    if (
+                        self._has_module_wildcard_import
+                        or base_name in self._module_rebound_names
+                        or (self.module_func and base_name in self.module_func.local_variables)
+                    ):
+                        return None, []
+                else:
+                    enclosing_fn = self.functions.get(scope_id)
+                    if enclosing_fn and (
+                        enclosing_fn.has_wildcard_import or base_name in enclosing_fn.local_variables
+                    ):
+                        return None, []
+
+            candidates = [
+                c for c in self.name_to_classes.get(base_name, [])
+                if c.parent_scope_id == scope_id
+            ]
+            if candidates:
+                return scope_id, candidates
+
+            if scope_id == "<module>":
+                break
+            enclosing_fn = self.functions.get(scope_id)
+            scope_id = enclosing_fn.parent_scope_id if enclosing_fn else None
+
+        return None, []
+
+    def _resolve_single_local_base(
+        self, owner_class: ClassInfo, *, allow_dynamic_modifiers: bool = False
+    ) -> Optional[ClassInfo]:
+        """Resolves the unique statically known local base class for single-inheritance ``owner_class``."""
+        if owner_class.is_conditional or (
+            not allow_dynamic_modifiers and self._has_dynamic_class_modifiers(owner_class)
+        ):
+            return None
+        if len(owner_class.node.bases) != 1:
+            return None
+
+        base_expr = owner_class.node.bases[0]
+        if not isinstance(base_expr, ast.Name):
+            return None
+
+        base_name = base_expr.id
+        if base_name in self.name_to_funcs:
+            return None
+
+        matched_scope_id, candidates = self._resolve_lexically_visible_classes(
+            owner_class, base_name, check_shadowing=True
+        )
+        if len(candidates) != 1:
+            return None
+        candidate = candidates[0]
+        if candidate.is_conditional or (
+            not allow_dynamic_modifiers and self._has_dynamic_class_modifiers(candidate)
+        ):
+            return None
+        if candidate.class_id == owner_class.class_id:
+            return None
+        if matched_scope_id == owner_class.parent_scope_id and candidate.lineno >= owner_class.lineno:
+            return None
+        return candidate
+
+    def _classes_with_multiple_inheritance_ancestors(self) -> Set[str]:
+        """Returns class IDs that use multiple inheritance or appear as bases of any MI class.
+
+        In Python, a single-inheritance class ``Left(Base)`` participating in a
+        multiple-inheritance hierarchy ``Child(Left, Right)`` can have ``super()``
+        dispatched to a sibling (``Right``) rather than ``Base``. Keeping those
+        ancestors marked ambiguous prevents unsound static resolution.
+        """
+        mi_affected: Set[str] = set()
+        queue: deque = deque()
+
+        for cls in self.classes.values():
+            if len(cls.node.bases) > 1 or any(isinstance(b, ast.Starred) for b in cls.node.bases):
+                mi_affected.add(cls.class_id)
+                queue.append(cls)
+
+        while queue:
+            curr = queue.popleft()
+            for base_expr in curr.node.bases:
+                base_names: List[str] = []
+                if isinstance(base_expr, ast.Name):
+                    base_names.append(base_expr.id)
+                elif isinstance(base_expr, ast.Starred) and isinstance(base_expr.value, ast.Name):
+                    base_names.append(base_expr.value.id)
+                for bname in base_names:
+                    _, candidates = self._resolve_lexically_visible_classes(curr, bname)
+                    for cand in candidates:
+                        if cand.class_id not in mi_affected:
+                            mi_affected.add(cand.class_id)
+                            queue.append(cand)
+        return mi_affected
+
+    def _has_ancestor_dynamic_class_modifiers(self, start_class: ClassInfo) -> bool:
+        """True if ``start_class`` or any statically resolvable ancestor has an unknown class decorator or custom metaclass."""
+        if self._has_dynamic_class_modifiers(start_class):
+            return True
+        visited: Set[str] = {start_class.class_id}
+        curr: Optional[ClassInfo] = start_class
+        while curr is not None:
+            next_base = self._resolve_single_local_base(curr, allow_dynamic_modifiers=True)
+            if next_base is None or next_base.class_id in visited:
+                break
+            if self._has_dynamic_class_modifiers(next_base):
+                return True
+            visited.add(next_base.class_id)
+            curr = next_base
+        return False
+
+    def _resolve_super_method(self, caller: FunctionInfo, attr_name: str) -> Optional[FunctionInfo]:
+        """Safely resolves canonical ``super().method(...)`` in ``caller`` when statically unambiguous."""
+        if not caller.parent_scope_id or not caller.parent_scope_id.startswith("class:"):
+            return None
+        if caller.func_type == "static_method":
+            return None
+        if not self._is_builtin_super_in_scope(caller):
+            return None
+
+        current_class = self.classes.get(caller.parent_scope_id)
+        if current_class is None:
+            return None
+
+        if current_class.class_id in self._mi_affected_classes:
+            return None
+        if self._has_ancestor_dynamic_class_modifiers(current_class):
+            return None
+
+        visited: Set[str] = {current_class.class_id}
+        curr: Optional[ClassInfo] = current_class
+
+        while curr is not None:
+            next_base = self._resolve_single_local_base(curr)
+            if (
+                next_base is None
+                or next_base.class_id in visited
+                or next_base.class_id in self._mi_affected_classes
+                or self._has_dynamic_class_modifiers(next_base)
+            ):
+                return None
+            visited.add(next_base.class_id)
+
+            if next_base.has_wildcard_import or attr_name in next_base.rebound_attributes:
+                return None
+
+            matches = self.class_methods.get((next_base.class_id, attr_name), [])
+            if len(matches) == 1:
+                target = matches[0]
+                if (
+                    target.is_conditional
+                    or target.func_type == "property"
+                    or target.has_unknown_decorator
+                ):
+                    return None
+                return target
+            if len(matches) > 1:
+                return None
+
+            curr = next_base
+
+        return None
 
     def resolve_call(
         self, caller_id: str, call_node: ast.Call
@@ -874,9 +1558,13 @@ class FunctionIndex:
             if callee_name in caller.shadowed_names:
                 return None, f"shadowed_name:{callee_name}"
 
-            # Check for direct self recursion
+            # Check for direct self recursion. The recursive call reads the
+            # name again at call time, so for a module-level function that is
+            # the same global lookup a wildcard import can intercept.
             if caller.name == callee_name and caller.func_id != "<module>":
-                return caller, None
+                return self._resolve_global_call(
+                    caller, caller, callee_name, (call_node.lineno, call_node.col_offset)
+                )
 
             # Check for nested functions defined directly inside caller
             # (including inside its if/loop/with/try/match suites)
@@ -889,17 +1577,26 @@ class FunctionIndex:
                 # one is bound depends on runtime control flow.
                 return None, f"ambiguous_candidates:{callee_name}"
             if children:
-                return children[0], None
+                return self._resolve_global_call(
+                    caller, children[0], callee_name, (call_node.lineno, call_node.col_offset)
+                )
 
             # Look up in module level functions
             candidates = self.name_to_funcs.get(callee_name, [])
             if len(candidates) == 1:
-                return candidates[0], None
+                return self._resolve_global_call(
+                    caller, candidates[0], callee_name, (call_node.lineno, call_node.col_offset)
+                )
             elif len(candidates) > 1:
                 # Disambiguate if one is a sibling in same scope
                 same_scope = [c for c in candidates if c.parent_scope_id == caller.parent_scope_id]
                 if len(same_scope) == 1:
-                    return same_scope[0], None
+                    return self._resolve_global_call(
+                        caller,
+                        same_scope[0],
+                        callee_name,
+                        (call_node.lineno, call_node.col_offset),
+                    )
                 return None, f"ambiguous_candidates:{callee_name}"
 
             # Known Python built-ins
@@ -908,7 +1605,7 @@ class FunctionIndex:
 
             return None, f"unresolved_external:{callee_name}"
 
-        # Case 2: Method call: self.method(...) or cls.method(...)
+        # Case 2: Method call: self.method(...), cls.method(...), or canonical super().method(...)
         elif isinstance(call_node.func, ast.Attribute):
             attr_name = call_node.func.attr
             if isinstance(call_node.func.value, ast.Name) and call_node.func.value.id in ("self", "cls"):
@@ -919,6 +1616,12 @@ class FunctionIndex:
                             return candidate, None
                 return None, f"unresolved_method:{attr_name}"
 
+            if self.is_canonical_super_call(call_node) is not None:
+                target = self._resolve_super_method(caller, attr_name)
+                if target is not None:
+                    return target, None
+                return None, f"dynamic_dispatch:{attr_name}"
+
             return None, f"dynamic_dispatch:{attr_name}"
 
         return None, "dynamic_call_expression"
@@ -928,5 +1631,5 @@ BUILTIN_OPERATIONS: Set[str] = {
     "len", "range", "enumerate", "zip", "min", "max", "sum", "sorted",
     "reversed", "map", "filter", "any", "all", "abs", "round", "int",
     "float", "str", "bool", "list", "dict", "set", "tuple", "print",
-    "next", "iter", "hash", "ord", "chr", "id", "repr"
+    "next", "iter", "anext", "aiter", "hash", "ord", "chr", "id", "repr"
 }

@@ -125,7 +125,7 @@ def comp_fn(nums):
         assert cfg.graph_cyclomatic == 1  # basic block contains comprehension expression atomically
         assert cfg.cyclomatic_discrepancy == 2
 
-    def test_partial_status_chained_comparison(self):
+    def test_complete_status_if_chained_comparison(self):
         code = """
 def range_check(x):
     if 0 < x < 100:
@@ -136,11 +136,32 @@ def range_check(x):
         cfgs = CFGBuilder.build_all(tree)
         cfg = cfgs["range_check@2"]
 
-        assert cfg.cyclomatic_status == "PARTIAL"
-        assert "Chained comparison short-circuiting is summarized at basic-block level" in cfg.limitations
+        assert cfg.cyclomatic_status == "COMPLETE"
+        assert cfg.limitations == []
+        assert cfg.decision_points == {"if": 1, "chained_comparison": 1}
         # 1 + if(1) + chained(1) = 3
         assert cfg.decision_cyclomatic == 3
-        assert cfg.graph_cyclomatic == 2  # atomic comparison test block
+        assert cfg.graph_cyclomatic == 3
+        assert cfg.cyclomatic_complexity == 3
+        assert cfg.cyclomatic_discrepancy == 0
+
+    def test_partial_status_chained_comparison(self):
+        code = """
+def range_check_assign(x):
+    in_range = 0 < x < 100
+    return in_range
+"""
+        tree = ast.parse(code)
+        cfgs = CFGBuilder.build_all(tree)
+        cfg = cfgs["range_check_assign@2"]
+
+        assert cfg.cyclomatic_status == "PARTIAL"
+        assert "Chained comparison short-circuiting is summarized at basic-block level" in cfg.limitations
+        assert cfg.decision_points == {"chained_comparison": 1}
+        # 1 + chained(1) = 2
+        assert cfg.decision_cyclomatic == 2
+        assert cfg.graph_cyclomatic == 1  # summarized inside assignment basic block
+        assert cfg.cyclomatic_discrepancy == 1
 
     def test_partial_status_try_except(self):
         code = """
@@ -165,7 +186,7 @@ def safe_div(a, b):
         assert cfg.decision_points == {"except_handler": 2}
         assert cfg.decision_cyclomatic == 3
 
-    def test_partial_status_generator_yield(self):
+    def test_generator_yield_has_explicit_suspend_and_resume_edges(self):
         code = """
 def gen_numbers(n):
     for i in range(n):
@@ -175,8 +196,11 @@ def gen_numbers(n):
         cfgs = CFGBuilder.build_all(tree)
         cfg = cfgs["gen_numbers@2"]
 
-        assert cfg.cyclomatic_status == "PARTIAL"
-        assert "Generator yield/resume control flow is summarized" in cfg.limitations
+        assert cfg.cyclomatic_status == "COMPLETE"
+        assert "Generator yield/resume control flow is summarized" not in cfg.limitations
+        edge_types = [edge.edge_type for edge in cfg.edges]
+        assert "yield_suspend" in edge_types
+        assert "yield_resume" in edge_types
 
     def test_partial_status_pep634_match(self):
         code = """
@@ -245,7 +269,8 @@ def try_finally_check(x):
         cfg = cfgs["try_finally_check@2"]
 
         assert cfg.cyclomatic_status == "PARTIAL"
-        assert "Finally cleanup transitions on abrupt control transfers (return/break/raise/continue) are summarized" in cfg.limitations
+        assert "Finally cleanup transitions on abrupt control transfers (return/break/raise/continue) are summarized" not in cfg.limitations
+        assert any(e.edge_type == "finally_cleanup" for e in cfg.edges)
         assert "Exception flow does not represent all statement-level implicit exceptions" in cfg.limitations
         # Verify candidate dispatch edge exists
         edge_types = [e.edge_type for e in cfg.edges]

@@ -660,6 +660,18 @@ class CostComposer:
                     "loop_depth": 1,
                     "reason": recurrence_rel.confidence_reasons[0],
                 })
+            elif not recurrence_rel.is_solved:
+                cost.unresolved_costs.append({
+                    "operation": "unresolved recurrence branching",
+                    "line": getattr(func_info.node, "lineno", 1),
+                    "context": "recurrence",
+                    "loop_depth": 0,
+                    "reason": (
+                        recurrence_rel.confidence_reasons[0]
+                        if recurrence_rel.confidence_reasons
+                        else "Recurrence relation could not be proven statically"
+                    ),
+                })
             cost.detected_patterns.append(f"Recursive function '{func_info.name}'")
             reasoning_parts.append(
                 f"Extracted recurrence relation: {recurrence_rel.recurrence_str}. "

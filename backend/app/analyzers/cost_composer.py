@@ -18,6 +18,8 @@ from app.analyzers.operation_analyzer import (
 from app.schemas.analysis import SpaceBreakdown, RecurrenceInfo
 
 
+COST_MODEL_REVISION: str = "1.0.0"
+
 BUILTIN_COST_MODEL: Dict[str, ComplexityClass] = {
     "len": ComplexityClass.constant(),
     "range": ComplexityClass.constant(),
@@ -1703,12 +1705,18 @@ class CostComposer:
                 return callee_cost.time_complexity, True, f"Resolved to user function '{site.callee_name}'"
             return ComplexityClass.constant(), True, f"Self or mutual recursive call to '{site.callee_name}'"
 
-        # Check known built-in functions
-        if site.callee_name in BUILTIN_OPERATIONS or site.callee_name in BUILTIN_COST_MODEL:
+        is_super_call = bool(
+            site.call_node and self.index.is_canonical_builtin_super_call(site.caller_id, site.call_node)
+        )
+
+        # Check known built-in functions (never treat unresolved super().method() as a built-in function)
+        if not is_super_call and (
+            site.callee_name in BUILTIN_OPERATIONS or site.callee_name in BUILTIN_COST_MODEL
+        ):
             return self._resolve_builtin_function_cost(site)
 
-        # Check known standard container methods only when receiver is not a custom/non-container type
-        if site.call_node and isinstance(site.call_node.func, ast.Attribute):
+        # Check known standard container methods only when receiver is proven to be a built-in container
+        if not is_super_call and site.call_node and isinstance(site.call_node.func, ast.Attribute):
             method_name = site.call_node.func.attr
             if self._has_builtin_container_receiver_evidence(site.call_node, site.caller_id):
                 caller_info = self.index.functions.get(site.caller_id)

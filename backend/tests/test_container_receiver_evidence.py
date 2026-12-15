@@ -206,3 +206,49 @@ async def use_async_with(manager):
     async_fa = next(fa for fa in res_async.function_analyses if fa["name"] == "use_async_with")
     assert async_fa["analysis_status"] == "PARTIAL"
     assert async_fa["time_complexity"].startswith("Unknown")
+
+
+def test_nested_conflicting_annassign_invalidates_prior_builtin_evidence(analyzer):
+    code = """
+class CustomBuffer:
+    def append(self, value):
+        pass
+
+def use(condition):
+    buf = []
+    if condition:
+        buf: list = CustomBuffer()
+    buf.append(1)
+"""
+    res = analyzer.analyze(ast.parse(code))
+    use_fa = next(fa for fa in res.function_analyses if fa["name"] == "use")
+    assert use_fa["analysis_status"] == "PARTIAL"
+    assert use_fa["time_complexity"].startswith("Unknown")
+
+
+def test_nested_with_and_async_with_target_rebinding_invalidates_prior_evidence(analyzer):
+    code_sync = """
+def use(condition, manager):
+    buf: list = []
+    if condition:
+        with manager as buf:
+            pass
+    buf.append(1)
+"""
+    res_sync = analyzer.analyze(ast.parse(code_sync))
+    sync_fa = next(fa for fa in res_sync.function_analyses if fa["name"] == "use")
+    assert sync_fa["analysis_status"] == "PARTIAL"
+    assert sync_fa["time_complexity"].startswith("Unknown")
+
+    code_async = """
+async def use_async(condition, manager):
+    buf: list = []
+    if condition:
+        async with manager as buf:
+            pass
+    buf.append(1)
+"""
+    res_async = analyzer.analyze(ast.parse(code_async))
+    async_fa = next(fa for fa in res_async.function_analyses if fa["name"] == "use_async")
+    assert async_fa["analysis_status"] == "PARTIAL"
+    assert async_fa["time_complexity"].startswith("Unknown")

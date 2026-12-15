@@ -1560,6 +1560,81 @@ class CostComposer:
             and not stmt.orelse
         )
 
+    def _ann_assign_proves_builtin(self, stmt: ast.AnnAssign, shadowed_names: Set[str]) -> bool:
+        """True only when an annotated assignment has a non-conflicting built-in container initializer."""
+        if stmt.value is None:
+            return False
+        ann_ok = stmt.annotation is None or self._annotation_is_builtin_container(stmt.annotation, shadowed_names)
+        if self._expr_is_builtin_container(stmt.value, shadowed_names):
+            return ann_ok
+        if isinstance(stmt.value, ast.Name):
+            return self._annotation_is_builtin_container(stmt.annotation, shadowed_names)
+        return False
+
+    def _apply_nested_invalidation(
+        self,
+        sub: ast.stmt,
+        var_name: str,
+        shadowed_names: Set[str],
+        proven_builtin: bool,
+    ) -> bool:
+        """Invalidates prior built-in evidence if a nested statement can rebind or shadow var_name."""
+        protected = self._BUILTIN_CONTAINER_TYPES | {"typing", "collections"}
+        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if sub.name in protected:
+                shadowed_names.add(sub.name)
+            if sub.name == var_name:
+                return False
+            return proven_builtin
+
+        if isinstance(sub, ast.Assign):
+            is_builtin_rhs = self._expr_is_builtin_container(sub.value, shadowed_names)
+            for t in sub.targets:
+                for n in ast.walk(t):
+                    if isinstance(n, ast.Name):
+                        if n.id in protected:
+                            shadowed_names.add(n.id)
+                        if n.id == var_name and not (isinstance(t, ast.Name) and is_builtin_rhs):
+                            proven_builtin = False
+        elif isinstance(sub, ast.AnnAssign):
+            if isinstance(sub.target, ast.Name):
+                if sub.target.id in protected:
+                    shadowed_names.add(sub.target.id)
+                if sub.target.id == var_name and not self._ann_assign_proves_builtin(sub, shadowed_names):
+                    proven_builtin = False
+        elif isinstance(sub, (ast.For, ast.AsyncFor)):
+            for n in ast.walk(sub.target):
+                if isinstance(n, ast.Name):
+                    if n.id in protected:
+                        shadowed_names.add(n.id)
+                    if n.id == var_name:
+                        proven_builtin = False
+        elif isinstance(sub, (ast.With, ast.AsyncWith)):
+            for item in sub.items:
+                if item.optional_vars is not None:
+                    for n in ast.walk(item.optional_vars):
+                        if isinstance(n, ast.Name):
+                            if n.id in protected:
+                                shadowed_names.add(n.id)
+                            if n.id == var_name:
+                                proven_builtin = False
+        elif isinstance(sub, (ast.Import, ast.ImportFrom)):
+            for alias in sub.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                if bound in protected:
+                    shadowed_names.add(bound)
+                if bound == var_name:
+                    proven_builtin = False
+
+        for h in getattr(sub, "handlers", []) or []:
+            if isinstance(h, ast.ExceptHandler) and h.name:
+                if h.name in protected:
+                    shadowed_names.add(h.name)
+                if h.name == var_name:
+                    proven_builtin = False
+
+        return proven_builtin
+
     def _has_builtin_container_receiver_evidence(self, call_node: ast.Call, caller_id: str) -> bool:
         """Returns True only when the receiver's built-in container type is proven at the call site."""
         if not isinstance(call_node.func, ast.Attribute):
@@ -1615,61 +1690,33 @@ class CostComposer:
                     if stmt.target.id in (self._BUILTIN_CONTAINER_TYPES | {"typing", "collections"}):
                         shadowed_names.add(stmt.target.id)
                     if stmt.target.id == var_name:
-                        if stmt.value is not None:
-                            ann_ok = (
-                                stmt.annotation is None
-                                or self._annotation_is_builtin_container(stmt.annotation, shadowed_names)
-                            )
-                            if self._expr_is_builtin_container(stmt.value, shadowed_names):
-                                proven_builtin = ann_ok
-                            elif isinstance(stmt.value, ast.Name):
-                                proven_builtin = self._annotation_is_builtin_container(stmt.annotation, shadowed_names)
-                            else:
-                                proven_builtin = False
-                        else:
-                            proven_builtin = False
+                        proven_builtin = self._ann_assign_proves_builtin(stmt, shadowed_names)
             elif isinstance(stmt, (ast.For, ast.AsyncFor)):
-                if isinstance(stmt.target, ast.Name):
-                    if stmt.target.id in (self._BUILTIN_CONTAINER_TYPES | {"typing", "collections"}):
-                        shadowed_names.add(stmt.target.id)
-                    if stmt.target.id == var_name:
-                        proven_builtin = False
+                for n in ast.walk(stmt.target):
+                    if isinstance(n, ast.Name):
+                        if n.id in (self._BUILTIN_CONTAINER_TYPES | {"typing", "collections"}):
+                            shadowed_names.add(n.id)
+                        if n.id == var_name:
+                            proven_builtin = False
                 for sub in self._iter_own_scope_statements(stmt.body + stmt.orelse):
                     if (getattr(sub, "lineno", 0), getattr(sub, "col_offset", 0)) >= call_pos:
                         break
-                    if isinstance(sub, ast.Assign) and any(isinstance(t, ast.Name) and t.id == var_name for t in sub.targets):
-                        if not self._expr_is_builtin_container(sub.value, shadowed_names):
-                            proven_builtin = False
+                    proven_builtin = self._apply_nested_invalidation(sub, var_name, shadowed_names, proven_builtin)
             elif isinstance(stmt, ast.If) and self._is_none_guard_init(stmt, var_name):
                 for sub in stmt.body:
                     if (getattr(sub, "lineno", 0), getattr(sub, "col_offset", 0)) >= call_pos:
                         break
                     if isinstance(sub, ast.Assign) and any(isinstance(t, ast.Name) and t.id == var_name for t in sub.targets):
                         proven_builtin = self._expr_is_builtin_container(sub.value, shadowed_names)
+                    else:
+                        proven_builtin = self._apply_nested_invalidation(sub, var_name, shadowed_names, proven_builtin)
             else:
                 # Conditional/branching statements cannot establish definite evidence,
                 # but can invalidate prior evidence if they rebind var_name to a non-container.
-                if isinstance(stmt, (ast.With, ast.AsyncWith)):
-                    for item in stmt.items:
-                        if item.optional_vars is not None:
-                            for n in ast.walk(item.optional_vars):
-                                if isinstance(n, ast.Name):
-                                    if n.id in (self._BUILTIN_CONTAINER_TYPES | {"typing", "collections"}):
-                                        shadowed_names.add(n.id)
-                                    if n.id == var_name:
-                                        proven_builtin = False
                 for sub in self._iter_own_scope_statements([stmt]):
                     if (getattr(sub, "lineno", 0), getattr(sub, "col_offset", 0)) >= call_pos:
                         break
-                    if isinstance(sub, ast.Assign) and any(isinstance(t, ast.Name) and t.id == var_name for t in sub.targets):
-                        if not self._expr_is_builtin_container(sub.value, shadowed_names):
-                            proven_builtin = False
-                    elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.target.id == var_name:
-                        if not (
-                            self._annotation_is_builtin_container(sub.annotation, shadowed_names)
-                            or self._expr_is_builtin_container(sub.value, shadowed_names)
-                        ):
-                            proven_builtin = False
+                    proven_builtin = self._apply_nested_invalidation(sub, var_name, shadowed_names, proven_builtin)
 
         return proven_builtin
 

@@ -166,3 +166,43 @@ def use_typed(buf: typing.List):
     typed_fa = next(fa for fa in res_typing.function_analyses if fa["name"] == "use_typed")
     assert typed_fa["analysis_status"] == "PARTIAL"
     assert typed_fa["time_complexity"].startswith("Unknown")
+
+
+def test_conflicting_annassign_with_custom_initializer_is_partial(analyzer):
+    code = """
+class CustomBuffer:
+    def append(self, value):
+        pass
+
+def use():
+    buf: list = CustomBuffer()
+    buf.append(1)
+"""
+    res = analyzer.analyze(ast.parse(code))
+    use_fa = next(fa for fa in res.function_analyses if fa["name"] == "use")
+    assert use_fa["analysis_status"] == "PARTIAL"
+    assert use_fa["time_complexity"].startswith("Unknown")
+
+
+def test_with_and_async_with_target_rebinding_invalidates_prior_evidence(analyzer):
+    code_sync = """
+def use_with(manager):
+    buf = []
+    with manager as buf:
+        buf.append(1)
+"""
+    res_sync = analyzer.analyze(ast.parse(code_sync))
+    sync_fa = next(fa for fa in res_sync.function_analyses if fa["name"] == "use_with")
+    assert sync_fa["analysis_status"] == "PARTIAL"
+    assert sync_fa["time_complexity"].startswith("Unknown")
+
+    code_async = """
+async def use_async_with(manager):
+    buf = []
+    async with manager as buf:
+        buf.append(1)
+"""
+    res_async = analyzer.analyze(ast.parse(code_async))
+    async_fa = next(fa for fa in res_async.function_analyses if fa["name"] == "use_async_with")
+    assert async_fa["analysis_status"] == "PARTIAL"
+    assert async_fa["time_complexity"].startswith("Unknown")

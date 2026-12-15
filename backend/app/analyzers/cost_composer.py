@@ -1297,10 +1297,19 @@ class CostComposer:
                     if stmt.target.id in (self._BUILTIN_CONTAINER_TYPES | {"typing", "collections"}):
                         shadowed_names.add(stmt.target.id)
                     if stmt.target.id == var_name:
-                        proven_builtin = (
-                            self._annotation_is_builtin_container(stmt.annotation, shadowed_names)
-                            or self._expr_is_builtin_container(stmt.value, shadowed_names)
-                        )
+                        if stmt.value is not None:
+                            ann_ok = (
+                                stmt.annotation is None
+                                or self._annotation_is_builtin_container(stmt.annotation, shadowed_names)
+                            )
+                            if self._expr_is_builtin_container(stmt.value, shadowed_names):
+                                proven_builtin = ann_ok
+                            elif isinstance(stmt.value, ast.Name):
+                                proven_builtin = self._annotation_is_builtin_container(stmt.annotation, shadowed_names)
+                            else:
+                                proven_builtin = False
+                        else:
+                            proven_builtin = False
             elif isinstance(stmt, (ast.For, ast.AsyncFor)):
                 if isinstance(stmt.target, ast.Name):
                     if stmt.target.id in (self._BUILTIN_CONTAINER_TYPES | {"typing", "collections"}):
@@ -1322,6 +1331,15 @@ class CostComposer:
             else:
                 # Conditional/branching statements cannot establish definite evidence,
                 # but can invalidate prior evidence if they rebind var_name to a non-container.
+                if isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    for item in stmt.items:
+                        if item.optional_vars is not None:
+                            for n in ast.walk(item.optional_vars):
+                                if isinstance(n, ast.Name):
+                                    if n.id in (self._BUILTIN_CONTAINER_TYPES | {"typing", "collections"}):
+                                        shadowed_names.add(n.id)
+                                    if n.id == var_name:
+                                        proven_builtin = False
                 for sub in self._iter_own_scope_statements([stmt]):
                     if (getattr(sub, "lineno", 0), getattr(sub, "col_offset", 0)) >= call_pos:
                         break

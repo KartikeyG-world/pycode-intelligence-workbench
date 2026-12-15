@@ -3,12 +3,9 @@ from typing import Dict, Any, List, Optional, Tuple, Set
 from app.analyzers.complexity_classes import ComplexityClass
 from app.analyzers.function_index import (
     FunctionIndex,
-    _function_annotations,
-    _immediately_invoked_lambdas,
-    annotations_evaluated_eagerly,
-    iter_execution_nodes,
     _extract_parameters,
     _function_annotations,
+    _immediately_invoked_lambdas,
     annotations_evaluated_eagerly,
     iter_execution_nodes,
     iter_scope_nodes,
@@ -97,13 +94,6 @@ class RecursionAnalyzer:
         module_node: Optional[ast.AST] = None,
         function_index: Optional[FunctionIndex] = None,
     ) -> Optional[RecurrenceRelation]:
-        eager = annotations_evaluated_eagerly(module_node) if isinstance(module_node, ast.Module) else True
-
-        # 1. Collect all recursive calls in this function's own execution scope
-        recursive_calls: List[ast.Call] = [
-            child
-            for child in iter_execution_nodes(func_node.body, scope="function", eager_annotations=eager)
-            if isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id == func_name
         if self._is_func_name_shadowed(func_node, func_name):
             return None
 
@@ -133,9 +123,6 @@ class RecursionAnalyzer:
             func_node.body, func_name, eager_annotations=eager
         )
         has_unmodeled_branch_fallback = not is_branch_count_certain
-        worst_case_branches = self._calculate_worst_case_branches(
-            func_node.body, func_name, eager_annotations=eager
-        )
         if worst_case_branches == 0:
             worst_case_branches = total_call_sites
             has_unmodeled_branch_fallback = True
@@ -344,6 +331,67 @@ class RecursionAnalyzer:
         return None
 
     @classmethod
+    def _pattern_covers(cls, outer: ast.AST, inner: ast.AST) -> Optional[bool]:
+        """Return whether every subject matched by `inner` also matches `outer` (`None` if unproven)."""
+        if cls._is_irrefutable_match_pattern(outer):
+            return True
+
+        outer = cls._unwrap_match_as(outer)
+        inner = cls._unwrap_match_as(inner)
+
+        if cls._is_irrefutable_match_pattern(inner):
+            return False
+
+        if hasattr(ast, "MatchOr") and isinstance(inner, ast.MatchOr):
+            outcomes = [cls._pattern_covers(outer, sub) for sub in inner.patterns]
+            if all(o is True for o in outcomes):
+                return True
+            if False in outcomes:
+                return False
+            return None
+
+        if hasattr(ast, "MatchOr") and isinstance(outer, ast.MatchOr):
+            outcomes = [cls._pattern_covers(sub, inner) for sub in outer.patterns]
+            if True in outcomes:
+                return True
+            if cls._patterns_can_both_match(outer, inner) is False:
+                return False
+            return False if all(o is False for o in outcomes) else None
+
+        ok_outer, val_outer = cls._match_literal_value(outer)
+        ok_inner, val_inner = cls._match_literal_value(inner)
+        if ok_outer and ok_inner:
+            if hasattr(ast, "MatchSingleton") and isinstance(outer, ast.MatchSingleton):
+                if isinstance(inner, ast.MatchSingleton):
+                    return outer.value is inner.value
+                if outer.value is None:
+                    return val_inner is None
+                return False
+            if hasattr(ast, "MatchSingleton") and isinstance(inner, ast.MatchSingleton):
+                if inner.value is None:
+                    return val_outer is None
+                return cls._match_literals_equal(val_outer, inner.value)
+            return cls._match_literals_equal(val_outer, val_inner)
+
+        if cls._patterns_can_both_match(outer, inner) is False:
+            return False
+
+        if hasattr(ast, "MatchSequence") and isinstance(outer, ast.MatchSequence) and isinstance(inner, ast.MatchSequence):
+            has_star_out = any(isinstance(sub, ast.MatchStar) for sub in outer.patterns)
+            has_star_in = any(isinstance(sub, ast.MatchStar) for sub in inner.patterns)
+            if not has_star_out and not has_star_in:
+                if len(outer.patterns) != len(inner.patterns):
+                    return False
+                outcomes = [cls._pattern_covers(o, i) for o, i in zip(outer.patterns, inner.patterns)]
+                if all(r is True for r in outcomes):
+                    return True
+                if False in outcomes:
+                    return False
+                return None
+
+        return None
+
+    @classmethod
     def _max_compatible_guard_calls(cls, entries: List[Tuple[ast.AST, int]]) -> Tuple[int, bool]:
         """Compute max cumulative guard calls across mutually compatible prior guarded cases."""
         n = len(entries)
@@ -454,7 +502,8 @@ class RecursionAnalyzer:
                 subj_calls = self._count_calls_in_expr(stmt.subject, func_name, eager_annotations=eager_annotations)
                 match_term: Optional[int] = None
                 match_fall: Optional[int] = None
-                prior_guards: List[Tuple[ast.AST, int]] = []
+                prior_guards: List[Tuple[ast.AST, int, bool]] = []
+                prior_unguarded: List[ast.AST] = []
                 is_exhaustive = False
 
                 for case in stmt.cases:
@@ -469,10 +518,21 @@ class RecursionAnalyzer:
                     if not c_proven:
                         stmt_proven = False
 
+                    if any(self._pattern_covers(u_pat, case.pattern) is True for u_pat in prior_unguarded):
+                        continue
+
                     curr_has_calls = (guard_calls + max(c_term or 0, c_fall or 0)) > 0
                     if prior_guards and (curr_has_calls or c_fall is not None):
+                        active_guards: List[Tuple[ast.AST, int]] = []
+                        for prev_pat, prev_calls, had_uncertain_intercept in prior_guards:
+                            active_guards.append((prev_pat, prev_calls))
+                            if (
+                                had_uncertain_intercept
+                                and self._patterns_can_both_match(prev_pat, case.pattern) is not False
+                            ):
+                                stmt_proven = False
                         prefix_calls, compat_proven = self._compatible_prior_guard_calls(
-                            prior_guards, case.pattern
+                            active_guards, case.pattern
                         )
                         if not compat_proven:
                             stmt_proven = False
@@ -485,14 +545,27 @@ class RecursionAnalyzer:
                     if c_fall is not None:
                         match_fall = self._max_opt(match_fall, case_prefix + c_fall)
 
-                    if guard_calls > 0:
-                        prior_guards.append((case.pattern, guard_calls))
-                    if self._is_irrefutable_match_pattern(case.pattern) and case.guard is None:
-                        is_exhaustive = True
-                        break
+                    if case.guard is None:
+                        retained_guards: List[Tuple[ast.AST, int, bool]] = []
+                        for prev_pat, prev_calls, prev_uncertain in prior_guards:
+                            covered = self._pattern_covers(case.pattern, prev_pat)
+                            if covered is True:
+                                continue
+                            retained_guards.append((prev_pat, prev_calls, prev_uncertain or (covered is None)))
+                        prior_guards = retained_guards
+                        prior_unguarded.append(case.pattern)
+                        if self._is_irrefutable_match_pattern(case.pattern):
+                            is_exhaustive = True
+                            break
+                    elif guard_calls > 0:
+                        prior_guards.append((case.pattern, guard_calls, False))
 
                 if not is_exhaustive:
-                    fallout_guards, fallout_proven = self._max_compatible_guard_calls(prior_guards)
+                    if any(u for _, _, u in prior_guards):
+                        stmt_proven = False
+                    fallout_guards, fallout_proven = self._max_compatible_guard_calls(
+                        [(pat, calls) for pat, calls, _ in prior_guards]
+                    )
                     if not fallout_proven:
                         stmt_proven = False
                     match_fall = self._max_opt(match_fall, fallout_guards)
@@ -589,27 +662,6 @@ class RecursionAnalyzer:
                     e_term, e_fall, e_proven = self._analyze_path_calls(
                         stmt.orelse, func_name, eager_annotations=eager_annotations
                     )
-                # Count calls in the test condition (always evaluated)
-                test_calls = self._count_calls_in_expr(stmt.test, func_name, eager_annotations=eager_annotations)
-                # Either body executes OR orelse executes
-                body_calls = self._calculate_worst_case_branches(
-                    stmt.body, func_name, eager_annotations=eager_annotations
-                )
-                orelse_calls = (
-                    self._calculate_worst_case_branches(stmt.orelse, func_name, eager_annotations=eager_annotations)
-                    if stmt.orelse
-                    else 0
-                )
-                calls_on_path += test_calls + max(body_calls, orelse_calls)
-
-            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
-                # If a loop has a recursive call, it will execute repeatedly per frame
-                loop_calls = self._calculate_worst_case_branches(
-                    stmt.body, func_name, eager_annotations=eager_annotations
-                )
-                if loop_calls > 0:
-                    # Enclosed in loop, will be handled by in_loop flag
-                    calls_on_path += loop_calls
                 else:
                     e_term, e_fall, e_proven = None, 0, True
                 stmt_proven = b_proven and e_proven
@@ -686,27 +738,6 @@ class RecursionAnalyzer:
                 stmt_proven = b_proven
                 stmt_term = (header_calls + b_term) if b_term is not None else None
                 stmt_fall = (header_calls + b_fall) if b_fall is not None else None
-                calls_on_path += self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
-
-            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
-                calls_on_path += self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
-
-            elif isinstance(stmt, ast.Expr):
-                calls_on_path += self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
-
-            elif isinstance(stmt, ast.Return):
-                if stmt.value:
-                    calls_on_path += self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
-
-            elif isinstance(stmt, ast.ClassDef):
-                header_exprs = list(stmt.decorator_list) + list(stmt.bases) + [kw.value for kw in stmt.keywords]
-                calls_on_path += sum(
-                    self._count_calls_in_expr(expr, func_name, eager_annotations=eager_annotations)
-                    for expr in header_exprs
-                )
-                calls_on_path += self._calculate_worst_case_branches(
-                    stmt.body, func_name, eager_annotations=eager_annotations
-                )
 
             elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 def_exprs = (
@@ -729,10 +760,6 @@ class RecursionAnalyzer:
                 fallthrough = fallthrough + stmt_fall
             else:
                 fallthrough = None
-                calls_on_path += sum(
-                    self._count_calls_in_expr(expr, func_name, eager_annotations=eager_annotations)
-                    for expr in def_exprs
-                )
 
         return terminated, fallthrough, is_proven
 
@@ -762,11 +789,6 @@ class RecursionAnalyzer:
             self._count_calls_in_expr(child, func_name, eager_annotations=eager_annotations)
             for child in ast.iter_child_nodes(node)
         )
-        count = 0
-        for child in iter_execution_nodes([node], scope="function", eager_annotations=eager_annotations):
-            if self._is_recursive_call(child, func_name):
-                count += 1
-        return count
 
     def _check_recursion_in_loop(
         self, func_node: ast.AST, func_name: str, eager_annotations: bool = True

@@ -861,8 +861,55 @@ class LoopAnalyzer:
         ):
             return None
         # Calls may mutate an input-derived endpoint (for example, append to
-        # the collection used by len(arr)); continue may bypass progress.
-        if any(isinstance(n, (ast.Call, ast.Continue)) for n in body_nodes):
+        # the collection used by len(arr)); continue may bypass progress. A
+        # direct self-recursive call is the exception: it executes in a
+        # separate invocation frame and cannot rebind this invocation's local
+        # loop counter or its literal/invariant endpoint.
+        enclosing_function = None
+        if self._root is not None:
+            for candidate in ast.walk(self._root):
+                if isinstance(candidate, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+                    scoped_node is while_node
+                    for scoped_node in iter_scope_nodes(candidate.body)
+                ):
+                    enclosing_function = candidate.name
+                    break
+
+        recursive_name_is_shadowed = (
+            enclosing_function is None
+            or any(
+                isinstance(n, ast.Name)
+                and isinstance(n.ctx, (ast.Store, ast.Del))
+                and n.id == enclosing_function
+                for n in iter_scope_nodes(
+                    next(
+                        (
+                            candidate.body
+                            for candidate in ast.walk(self._root)
+                            if isinstance(candidate, (ast.FunctionDef, ast.AsyncFunctionDef))
+                            and candidate.name == enclosing_function
+                            and any(
+                                scoped_node is while_node
+                                for scoped_node in iter_scope_nodes(candidate.body)
+                            )
+                        ),
+                        [],
+                    )
+                )
+            )
+        )
+        if any(
+            isinstance(n, ast.Continue)
+            or (
+                isinstance(n, ast.Call)
+                and not (
+                    isinstance(n.func, ast.Name)
+                    and n.func.id == enclosing_function
+                    and not recursive_name_is_shadowed
+                )
+            )
+            for n in body_nodes
+        ):
             return None
         # Only the built-in len() call is treated as a statically stable
         # input-size expression; arbitrary calls may mutate or vary the bound.

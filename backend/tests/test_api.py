@@ -41,7 +41,6 @@ def test_analyze_valid_code(client: TestClient):
 
 
 @pytest.mark.parametrize(
-@pytest.mark.parametrize(
     "code",
     [
         "def poll(ready):\n    while ready:\n        check_status()\n",

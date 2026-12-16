@@ -760,6 +760,24 @@ class LoopAnalyzer:
         cond_str = ast.unparse(node.test) if hasattr(ast, "unparse") else "condition"
         has_break = _has_own_break(node)
 
+        # A literal false condition proves that the loop body executes zero
+        # times. Its else suite still runs, so Unknown would incorrectly poison
+        # the enclosing cost even though the loop itself is constant-time.
+        if isinstance(node.test, ast.Constant) and not bool(node.test.value):
+            return LoopInfo(
+                loop_id=loop_id,
+                loop_type="while",
+                lineno=lineno,
+                depth=depth,
+                parent_id=parent.loop_id if parent else None,
+                variable=None,
+                iterable_str=cond_str,
+                bound_symbol="constant",
+                complexity_class="O(1)",
+                reasoning="The literal condition is false, so the loop body executes zero times.",
+                has_break=has_break,
+            )
+
         is_halving, is_doubling, is_binary_search, var_modified = self._inspect_while_body(node)
         if is_halving and not self._has_guaranteed_while_update(
             node.body, var_modified, (ast.FloorDiv, ast.Div, ast.RShift)

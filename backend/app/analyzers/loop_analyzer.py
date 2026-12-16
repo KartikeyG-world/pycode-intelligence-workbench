@@ -761,6 +761,14 @@ class LoopAnalyzer:
         has_break = _has_own_break(node)
 
         is_halving, is_doubling, is_binary_search, var_modified = self._inspect_while_body(node)
+        if is_halving and not self._has_guaranteed_while_update(
+            node.body, var_modified, (ast.FloorDiv, ast.Div, ast.RShift)
+        ):
+            is_halving = False
+        if is_doubling and not self._has_guaranteed_while_update(
+            node.body, var_modified, (ast.Mult, ast.LShift)
+        ):
+            is_doubling = False
         condition_names = {
             n.id for n in ast.walk(node.test) if isinstance(n, ast.Name)
         }
@@ -833,6 +841,53 @@ class LoopAnalyzer:
             is_binary_search=is_binary_search,
             has_break=has_break,
         )
+
+    def _has_guaranteed_while_update(
+        self,
+        statements: List[ast.stmt],
+        variable: Optional[str],
+        operators: Tuple[type, ...],
+    ) -> bool:
+        """Whether every continuing path through a loop body performs this update."""
+        if variable is None:
+            return False
+
+        def is_update(statement: ast.stmt) -> bool:
+            if (
+                isinstance(statement, ast.AugAssign)
+                and isinstance(statement.target, ast.Name)
+                and statement.target.id == variable
+                and isinstance(statement.op, operators)
+            ):
+                return True
+            if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+                target = statement.targets[0]
+                value = statement.value
+                return (
+                    isinstance(target, ast.Name)
+                    and target.id == variable
+                    and isinstance(value, ast.BinOp)
+                    and isinstance(value.left, ast.Name)
+                    and value.left.id == variable
+                    and isinstance(value.op, operators)
+                )
+            return False
+
+        for statement in statements:
+            if is_update(statement):
+                return True
+            if isinstance(statement, ast.If) and statement.orelse:
+                if self._has_guaranteed_while_update(
+                    statement.body, variable, operators
+                ) and self._has_guaranteed_while_update(
+                    statement.orelse, variable, operators
+                ):
+                    return True
+            # A continue in any branch can start the next iteration before a
+            # later update, so statements after it cannot prove progress.
+            if any(isinstance(node, ast.Continue) for node in iter_scope_nodes([statement])):
+                return False
+        return False
 
     def _proven_linear_while_bound(self, while_node: ast.While) -> Optional[Tuple[str, str, str]]:
         """Return a linear/constant bound only for a simple, unconditional progress update.

@@ -14,7 +14,7 @@ def test_health_endpoint(client: TestClient):
 def test_analyze_valid_code(client: TestClient):
     payload = {
         "title": "Pair Finder",
-        "code": """def find_pairs(arr):
+        "code": """def find_pairs(arr: list[int]):
     n = len(arr)
     for i in range(n):
         for j in range(i + 1, n):
@@ -29,13 +29,18 @@ def test_analyze_valid_code(client: TestClient):
     assert data["persistence_status"] == "saved"
     assert data["persistence_warning"] is None
     assert isinstance(data["submission_id"], str) and len(data["submission_id"]) > 0
+    # ``arr`` is annotated so len() has an established built-in receiver and
+    # the endpoint still returns a complete, high-confidence result; on an
+    # unannotated parameter the receiver is unproven (issue #125).
     assert data["time_complexity"] == "O(n²)"
     assert data["confidence"] == "HIGH"
+    assert data["analysis_status"] == "COMPLETE"
     assert "Two nested loops" in data["complexity_reasoning"]
     assert len(data["structure"]["nodes"]) > 0
     assert len(data["graph"]["growth_points"]) > 0
 
 
+@pytest.mark.parametrize(
 @pytest.mark.parametrize(
     "code",
     [
@@ -57,6 +62,78 @@ def test_analyze_api_reports_unproven_while_bounds_as_partial(client: TestClient
     assert data["confidence"] in ("MEDIUM", "LOW")
     assert data["limitations"]
     assert any("no statically proven iteration bound" in item for item in data["limitations"])
+
+
+@pytest.mark.parametrize(
+    "loop,call,known_work,reason",
+    [
+        pytest.param("range(n)", "sum(*rows)", "O(n)", "unresolved arity", id="starred-sum"),
+        pytest.param("range(3)", "sum(*rows)", "O(1)", "unresolved arity", id="fixed-loop"),
+        pytest.param("range(3)", "sum(*rows, [])", "O(1)", "unresolved arity", id="starred-list-sum"),
+        pytest.param("range(3)", "sum(rows, [])", "O(n)", "modeled outer work", id="list-sum"),
+        pytest.param("range(n)", "max(*rows)", "O(n)", "unresolved arity", id="starred-max"),
+        pytest.param("range(n)", "transform(rows)", "O(n)", "unresolved external call", id="external"),
+    ],
+)
+def test_analyze_unresolved_call_inside_loop(client: TestClient, loop, call, known_work, reason):
+    response = client.post("/api/analyze", json={
+        "code": f"def process(rows, n):\n    for _ in {loop}:\n        {call}\n",
+    })
+
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["success"] is True
+    assert data["analysis_status"] == "PARTIAL"
+    assert data["analysis_complete"] is False
+    assert data["cost_model_complete"] is False
+    assert data["time_complexity"].startswith("Unknown")
+    assert data["known_time_complexity"] == known_work
+
+    operation = call.split("(", 1)[0]
+    (unresolved_cost,) = data["unresolved_costs"]
+    assert unresolved_cost["operation"] == operation
+    assert unresolved_cost["line"] == 3
+    assert unresolved_cost["context"] == "loop"
+    assert unresolved_cost["loop_depth"] == 1
+    assert reason in unresolved_cost["reason"]
+
+    (function,) = data["function_analyses"]
+    (unresolved_call,) = function["unresolved_calls"]
+    assert unresolved_call["callee_name"] == operation
+    assert unresolved_call["lineno"] == 3
+
+
+def test_analyze_unresolved_sum_preserves_nested_loop_work(client: TestClient):
+    response = client.post("/api/analyze", json={
+        "code": """def process(rows, n):
+    for _ in range(n):
+        for _ in range(n):
+            sum(rows, [])
+""",
+    })
+
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["analysis_status"] == "PARTIAL"
+    assert data["known_time_complexity"] == "O(n²)"
+    (unresolved_cost,) = data["unresolved_costs"]
+    assert unresolved_cost["operation"] == "sum"
+    assert unresolved_cost["loop_depth"] == 2
+
+
+def test_analyze_fibonacci_reports_upper_bound_without_false_tight_bound(client: TestClient):
+    response = client.post("/api/analyze", json={
+        "title": "Fibonacci",
+        "code": "def fib(n):\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\n",
+    })
+    assert response.status_code == 200
+    data = response.json()
+    assert data["success"] is True
+    assert data["recurrence"]["expression"] == "T(n) = T(n - 1) + T(n - 2) + Θ(1)"
+    assert data["time_complexity"] == data["recursion"]["solved_time"] == "O(2^n)"
+    assert data["tight_bound"] == data["recursion"]["tight_bound"] == "Unknown"
+    assert data["confidence"] == data["recursion"]["confidence"] == "HIGH"
+    assert data["space_breakdown"]["recursion_stack"] == "O(n)"
 
 
 def test_analyze_recursive_range_reports_fixed_branching(client: TestClient):

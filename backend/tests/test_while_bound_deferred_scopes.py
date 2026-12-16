@@ -153,14 +153,25 @@ def test_direct_binary_search_is_still_detected():
     assert loop.complexity_class == "O(log n)"
 
 
-def test_direct_update_inside_compound_statement_still_counts():
+def test_conditional_halving_is_not_assumed_logarithmic():
     loop = _loop("""
-        def process(n):
+        def process(n, flag):
             while n > 1:
-                if n % 2:
-                    n -= 1
-                else:
+                if flag:
                     n //= 2
+    """)
+    assert loop.is_halving is False
+    assert loop.complexity_class == "Unknown"
+
+
+def test_halving_on_every_branch_is_logarithmic():
+    loop = _loop("""
+        def process(n, flag):
+            while n > 1:
+                if flag:
+                    n //= 2
+                else:
+                    n = n // 2
     """)
     assert loop.is_halving is True
     assert loop.complexity_class == "O(log n)"

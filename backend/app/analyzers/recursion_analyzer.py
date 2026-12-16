@@ -445,6 +445,8 @@ class RecursionAnalyzer:
 
         max_calls, group_proven = cls._max_compatible_guard_calls(active)
         return max_calls, (proven and group_proven)
+
+    @staticmethod
     def _loop_repeated_nodes(loop_node: ast.AST) -> List[ast.AST]:
         """Returns AST nodes evaluated repeatedly per loop iteration.
 
@@ -485,8 +487,6 @@ class RecursionAnalyzer:
         fallthrough: Optional[int] = 0
         is_proven = True
         try_star_cls = getattr(ast, "TryStar", None)
-        calls_on_path = 0
-        try_types: Tuple[type, ...] = (ast.Try,) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ())
 
         for stmt in stmts:
             if fallthrough is None:
@@ -686,29 +686,6 @@ class RecursionAnalyzer:
                     (prefix + loop_fall_calls + e_term) if e_term is not None else None,
                 )
                 stmt_fall = (prefix + loop_fall_calls + e_fall) if e_fall is not None else None
-            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
-                iter_calls = self._count_calls_in_expr(stmt.iter, func_name, eager_annotations=eager_annotations)
-                loop_calls = self._calculate_worst_case_branches(
-                    stmt.body, func_name, eager_annotations=eager_annotations
-                )
-                orelse_calls = (
-                    self._calculate_worst_case_branches(stmt.orelse, func_name, eager_annotations=eager_annotations)
-                    if stmt.orelse
-                    else 0
-                )
-                calls_on_path += iter_calls + loop_calls + orelse_calls
-
-            elif isinstance(stmt, ast.While):
-                test_calls = self._count_calls_in_expr(stmt.test, func_name, eager_annotations=eager_annotations)
-                loop_calls = self._calculate_worst_case_branches(
-                    stmt.body, func_name, eager_annotations=eager_annotations
-                )
-                orelse_calls = (
-                    self._calculate_worst_case_branches(stmt.orelse, func_name, eager_annotations=eager_annotations)
-                    if stmt.orelse
-                    else 0
-                )
-                calls_on_path += test_calls + loop_calls + orelse_calls
 
             elif isinstance(stmt, (ast.With, ast.AsyncWith)):
                 ctx_calls = sum(
@@ -741,48 +718,6 @@ class RecursionAnalyzer:
                     else 0
                 )
                 stmt_term, stmt_fall = calls, None
-                body_calls = self._calculate_worst_case_branches(
-                    stmt.body, func_name, eager_annotations=eager_annotations
-                )
-                calls_on_path += ctx_calls + body_calls
-
-            elif isinstance(stmt, try_types):
-                try_normal = self._calculate_worst_case_branches(
-                    stmt.body, func_name, eager_annotations=eager_annotations
-                ) + (
-                    self._calculate_worst_case_branches(stmt.orelse, func_name, eager_annotations=eager_annotations)
-                    if stmt.orelse
-                    else 0
-                )
-                handler_max = max(
-                    (
-                        self._calculate_worst_case_branches(h.body, func_name, eager_annotations=eager_annotations)
-                        for h in stmt.handlers
-                    ),
-                    default=0,
-                )
-                final_calls = (
-                    self._calculate_worst_case_branches(stmt.finalbody, func_name, eager_annotations=eager_annotations)
-                    if stmt.finalbody
-                    else 0
-                )
-                calls_on_path += max(try_normal, handler_max) + final_calls
-
-            elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
-                subj_calls = self._count_calls_in_expr(stmt.subject, func_name, eager_annotations=eager_annotations)
-                case_max = max(
-                    (
-                        (
-                            self._count_calls_in_expr(c.guard, func_name, eager_annotations=eager_annotations)
-                            if c.guard
-                            else 0
-                        )
-                        + self._calculate_worst_case_branches(c.body, func_name, eager_annotations=eager_annotations)
-                        for c in stmt.cases
-                    ),
-                    default=0,
-                )
-                calls_on_path += subj_calls + case_max
 
             elif isinstance(stmt, (ast.Assign, ast.AugAssign)):
                 stmt_fall = self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
@@ -790,8 +725,6 @@ class RecursionAnalyzer:
             elif isinstance(stmt, ast.AnnAssign):
                 if stmt.value is not None:
                     stmt_fall = self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
-                if stmt.value:
-                    calls_on_path += self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
 
             elif isinstance(stmt, ast.Expr):
                 stmt_fall = self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
@@ -808,13 +741,6 @@ class RecursionAnalyzer:
                     self._count_calls_in_expr(t, func_name, eager_annotations=eager_annotations) for t in stmt.targets
                 )
 
-            elif isinstance(stmt, ast.Raise):
-                if stmt.exc:
-                    calls_on_path += self._count_calls_in_expr(stmt.exc, func_name, eager_annotations=eager_annotations)
-
-            elif isinstance(stmt, ast.Assert):
-                calls_on_path += self._count_calls_in_expr(stmt.test, func_name, eager_annotations=eager_annotations)
-
             elif isinstance(stmt, ast.ClassDef):
                 header_exprs = list(stmt.decorator_list) + list(stmt.bases) + [kw.value for kw in stmt.keywords]
                 header_calls = sum(
@@ -827,10 +753,6 @@ class RecursionAnalyzer:
                 stmt_proven = b_proven
                 stmt_term = (header_calls + b_term) if b_term is not None else None
                 stmt_fall = (header_calls + b_fall) if b_fall is not None else None
-                body_calls = self._calculate_worst_case_branches(
-                    stmt.body, func_name, eager_annotations=eager_annotations
-                )
-                calls_on_path += header_calls + body_calls
 
             elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 def_exprs = (

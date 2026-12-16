@@ -1042,8 +1042,8 @@ def while_else(n):
     assert len(else_rels) == 1
     assert else_rels[0].reduction_type == "linear_decrement"
     assert else_rels[0].branching_factor == 1
-    assert else_rels[0].solved_complexity.big_o == "O(n²)"
-    assert analyzer.analyze(ast.parse(while_else)).time_complexity == "O(n²)"
+    assert else_rels[0].solved_complexity.big_o == "O(n)"
+    assert analyzer.analyze(ast.parse(while_else)).time_complexity == "O(n)"
 
     while_nested = """
 def while_nested(n):

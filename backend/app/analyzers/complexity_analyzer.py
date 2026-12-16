@@ -179,7 +179,7 @@ class ComplexityAnalyzer:
                 if limitation not in analysis_limitations:
                     analysis_limitations.append(limitation)
 
-        provenance = collect_analysis_provenance() main
+        provenance = collect_analysis_provenance()
 
         return AnalyzeResponse(
             success=(confidence != "UNSUPPORTED"),

@@ -1878,6 +1878,95 @@ def walk_uncertain(n, mode):
     assert res.unresolved_costs
 
 
+def test_match_joint_or_pattern_feasibility_avoids_overcount(analyzer, parser):
+    """Pairwise-overlapping OR patterns without a shared value must not all be summed on one path."""
+    pairwise_only_code = """
+def walk(n, mode):
+    if n <= 0:
+        return 0
+    match mode:
+        case 1 | 2 if walk(n - 1, mode):
+            return 0
+        case 2 | 3 if walk(n - 1, mode):
+            return 0
+        case 1 | 3 if walk(n - 1, mode):
+            return 0
+"""
+    tree, err = parser.parse_code(pairwise_only_code)
+    assert err is None
+
+    rels = RecursionAnalyzer().analyze(tree)
+    assert len(rels) == 1
+    assert rels[0].branching_factor == 2
+    assert rels[0].total_call_sites == 3
+    assert rels[0].is_solved is True
+    assert rels[0].recurrence_str == "T(n) = 2T(n - 1) + Θ(1)"
+    assert rels[0].solved_complexity.big_o == "O(2^n)"
+
+    res = analyzer.analyze(tree)
+    assert res.analysis_status == "COMPLETE"
+    assert res.time_complexity == "O(2^n)"
+    assert res.recurrence.branching_factor == 2
+    assert res.recurrence.total_call_sites == 3
+    assert res.recurrence.expression == "T(n) = 2T(n - 1) + Θ(1)"
+
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/analyze",
+            json={"title": "Issue 114 Joint OR Feasibility", "code": pairwise_only_code},
+        )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["success"] is True
+    assert data["analysis_status"] == "COMPLETE"
+    assert data["time_complexity"] == "O(2^n)"
+    assert data["recurrence"]["branching_factor"] == 2
+    assert data["recurrence"]["total_call_sites"] == 3
+    assert data["recurrence"]["expression"] == "T(n) = 2T(n - 1) + Θ(1)"
+
+    # When a single common value IS shared across all three OR patterns (2), all 3 guards can execute.
+    common_value_code = """
+def walk_common(n, mode):
+    if n <= 0:
+        return 0
+    match mode:
+        case 1 | 2 if walk_common(n - 1, mode):
+            return 0
+        case 2 | 3 if walk_common(n - 1, mode):
+            return 0
+        case 2 | 4 if walk_common(n - 1, mode):
+            return 0
+"""
+    rels_common = RecursionAnalyzer().analyze(ast.parse(common_value_code))
+    assert len(rels_common) == 1
+    assert rels_common[0].branching_factor == 3
+    assert analyzer.analyze(ast.parse(common_value_code)).time_complexity == "O(3^n)"
+
+    # Unproven structural OR patterns report partial/unsupported rather than a complete bound.
+    unproven_or_code = """
+def walk_structural_or(n, mode):
+    if n <= 0:
+        return 0
+    match mode:
+        case Box(1) | Box(2) if walk_structural_or(n - 1, mode):
+            return 0
+        case Box(2) | Box(3) if walk_structural_or(n - 1, mode):
+            return 0
+        case Box(1) | Box(3):
+            return walk_structural_or(n - 1, mode)
+"""
+    rels_unproven = RecursionAnalyzer().analyze(ast.parse(unproven_or_code))
+    assert len(rels_unproven) == 1
+    assert rels_unproven[0].reduction_type == "unknown"
+    assert rels_unproven[0].is_solved is False
+
+    res_unproven = analyzer.analyze(ast.parse(unproven_or_code))
+    assert res_unproven.analysis_status in ("PARTIAL", "UNSUPPORTED")
+    assert res_unproven.analysis_complete is False
+    assert res_unproven.time_complexity.startswith("Unknown")
 
 
 def test_memoization_decorator_provenance_verified(analyzer, parser):

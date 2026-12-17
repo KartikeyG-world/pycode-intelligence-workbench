@@ -392,59 +392,227 @@ class RecursionAnalyzer:
         return None
 
     @classmethod
-    def _max_compatible_guard_calls(cls, entries: List[Tuple[ast.AST, int]]) -> Tuple[int, bool]:
-        """Compute max cumulative guard calls across mutually compatible prior guarded cases."""
-        n = len(entries)
-        if n == 0:
-            return 0, True
-        if n == 1:
-            return entries[0][1], True
+    def _flatten_match_or(cls, pattern: ast.AST, limit: int = 32) -> Optional[List[ast.AST]]:
+        """Flatten nested `MatchOr` and `MatchAs` wrappers into atomic pattern branches."""
+        out: List[ast.AST] = []
+        stack: List[ast.AST] = [pattern]
+        while stack:
+            cur = cls._unwrap_match_as(stack.pop())
+            if hasattr(ast, "MatchOr") and isinstance(cur, ast.MatchOr):
+                for sub in reversed(cur.patterns):
+                    stack.append(sub)
+            else:
+                out.append(cur)
+                if len(out) > limit:
+                    return None
+        return out
 
+    @classmethod
+    def _pattern_matches_literal(cls, pattern: ast.AST, val: Any) -> Optional[bool]:
+        """Return whether `pattern` matches concrete scalar `val` (`None` if statically unknown)."""
+        if cls._is_irrefutable_match_pattern(pattern):
+            return True
+        pattern = cls._unwrap_match_as(pattern)
+        if hasattr(ast, "MatchOr") and isinstance(pattern, ast.MatchOr):
+            outcomes = [cls._pattern_matches_literal(sub, val) for sub in pattern.patterns]
+            if True in outcomes:
+                return True
+            if all(o is False for o in outcomes):
+                return False
+            return None
+        if hasattr(ast, "MatchSingleton") and isinstance(pattern, ast.MatchSingleton):
+            return val is pattern.value
+        ok, lit = cls._match_literal_value(pattern)
+        if ok:
+            return cls._match_literals_equal(val, lit)
+        container_nodes = tuple(
+            node_cls
+            for node_cls in (getattr(ast, "MatchSequence", None), getattr(ast, "MatchMapping", None))
+            if node_cls is not None
+        )
+        if container_nodes and isinstance(pattern, container_nodes):
+            return False
+        return None
+
+    @classmethod
+    def _literal_candidates_for_pattern(cls, pattern: ast.AST) -> Optional[List[Any]]:
+        """Return all concrete candidate scalar values if `pattern` is solely a scalar literal/OR pattern."""
+        atoms = cls._flatten_match_or(pattern)
+        if atoms is None:
+            return None
+        candidates: List[Any] = []
+        for atom in atoms:
+            if hasattr(ast, "MatchSingleton") and isinstance(atom, ast.MatchSingleton):
+                candidates.append(atom.value)
+                continue
+            ok, lit = cls._match_literal_value(atom)
+            if not ok:
+                return None
+            candidates.append(lit)
+            # MatchValue(1) / MatchValue(0) also match bool True / False via `==`.
+            if not isinstance(lit, bool) and isinstance(lit, (int, float)):
+                if lit == 1:
+                    candidates.append(True)
+                elif lit == 0:
+                    candidates.append(False)
+        return candidates
+
+    @classmethod
+    def _patterns_jointly_feasible(
+        cls, required: List[ast.AST], excluded: Optional[List[ast.AST]] = None
+    ) -> Optional[bool]:
+        """Return whether one subject can match every `required` pattern and none of `excluded`."""
+        req_patterns = [cls._unwrap_match_as(p) for p in required if not cls._is_irrefutable_match_pattern(p)]
+        excl_raw = excluded or []
+        if any(cls._is_irrefutable_match_pattern(u) for u in excl_raw):
+            return False
+        excl_atoms: List[ast.AST] = []
+        for u in excl_raw:
+            flat_u = cls._flatten_match_or(u)
+            if flat_u is None:
+                return None
+            excl_atoms.extend(flat_u)
+
+        if not req_patterns:
+            return True
+
+        # Check scalar literal / OR patterns directly via finite candidate value intersection.
+        candidate_sets: List[Tuple[int, List[Any]]] = []
+        for idx, pat in enumerate(req_patterns):
+            cands = cls._literal_candidates_for_pattern(pat)
+            if cands is not None:
+                candidate_sets.append((idx, cands))
+
+        if candidate_sets:
+            _, smallest_cands = min(candidate_sets, key=lambda item: len(item[1]))
+            saw_unknown = False
+            for val in smallest_cands:
+                req_res = [cls._pattern_matches_literal(p, val) for p in req_patterns]
+                if False in req_res:
+                    continue
+                excl_res = [cls._pattern_matches_literal(u, val) for u in excl_atoms]
+                if True in excl_res:
+                    continue
+                if None in req_res or None in excl_res:
+                    saw_unknown = True
+                    continue
+                return True
+            return None if saw_unknown else False
+
+        # Expand fixed-size `MatchOr` combinations when small to handle sequence intersections cleanly.
+        flattened: List[List[ast.AST]] = []
+        total_combos = 1
+        for pat in req_patterns:
+            atoms = cls._flatten_match_or(pat)
+            if atoms is None:
+                return None
+            flattened.append(atoms)
+            total_combos *= len(atoms)
+            if total_combos > 32:
+                return None
+
+        if any(len(group) > 1 for group in flattened):
+            from itertools import product
+
+            saw_unknown = False
+            for combo in product(*flattened):
+                res = cls._patterns_jointly_feasible(list(combo), excl_atoms)
+                if res is True:
+                    return True
+                if res is None:
+                    saw_unknown = True
+            return None if saw_unknown else False
+
+        atoms = [group[0] for group in flattened]
+        for i in range(len(atoms)):
+            for j in range(i + 1, len(atoms)):
+                if cls._patterns_can_both_match(atoms[i], atoms[j]) is False:
+                    return False
+
+        if any(cls._pattern_covers(u, atom) is True for u in excl_atoms for atom in atoms):
+            return False
+
+        if hasattr(ast, "MatchSequence") and all(isinstance(a, ast.MatchSequence) for a in atoms):
+            if not any(isinstance(sub, ast.MatchStar) for a in atoms for sub in a.patterns):
+                lengths = {len(a.patterns) for a in atoms}
+                if len(lengths) > 1:
+                    return False
+                seq_len = next(iter(lengths))
+                if not excl_atoms:
+                    elem_outcomes = [
+                        cls._patterns_jointly_feasible([a.patterns[pos] for a in atoms])
+                        for pos in range(seq_len)
+                    ]
+                    if False in elem_outcomes:
+                        return False
+                    if all(o is True for o in elem_outcomes):
+                        return True
+                return None
+
+        if len(atoms) == 1 and not excl_atoms:
+            return True
+        if len(atoms) == 1:
+            if any(cls._patterns_can_both_match(u, atoms[0]) is not False for u in excl_atoms):
+                return None
+            return True
+        return None
+
+    @classmethod
+    def _max_compatible_guard_calls(
+        cls,
+        entries: List[Tuple[ast.AST, int]],
+        target_pattern: Optional[ast.AST] = None,
+        excluded_patterns: Optional[List[ast.AST]] = None,
+    ) -> Tuple[int, bool]:
+        """Compute max cumulative guard calls across jointly feasible ordered match paths."""
+        excluded = excluded_patterns or []
+        base_req: List[ast.AST] = [target_pattern] if target_pattern is not None else []
+        filtered: List[Tuple[ast.AST, int]] = []
         proven = True
-        incompatible: List[Set[int]] = [set() for _ in range(n)]
-        for i in range(n):
-            for j in range(i + 1, n):
-                compat = cls._patterns_can_both_match(entries[i][0], entries[j][0])
-                if compat is False:
-                    incompatible[i].add(j)
-                    incompatible[j].add(i)
-                elif compat is None:
-                    proven = False
 
-        if not any(incompatible):
-            return sum(c for _, c in entries), proven
+        for pat, calls in entries:
+            single_feas = cls._patterns_jointly_feasible([pat, *base_req], excluded)
+            if single_feas is False:
+                continue
+            if single_feas is None:
+                proven = False
+            filtered.append((pat, calls))
+
+        n = len(filtered)
+        if n == 0:
+            return 0, proven
+        if n == 1:
+            return filtered[0][1], proven
         if n > 12:
-            return sum(c for _, c in entries), False
+            return sum(c for _, c in filtered), False
 
-        def search(idx: int, chosen: Set[int]) -> int:
+        def search(idx: int, chosen_patterns: List[ast.AST], chosen_calls: int) -> int:
             if idx == n:
-                return sum(entries[k][1] for k in chosen)
-            best = search(idx + 1, chosen)
-            if not (chosen & incompatible[idx]):
-                chosen.add(idx)
-                best = max(best, search(idx + 1, chosen))
-                chosen.remove(idx)
-            return best
+                return chosen_calls
+            best = search(idx + 1, chosen_patterns, chosen_calls)
+            pat, calls = filtered[idx]
+            next_patterns = [*chosen_patterns, pat]
+            feas = cls._patterns_jointly_feasible(next_patterns + base_req, excluded)
+            if feas is False:
+                return best
+            if feas is None:
+                nonlocal proven
+                proven = False
+            return max(best, search(idx + 1, next_patterns, chosen_calls + calls))
 
-        return search(0, set()), proven
+        return search(0, [], 0), proven
 
     @classmethod
     def _compatible_prior_guard_calls(
-        cls, prior_guards: List[Tuple[ast.AST, int]], target_pattern: ast.AST
+        cls,
+        prior_guards: List[Tuple[ast.AST, int]],
+        target_pattern: ast.AST,
+        excluded_patterns: Optional[List[ast.AST]] = None,
     ) -> Tuple[int, bool]:
-        """Compute max guard calls from prior cases compatible with `target_pattern`."""
-        active: List[Tuple[ast.AST, int]] = []
-        proven = True
-        for prev_pat, prev_calls in prior_guards:
-            compat = cls._patterns_can_both_match(prev_pat, target_pattern)
-            if compat is False:
-                continue
-            if compat is None:
-                proven = False
-            active.append((prev_pat, prev_calls))
-
-        max_calls, group_proven = cls._max_compatible_guard_calls(active)
-        return max_calls, (proven and group_proven)
+        """Compute max guard calls from prior cases jointly feasible with `target_pattern`."""
+        return cls._max_compatible_guard_calls(
+            prior_guards, target_pattern=target_pattern, excluded_patterns=excluded_patterns
+        )
 
     @staticmethod
     def _loop_repeated_nodes(loop_node: ast.AST) -> List[ast.AST]:
@@ -517,7 +685,7 @@ class RecursionAnalyzer:
                 subj_calls = self._count_calls_in_expr(stmt.subject, func_name, eager_annotations=eager_annotations)
                 match_term: Optional[int] = None
                 match_fall: Optional[int] = None
-                prior_guards: List[Tuple[ast.AST, int, bool]] = []
+                prior_guards: List[Tuple[ast.AST, int]] = []
                 prior_unguarded: List[ast.AST] = []
                 is_exhaustive = False
 
@@ -533,21 +701,13 @@ class RecursionAnalyzer:
                     if not c_proven:
                         stmt_proven = False
 
-                    if any(self._pattern_covers(u_pat, case.pattern) is True for u_pat in prior_unguarded):
+                    if self._patterns_jointly_feasible([case.pattern], prior_unguarded) is False:
                         continue
 
                     curr_has_calls = (guard_calls + max(c_term or 0, c_fall or 0)) > 0
                     if prior_guards and (curr_has_calls or c_fall is not None):
-                        active_guards: List[Tuple[ast.AST, int]] = []
-                        for prev_pat, prev_calls, had_uncertain_intercept in prior_guards:
-                            active_guards.append((prev_pat, prev_calls))
-                            if (
-                                had_uncertain_intercept
-                                and self._patterns_can_both_match(prev_pat, case.pattern) is not False
-                            ):
-                                stmt_proven = False
                         prefix_calls, compat_proven = self._compatible_prior_guard_calls(
-                            active_guards, case.pattern
+                            prior_guards, case.pattern, excluded_patterns=prior_unguarded
                         )
                         if not compat_proven:
                             stmt_proven = False
@@ -561,25 +721,16 @@ class RecursionAnalyzer:
                         match_fall = self._max_opt(match_fall, case_prefix + c_fall)
 
                     if case.guard is None:
-                        retained_guards: List[Tuple[ast.AST, int, bool]] = []
-                        for prev_pat, prev_calls, prev_uncertain in prior_guards:
-                            covered = self._pattern_covers(case.pattern, prev_pat)
-                            if covered is True:
-                                continue
-                            retained_guards.append((prev_pat, prev_calls, prev_uncertain or (covered is None)))
-                        prior_guards = retained_guards
                         prior_unguarded.append(case.pattern)
                         if self._is_irrefutable_match_pattern(case.pattern):
                             is_exhaustive = True
                             break
                     elif guard_calls > 0:
-                        prior_guards.append((case.pattern, guard_calls, False))
+                        prior_guards.append((case.pattern, guard_calls))
 
                 if not is_exhaustive:
-                    if any(u for _, _, u in prior_guards):
-                        stmt_proven = False
                     fallout_guards, fallout_proven = self._max_compatible_guard_calls(
-                        [(pat, calls) for pat, calls, _ in prior_guards]
+                        prior_guards, excluded_patterns=prior_unguarded
                     )
                     if not fallout_proven:
                         stmt_proven = False

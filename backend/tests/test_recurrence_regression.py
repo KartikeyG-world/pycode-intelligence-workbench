@@ -189,10 +189,8 @@ def merge_sort(arr):
     
     # Linear merge work
     merged = []
-    i = 0
-    while i < len(left):
-        merged.append(left[i])
-        i += 1
+    for item in left:
+        merged.append(item)
     return merged
 """
     tree, err = parser.parse_code(code)
@@ -1044,8 +1042,8 @@ def while_else(n):
     assert len(else_rels) == 1
     assert else_rels[0].reduction_type == "linear_decrement"
     assert else_rels[0].branching_factor == 1
-    assert else_rels[0].solved_complexity.big_o == "O(n²)"
-    assert analyzer.analyze(ast.parse(while_else)).time_complexity == "O(n²)"
+    assert else_rels[0].solved_complexity.big_o == "O(n)"
+    assert analyzer.analyze(ast.parse(while_else)).time_complexity == "O(n)"
 
     while_nested = """
 def while_nested(n):

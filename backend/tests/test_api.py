@@ -41,6 +41,29 @@ def test_analyze_valid_code(client: TestClient):
 
 
 @pytest.mark.parametrize(
+    "code",
+    [
+        "def poll(ready):\n    while ready:\n        check_status()\n",
+        "def wait_forever():\n    while True:\n        pass\n",
+    ],
+)
+def test_analyze_api_reports_unproven_while_bounds_as_partial(client: TestClient, code: str):
+    response = client.post("/api/analyze", json={"title": "Unknown while bound", "code": code})
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["time_complexity"].startswith("Unknown")
+    assert data["known_time_complexity"] == "Unknown"
+    assert any(item["context"] == "while_loop" for item in data["unresolved_costs"])
+    assert all("Asynchronous iteration" not in item for item in data["limitations"])
+    assert data["analysis_status"] == "PARTIAL"
+    assert data["analysis_complete"] is False
+    assert data["confidence"] in ("MEDIUM", "LOW")
+    assert data["limitations"]
+    assert any("no statically proven iteration bound" in item for item in data["limitations"])
+
+
+@pytest.mark.parametrize(
     "loop,call,known_work,reason",
     [
         pytest.param("range(n)", "sum(*rows)", "O(n)", "unresolved arity", id="starred-sum"),

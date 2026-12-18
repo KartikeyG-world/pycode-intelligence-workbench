@@ -1,4 +1,5 @@
 import ast
+import sys
 import pytest
 from app.analyzers.ast_parser import SafeASTParser
 from app.analyzers.complexity_analyzer import ComplexityAnalyzer
@@ -1431,6 +1432,543 @@ def test_issue_115_dormant_callback_via_analyze_endpoint():
     fa = {f["name"]: f for f in data["function_analyses"]}
     assert fa["outer"]["is_recursive"] is False
     assert fa["outer"]["time_complexity"] == "O(1)"
+# ========================================================
+# PATH-SENSITIVE MATCH & TRY BRANCH COUNTING (ISSUE #114)
+# ========================================================
+
+ISSUE_114_REPRO_SOURCE = """
+def walk(n, mode):
+    if n <= 0:
+        return 0
+    match mode:
+        case 0:
+            return walk(n - 1, mode)
+        case _:
+            return walk(n - 1, mode)
+"""
+
+
+def test_match_mutually_exclusive_cases_have_branching_factor_1(analyzer, parser):
+    """Mutually exclusive match cases select one call per invocation, not total AST call sites."""
+    tree, err = parser.parse_code(ISSUE_114_REPRO_SOURCE)
+    assert err is None
+
+    rels = RecursionAnalyzer().analyze(tree)
+    assert len(rels) == 1
+    assert rels[0].branching_factor == 1
+    assert rels[0].total_call_sites == 2
+    assert rels[0].recurrence_str == "T(n) = T(n - 1) + Θ(1)"
+    assert rels[0].solved_complexity.big_o == "O(n)"
+
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n)"
+    assert res.recurrence.branching_factor == 1
+    assert res.recurrence.total_call_sites == 2
+    assert res.recurrence.expression == "T(n) = T(n - 1) + Θ(1)"
+    assert any("exactly 1 recursive subproblem" in step for step in res.recurrence.derivation_steps)
+
+
+def test_match_multiple_calls_in_single_case(analyzer, parser):
+    """Worst-case branching takes the max path count across cases (2 vs 1 -> 2, not 3)."""
+    code = """
+def walk(n, mode):
+    if n <= 0:
+        return 0
+    match mode:
+        case 0:
+            return walk(n - 1, mode) + walk(n - 1, mode)
+        case _:
+            return walk(n - 1, mode)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    rels = RecursionAnalyzer().analyze(tree)
+    assert len(rels) == 1
+    assert rels[0].branching_factor == 2
+    assert rels[0].total_call_sites == 3
+    assert rels[0].solved_complexity.big_o == "O(2^n)"
+
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(2^n)"
+    assert res.recurrence.branching_factor == 2
+    assert res.recurrence.total_call_sites == 3
+
+
+# ========================================================
+
+def test_match_guarded_cases_and_wildcard_paths(analyzer, parser):
+    """Guarded cases account for guard evaluations and fallthrough without overcounting case bodies."""
+    non_recursive_guards = """
+def walk(n, mode):
+    if n <= 0:
+        return 0
+    match mode:
+        case x if x > 10:
+            return walk(n - 1, x)
+        case _ if mode > 0:
+            return walk(n - 1, mode)
+        case _:
+            return walk(n - 1, mode)
+"""
+    rels1 = RecursionAnalyzer().analyze(ast.parse(non_recursive_guards))
+    assert len(rels1) == 1
+    assert rels1[0].branching_factor == 1
+    assert rels1[0].total_call_sites == 3
+    assert analyzer.analyze(ast.parse(non_recursive_guards)).time_complexity == "O(n)"
+
+    # Failing guard on case 0 + fallback case _ both run along one path -> 2 calls
+    recursive_guard_with_fallback = """
+def walk_guard(n, mode):
+    if n <= 0:
+        return 0
+    match mode:
+        case x if walk_guard(n - 1, x) > 0:
+            return 1
+        case _:
+            return walk_guard(n - 1, mode)
+"""
+    rels2 = RecursionAnalyzer().analyze(ast.parse(recursive_guard_with_fallback))
+    assert len(rels2) == 1
+    assert rels2[0].branching_factor == 2
+    assert rels2[0].total_call_sites == 2
+
+    # Non-returning case body followed by post-match recursive return -> 2 calls on path
+    fallthrough_after_match = """
+def walk_fallthrough(n, mode):
+    if n <= 0:
+        return 0
+    match mode:
+        case 0:
+            acc = walk_fallthrough(n - 1, mode)
+        case _:
+            acc = 0
+    return acc + walk_fallthrough(n - 1, mode)
+"""
+    rels3 = RecursionAnalyzer().analyze(ast.parse(fallthrough_after_match))
+    assert len(rels3) == 1
+    assert rels3[0].branching_factor == 2
+
+    # Exhaustive returning match followed by unreachable return -> 1 call on path
+    exhaustive_returning_match = """
+def walk_exhaustive(n, mode):
+    if n <= 0:
+        return 0
+    match mode:
+        case 0:
+            return walk_exhaustive(n - 1, mode)
+        case _:
+            return walk_exhaustive(n - 1, mode)
+    return walk_exhaustive(n - 1, mode)
+"""
+    rels4 = RecursionAnalyzer().analyze(ast.parse(exhaustive_returning_match))
+    assert len(rels4) == 1
+    assert rels4[0].branching_factor == 1
+    assert rels4[0].total_call_sites == 3
+
+
+def test_try_except_and_try_star_branching(analyzer, parser):
+    """try/except handlers are mutually exclusive; finally adds; except* can run multiple handlers."""
+    mutually_exclusive_handlers = """
+def parse_step(n, flag):
+    if n <= 0:
+        return 0
+    try:
+        step = n - 1
+    except ValueError:
+        return parse_step(n - 1, flag)
+    except TypeError:
+        return parse_step(n - 1, flag)
+    else:
+        return parse_step(n - 1, flag)
+"""
+    rels1 = RecursionAnalyzer().analyze(ast.parse(mutually_exclusive_handlers))
+    assert len(rels1) == 1
+    assert rels1[0].branching_factor == 1
+    assert rels1[0].total_call_sites == 3
+    assert analyzer.analyze(ast.parse(mutually_exclusive_handlers)).time_complexity == "O(n)"
+
+    try_with_finally = """
+def with_cleanup(n):
+    if n <= 0:
+        return 0
+    try:
+        return with_cleanup(n - 1)
+    finally:
+        with_cleanup(n - 1)
+"""
+    rels2 = RecursionAnalyzer().analyze(ast.parse(try_with_finally))
+    assert len(rels2) == 1
+    assert rels2[0].branching_factor == 2
+
+    if sys.version_info >= (3, 11):
+        try_star = """
+def handle_group(n):
+    if n <= 0:
+        return 0
+    try:
+        raise ExceptionGroup("errs", [ValueError(), TypeError()])
+    except* ValueError:
+        handle_group(n - 1)
+    except* TypeError:
+        handle_group(n - 1)
+    return 0
+"""
+        rels3 = RecursionAnalyzer().analyze(ast.parse(try_star))
+        assert len(rels3) == 1
+        assert rels3[0].branching_factor == 2
+        assert rels3[0].total_call_sites == 2
+
+
+def test_issue_114_match_branching_via_analyze_endpoint():
+    """Confirm POST /api/analyze classifies match cases by worst-case execution path."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    with TestClient(app) as client:
+        response = client.post("/api/analyze", json={"title": "Issue 114", "code": ISSUE_114_REPRO_SOURCE})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["success"] is True
+    assert data["time_complexity"] == "O(n)"
+    assert data["recurrence"]["branching_factor"] == 1
+    assert data["recurrence"]["total_call_sites"] == 2
+    assert data["recurrence"]["expression"] == "T(n) = T(n - 1) + Θ(1)"
+
+
+def test_match_disjoint_guarded_cases_do_not_accumulate(analyzer, parser):
+    """Mutually exclusive guarded match cases must not add guard calls to disjoint cases."""
+    disjoint_guarded_code = """
+def walk(n, mode):
+    if n <= 0:
+        return 0
+    match mode:
+        case 0 if walk(n - 1, mode) > 0:
+            return 0
+        case 1:
+            return walk(n - 1, mode)
+        case _:
+            return 0
+"""
+    tree, err = parser.parse_code(disjoint_guarded_code)
+    assert err is None
+
+    rels = RecursionAnalyzer().analyze(tree)
+    assert len(rels) == 1
+    assert rels[0].branching_factor == 1
+    assert rels[0].total_call_sites == 2
+    assert rels[0].is_solved is True
+    assert rels[0].recurrence_str == "T(n) = T(n - 1) + Θ(1)"
+    assert rels[0].solved_complexity.big_o == "O(n)"
+
+    res = analyzer.analyze(tree)
+    assert res.analysis_status == "COMPLETE"
+    assert res.time_complexity == "O(n)"
+    assert res.recurrence.branching_factor == 1
+    assert res.recurrence.total_call_sites == 2
+    assert res.recurrence.expression == "T(n) = T(n - 1) + Θ(1)"
+
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    with TestClient(app) as client:
+        response = client.post("/api/analyze", json={"title": "Issue 114 Disjoint Guard", "code": disjoint_guarded_code})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["success"] is True
+    assert data["analysis_status"] == "COMPLETE"
+    assert data["time_complexity"] == "O(n)"
+    assert data["recurrence"]["branching_factor"] == 1
+    assert data["recurrence"]["total_call_sites"] == 2
+    assert data["recurrence"]["expression"] == "T(n) = T(n - 1) + Θ(1)"
+
+    # At most one of two disjoint guarded literal patterns can match before reaching case _ -> max 2, not 3.
+    two_disjoint_guards_into_wildcard = """
+def walk_multi(n, mode):
+    if n <= 0:
+        return 0
+    match mode:
+        case 0 if walk_multi(n - 1, mode) > 0:
+            return 0
+        case 1 if walk_multi(n - 1, mode) > 0:
+            return 0
+        case _:
+            return walk_multi(n - 1, mode)
+"""
+    rels_multi = RecursionAnalyzer().analyze(ast.parse(two_disjoint_guards_into_wildcard))
+    assert len(rels_multi) == 1
+    assert rels_multi[0].branching_factor == 2
+    assert rels_multi[0].total_call_sites == 3
+    assert analyzer.analyze(ast.parse(two_disjoint_guards_into_wildcard)).time_complexity == "O(2^n)"
+
+
+
+
+def test_match_unproven_pattern_compatibility_is_partial(analyzer, parser):
+    """When guarded match pattern compatibility cannot be proven safely, stay conservative/partial."""
+    unproven_guarded_code = """
+def walk_unproven(n, mode):
+    if n <= 0:
+        return 0
+    match mode:
+        case Box(0) if walk_unproven(n - 1, mode) > 0:
+            return 0
+        case Box(1):
+            return walk_unproven(n - 1, mode)
+        case _:
+            return 0
+"""
+    tree, err = parser.parse_code(unproven_guarded_code)
+    assert err is None
+
+    rels = RecursionAnalyzer().analyze(tree)
+    assert len(rels) == 1
+    assert rels[0].reduction_type == "unknown"
+    assert rels[0].is_solved is False
+    assert rels[0].confidence == "UNSUPPORTED"
+
+    res = analyzer.analyze(tree)
+    assert res.analysis_status in ("PARTIAL", "UNSUPPORTED")
+    assert res.analysis_complete is False
+    assert res.recurrence.is_solved is False
+    assert res.time_complexity.startswith("Unknown")
+    assert res.tight_bound == "Unknown"
+    assert res.unresolved_costs
+
+
+def test_in_loop_recursion_initializes_loop_branching_cleanly(analyzer, parser):
+    """In-loop recursive analysis must consistently initialize loop_branching across all paths."""
+    code = """
+def loop_walk(n, mode):
+    if n <= 0:
+        return 0
+    for _ in range(n):
+        match mode:
+            case 0:
+                loop_walk(n - 1, mode)
+            case _:
+                pass
+    return 0
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    rels = RecursionAnalyzer().analyze(tree)
+    assert len(rels) == 1
+    assert rels[0].reduction_type == "in_loop"
+    assert rels[0].loop_branching is None
+
+    res = analyzer.analyze(tree)
+    assert res.analysis_status == "PARTIAL"
+    assert res.recurrence.is_solved is False
+
+
+def test_match_ordered_unguarded_subsumption_blocks_later_case(analyzer, parser):
+    """An earlier unguarded case consumes matching subjects and prevents later subsumed cases/guards."""
+    subsumed_code = """
+def walk(n, mode):
+    if n <= 0:
+        return 0
+    match mode:
+        case 0 if walk(n - 1, mode) > 0:
+            pass
+        case 0:
+            pass
+        case 0 if walk(n - 1, mode) > 0:
+            return walk(n - 1, mode)
+"""
+    tree, err = parser.parse_code(subsumed_code)
+    assert err is None
+
+    rels = RecursionAnalyzer().analyze(tree)
+    assert len(rels) == 1
+    assert rels[0].branching_factor == 1
+    assert rels[0].total_call_sites == 3
+    assert rels[0].is_solved is True
+    assert rels[0].recurrence_str == "T(n) = T(n - 1) + Θ(1)"
+    assert rels[0].solved_complexity.big_o == "O(n)"
+
+    res = analyzer.analyze(tree)
+    assert res.analysis_status == "COMPLETE"
+    assert res.time_complexity == "O(n)"
+    assert res.recurrence.branching_factor == 1
+    assert res.recurrence.total_call_sites == 3
+    assert res.recurrence.expression == "T(n) = T(n - 1) + Θ(1)"
+
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    with TestClient(app) as client:
+        response = client.post("/api/analyze", json={"title": "Issue 114 Ordered Match", "code": subsumed_code})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["success"] is True
+    assert data["analysis_status"] == "COMPLETE"
+    assert data["time_complexity"] == "O(n)"
+    assert data["recurrence"]["branching_factor"] == 1
+    assert data["recurrence"]["total_call_sites"] == 3
+    assert data["recurrence"]["expression"] == "T(n) = T(n - 1) + Θ(1)"
+
+    # Earlier unguarded `case 0:` retires prior `case 0 if ...` guard even before `case _:`.
+    retired_before_wildcard = """
+def walk_retired(n, mode):
+    if n <= 0:
+        return 0
+    match mode:
+        case 0 if walk_retired(n - 1, mode) > 0:
+            pass
+        case 0:
+            pass
+        case _:
+            return walk_retired(n - 1, mode)
+"""
+    rels_ret = RecursionAnalyzer().analyze(ast.parse(retired_before_wildcard))
+    assert len(rels_ret) == 1
+    assert rels_ret[0].branching_factor == 1
+    assert analyzer.analyze(ast.parse(retired_before_wildcard)).time_complexity == "O(n)"
+
+    # Partially overlapping `case 0 | 1 if ...` is NOT retired by narrower unguarded `case 0:` before `case 1:`.
+    partial_overlap = """
+def walk_partial_or(n, mode):
+    if n <= 0:
+        return 0
+    match mode:
+        case 0 | 1 if walk_partial_or(n - 1, mode) > 0:
+            return 0
+        case 0:
+            return 0
+        case 1:
+            return walk_partial_or(n - 1, mode)
+"""
+    rels_or = RecursionAnalyzer().analyze(ast.parse(partial_overlap))
+    assert len(rels_or) == 1
+    assert rels_or[0].branching_factor == 2
+    assert analyzer.analyze(ast.parse(partial_overlap)).time_complexity == "O(2^n)"
+
+
+def test_match_uncertain_ordered_subsumption_is_partial(analyzer, parser):
+    """When an intermediate unguarded pattern cannot be proven to retire a prior recursive guard, stay conservative."""
+    uncertain_order_code = """
+def walk_uncertain(n, mode):
+    if n <= 0:
+        return 0
+    match mode:
+        case Box(0) if walk_uncertain(n - 1, mode) > 0:
+            pass
+        case Box(0):
+            pass
+        case _:
+            return walk_uncertain(n - 1, mode)
+"""
+    tree, err = parser.parse_code(uncertain_order_code)
+    assert err is None
+
+    rels = RecursionAnalyzer().analyze(tree)
+    assert len(rels) == 1
+    assert rels[0].reduction_type == "unknown"
+    assert rels[0].is_solved is False
+    assert rels[0].confidence == "UNSUPPORTED"
+
+    res = analyzer.analyze(tree)
+    assert res.analysis_status in ("PARTIAL", "UNSUPPORTED")
+    assert res.analysis_complete is False
+    assert res.recurrence.is_solved is False
+    assert res.time_complexity.startswith("Unknown")
+    assert res.tight_bound == "Unknown"
+    assert res.unresolved_costs
+
+
+def test_match_joint_or_pattern_feasibility_avoids_overcount(analyzer, parser):
+    """Pairwise-overlapping OR patterns without a shared value must not all be summed on one path."""
+    pairwise_only_code = """
+def walk(n, mode):
+    if n <= 0:
+        return 0
+    match mode:
+        case 1 | 2 if walk(n - 1, mode):
+            return 0
+        case 2 | 3 if walk(n - 1, mode):
+            return 0
+        case 1 | 3 if walk(n - 1, mode):
+            return 0
+"""
+    tree, err = parser.parse_code(pairwise_only_code)
+    assert err is None
+
+    rels = RecursionAnalyzer().analyze(tree)
+    assert len(rels) == 1
+    assert rels[0].branching_factor == 2
+    assert rels[0].total_call_sites == 3
+    assert rels[0].is_solved is True
+    assert rels[0].recurrence_str == "T(n) = 2T(n - 1) + Θ(1)"
+    assert rels[0].solved_complexity.big_o == "O(2^n)"
+
+    res = analyzer.analyze(tree)
+    assert res.analysis_status == "COMPLETE"
+    assert res.time_complexity == "O(2^n)"
+    assert res.recurrence.branching_factor == 2
+    assert res.recurrence.total_call_sites == 3
+    assert res.recurrence.expression == "T(n) = 2T(n - 1) + Θ(1)"
+
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/analyze",
+            json={"title": "Issue 114 Joint OR Feasibility", "code": pairwise_only_code},
+        )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["success"] is True
+    assert data["analysis_status"] == "COMPLETE"
+    assert data["time_complexity"] == "O(2^n)"
+    assert data["recurrence"]["branching_factor"] == 2
+    assert data["recurrence"]["total_call_sites"] == 3
+    assert data["recurrence"]["expression"] == "T(n) = 2T(n - 1) + Θ(1)"
+
+    # When a single common value IS shared across all three OR patterns (2), all 3 guards can execute.
+    common_value_code = """
+def walk_common(n, mode):
+    if n <= 0:
+        return 0
+    match mode:
+        case 1 | 2 if walk_common(n - 1, mode):
+            return 0
+        case 2 | 3 if walk_common(n - 1, mode):
+            return 0
+        case 2 | 4 if walk_common(n - 1, mode):
+            return 0
+"""
+    rels_common = RecursionAnalyzer().analyze(ast.parse(common_value_code))
+    assert len(rels_common) == 1
+    assert rels_common[0].branching_factor == 3
+    assert analyzer.analyze(ast.parse(common_value_code)).time_complexity == "O(3^n)"
+
+    # Unproven structural OR patterns report partial/unsupported rather than a complete bound.
+    unproven_or_code = """
+def walk_structural_or(n, mode):
+    if n <= 0:
+        return 0
+    match mode:
+        case Box(1) | Box(2) if walk_structural_or(n - 1, mode):
+            return 0
+        case Box(2) | Box(3) if walk_structural_or(n - 1, mode):
+            return 0
+        case Box(1) | Box(3):
+            return walk_structural_or(n - 1, mode)
+"""
+    rels_unproven = RecursionAnalyzer().analyze(ast.parse(unproven_or_code))
+    assert len(rels_unproven) == 1
+    assert rels_unproven[0].reduction_type == "unknown"
+    assert rels_unproven[0].is_solved is False
+
+    res_unproven = analyzer.analyze(ast.parse(unproven_or_code))
+    assert res_unproven.analysis_status in ("PARTIAL", "UNSUPPORTED")
+    assert res_unproven.analysis_complete is False
+    assert res_unproven.time_complexity.startswith("Unknown")
+
+
 def test_memoization_decorator_provenance_verified(analyzer, parser):
     """Only functools.cache / functools.lru_cache with proven origin enable memoized
     recurrence solving; local or unimported cache-named decorators must not (issue #117).

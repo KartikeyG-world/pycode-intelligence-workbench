@@ -1,7 +1,8 @@
 import ast
 from typing import List, Dict, Any, Optional, Set, Tuple
 
-from app.analyzers.function_index import iter_scope_nodes
+from app.analyzers.async_iteration import AsyncBound, FiniteAsyncBounds
+from app.analyzers.function_index import FunctionIndex, iter_scope_nodes
 
 
 def _has_own_break(loop: ast.AST) -> bool:
@@ -28,6 +29,7 @@ class LoopInfo:
         is_dependent_on_outer: bool = False,
         dependent_degree: float = 1.0,
         has_break: bool = False,
+        async_bound: Optional[AsyncBound] = None,
     ):
         self.loop_id = loop_id
         self.loop_type = loop_type
@@ -45,6 +47,7 @@ class LoopInfo:
         self.is_dependent_on_outer = is_dependent_on_outer
         self.dependent_degree = dependent_degree
         self.has_break = has_break
+        self.async_bound = async_bound
         self.children: List["LoopInfo"] = []
 
     def to_dict(self) -> Dict[str, Any]:
@@ -65,6 +68,9 @@ class LoopInfo:
             "dependent_degree": self.dependent_degree,
             "has_break": self.has_break,
             "children": [child.to_dict() for child in self.children],
+            **({"async_cardinality": self.async_bound.to_dict() if self.async_bound else {
+                "status": "unresolved", "count": None, "provenance": None,
+            }} if self.loop_type in ("async_for", "async_comprehension") else {}),
         }
 
     def compute_tree_complexity(self) -> Any:
@@ -104,11 +110,24 @@ class LoopAnalyzer:
         self._scope_shadow_cache: Dict[int, Set[str]] = {}
         self._len_is_bound_anywhere: bool = False
         self._len_binding_cache: Dict[int, bool] = {}
+        self._finite_async: Optional[FiniteAsyncBounds] = None
+        self._async_scope: str = ""
+        self._async_scope_ids: Dict[int, str] = {}
+        self.fixed_async_collections: Set[int] = set()
 
-    def analyze(self, tree: ast.AST, skip_nested_functions: bool = False, module_tree: Optional[ast.Module] = None) -> List[LoopInfo]:
+    def analyze(
+        self, tree: ast.AST, skip_nested_functions: bool = False,
+        module_tree: Optional[ast.Module] = None, finite_async: Optional[FiniteAsyncBounds] = None,
+    ) -> List[LoopInfo]:
         self.loops = []
         self._loop_counter = 0
         self._root = tree
+        if finite_async is None and isinstance(tree, ast.Module):
+            finite_async = FiniteAsyncBounds(FunctionIndex.from_ast(tree))
+        self._finite_async = finite_async
+        self._async_scope_ids = finite_async.scope_ids if finite_async else {}
+        self._async_scope = self._async_scope_ids.get(id(tree), "")
+        self.fixed_async_collections = set()
 
         scope_key = id(tree)
         if scope_key in self._scope_shadow_cache:
@@ -153,7 +172,30 @@ class LoopAnalyzer:
         outer_vars: List[str],
         skip_nested_functions: bool = False,
     ):
-        if skip_nested_functions and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not skip_nested_functions:
+                previous_scope = self._async_scope
+                self._async_scope = self._async_scope_ids.get(id(node), "")
+                try:
+                    for stmt in node.body:
+                        self._process_node(stmt, current_parent, current_depth, outer_vars)
+                finally:
+                    self._async_scope = previous_scope
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
+            bound = self._finite_async.collection_bound(self._async_scope, node) if self._finite_async else None
+            if bound is not None:
+                self.fixed_async_collections.add(id(node))
+                loop = LoopInfo(
+                    loop_id=self._get_next_id(), loop_type="async_comprehension",
+                    lineno=node.lineno, depth=current_depth,
+                    parent_id=current_parent.loop_id if current_parent else None,
+                    iterable_str=ast.unparse(node.generators[0].iter),
+                    bound_symbol=str(bound.count), complexity_class="O(1)",
+                    reasoning=f"At most {bound.count} items from {bound.provenance}.",
+                    async_bound=bound,
+                )
+                (current_parent.children if current_parent else self.loops).append(loop)
             return
         if skip_nested_functions and isinstance(node, ast.ClassDef):
             # The class body runs when the class statement executes, at the
@@ -224,9 +266,13 @@ class LoopAnalyzer:
 
         has_break = _has_own_break(node)
 
-        bound_symbol = "unknown"
-        complexity_class = "Unknown"
-        reasoning = f"Asynchronous iteration over '{iterable_str}' with statically unbounded cardinality."
+        bound = self._finite_async.bound(self._async_scope, node.iter) if self._finite_async else None
+        bound_symbol = str(bound.count) if bound else "unknown"
+        complexity_class = "O(1)" if bound else "Unknown"
+        reasoning = (
+            f"At most {bound.count} items from {bound.provenance}."
+            if bound else f"Asynchronous iteration over '{iterable_str}' with statically unresolved cardinality."
+        )
 
         return LoopInfo(
             loop_id=loop_id,
@@ -242,6 +288,7 @@ class LoopAnalyzer:
             is_dependent_on_outer=False,
             dependent_degree=1.0,
             has_break=has_break,
+            async_bound=bound,
         )
 
     def _analyze_for_loop(

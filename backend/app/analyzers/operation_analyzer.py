@@ -1127,7 +1127,10 @@ class OperationAnalyzer:
 
         return shadowed_names
 
-    def analyze(self, tree: ast.AST, eager_annotations: Optional[bool] = None, module_tree: Optional[ast.Module] = None) -> OperationReport:
+    def analyze(
+        self, tree: ast.AST, eager_annotations: Optional[bool] = None,
+        module_tree: Optional[ast.Module] = None, fixed_async_collections: Optional[Set[int]] = None,
+    ) -> OperationReport:
         """Report for one lexical execution scope.
 
         ``tree`` is a module (its top-level code) or a function (its own
@@ -1146,7 +1149,10 @@ class OperationAnalyzer:
         walk = partial(iter_execution_nodes, scope=kind, eager_annotations=eager_annotations)
         shadowed_names = self.get_shadowed_names(body, tree=tree, module_tree=module_tree)
         comp_shadows = self.get_comprehension_shadows(body, tree=tree)
-        self._inspect_allocations(body, report, walk, shadowed_names=shadowed_names, comp_shadows=comp_shadows)
+        self._inspect_allocations(
+            body, report, walk, shadowed_names=shadowed_names, comp_shadows=comp_shadows,
+            fixed_async_collections=fixed_async_collections,
+        )
         self._inspect_calls_and_operations(body, report, walk, tree, module_tree, shadowed_names=shadowed_names)
         self._record_deferred_callbacks(body, report, kind, eager_annotations)
         return report
@@ -1247,6 +1253,7 @@ class OperationAnalyzer:
         walk: Walker = iter_execution_nodes,
         shadowed_names: Optional[Set[str]] = None,
         comp_shadows: Optional[Dict[int, Set[str]]] = None,
+        fixed_async_collections: Optional[Set[int]] = None,
     ):
         """Detects data structure creations like [0]*n, [[0]*n for _ in range(n)] and set/dict comprehensions."""
         shadowed = shadowed_names or set()
@@ -1282,6 +1289,9 @@ class OperationAnalyzer:
                     _is_constant_sized_iter(gen.iter, shadowed | comp_shadow_map.get(id(gen.iter), set()))
                     for gen in node.generators
                 )
+                if fixed_async_collections and id(node) in fixed_async_collections:
+                    # The async source proof also whitelists primitive elements.
+                    all_generators_constant = element_is_constant = True
                 is_matrix = has_dynamic_inner and not all_generators_constant
 
                 if is_matrix:

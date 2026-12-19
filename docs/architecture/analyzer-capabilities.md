@@ -617,3 +617,25 @@ When contributing new rules, adhere to the architectural layers:
 | New built-in or container cost | `backend/app/analyzers/cost_composer.py` | `backend/tests/test_interprocedural.py` |
 | New CFG branch or AST visitor | `backend/app/analyzers/cfg_builder.py` | `backend/tests/test_cfg_control_flow.py` |
 | New Halstead token categorization | `backend/app/analyzers/halstead_analyzer.py` | `backend/tests/test_halstead_metrics.py` |
+
+### Finite asynchronous iteration
+
+Asynchronous streams remain unresolved unless the source is proved finite from
+the submitted syntax. The whitelist covers direct calls to undecorated,
+parameterless module-local async generators defined before the consuming scope,
+with a straight-line sequence of literal yields and/or single yields over
+literal lists and tuples. A single identity async generator expression over a
+known source preserves the bound; primitive truth filters can only reduce it.
+Single-clause eager async list, set, and dict comprehensions are also recognized
+when their result expressions and filters are literals or the primitive
+iteration value. Sources with shadowing, rebinding, dynamic control flow,
+unproven import origins or arbitrary AsyncIterable behavior remain unresolved.
+
+Loop metadata exposes async_cardinality with status (exact, bounded, or
+unresolved), count (null when unresolved), and provenance. This is a bound on
+the number of source items or filtered comprehension candidates before
+collection deduplication. It is not a prediction of loop-body executions
+when the consumer exits early. A fixed
+number of iterations does not imply that each loop-body operation is constant.
+Generator creation remains deferred; it is distinct from advancing once or
+draining a source.

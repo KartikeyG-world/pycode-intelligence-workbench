@@ -666,14 +666,23 @@ class CostComposer:
             node_to_analyze,
             skip_nested_functions=True,
             module_tree=module_tree,
+            finite_async=self.call_graph.finite_async,
         )
         cost.loops = loops
+        fixed_async_collections = self.loop_analyzer.fixed_async_collections
+        all_loops = []
+        pending = list(loops)
+        while pending:
+            current = pending.pop()
+            all_loops.append(current)
+            pending.extend(current.children)
 
         # Analyze built-in operations, allocations, and loop-level patterns
         op_report = self.operation_analyzer.analyze(
             func_info.node,
             eager_annotations=self.index.eager_annotations,
             module_tree=module_tree,
+            fixed_async_collections=fixed_async_collections,
         )
 
         # Lambdas whose body does real work but is not invoked in a recognised
@@ -768,7 +777,7 @@ class CostComposer:
                         if site.callee_name == "sum":
                             loop_class = ComplexityClass.dominant_of(loop_class, ComplexityClass.linear())
                     else:
-                        if site.is_in_async_loop:
+                        if site.has_unknown_async_loop:
                             scaled_cost = ComplexityClass.unknown("Unknown async iteration cardinality")
                             loop_class = ComplexityClass.dominant_of(loop_class, scaled_cost)
                             if cost.confidence == "HIGH":
@@ -792,10 +801,10 @@ class CostComposer:
                                 "reason": f"Call to '{site.callee_name}' ({c_cost.big_o}) inside async comprehension with unknown stream cardinality",
                             })
                         elif c_cost > ComplexityClass.constant():
-                            loop_depth = max(1, site.loop_depth)
-                            multiplier = ComplexityClass.polynomial(float(loop_depth))
+                            loop_depth = site.loop_depth - site.finite_async_loop_depth
+                            multiplier = ComplexityClass.polynomial(float(loop_depth)) if loop_depth else ComplexityClass.constant()
                             is_independent = any(ac.get("category") == "INDEPENDENT_INPUT_SIZE" for ac in site.arg_classifications)
-                            if is_independent and c_cost.category == "linear":
+                            if loop_depth and is_independent and c_cost.category == "linear":
                                 scaled_cost = ComplexityClass.multi_variable("n*m")
                             else:
                                 scaled_cost = ComplexityClass.multiply(multiplier, c_cost)
@@ -857,8 +866,13 @@ class CostComposer:
             eager_annotations=self.index.eager_annotations,
         ):
             if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-                if any(getattr(g, "is_async", 0) == 1 for g in n.generators):
-                    async_comp_count += 1
+                if any(g.is_async for g in n.generators):
+                    if id(n) in fixed_async_collections:
+                        cost.detected_patterns.append("Finite asynchronous comprehension (fixed cardinality)")
+                    elif isinstance(n, ast.GeneratorExp) and self.call_graph.finite_async.bound(func_id, n):
+                        cost.detected_patterns.append("Finite asynchronous generator expression (deferred until consumed)")
+                    else:
+                        async_comp_count += 1
                 elif not isinstance(n, ast.GeneratorExp):
                     sync_comp_count += 1
 
@@ -868,8 +882,10 @@ class CostComposer:
         if async_comp_count > 0:
             cost.detected_patterns.append(f"{async_comp_count} asynchronous comprehension(s) (Unknown cardinality)")
 
-        has_async_loop = any(l.loop_type == "async_for" or l.bound_symbol == "unknown" for l in loops)
-        has_async_iter = has_async_loop or (async_comp_count > 0) or any(s.caller_id == func_id and s.is_in_async_loop for s in self.call_graph.call_sites)
+        has_async_loop = any(l.loop_type == "async_for" and l.async_bound is None for l in all_loops)
+        has_async_iter = has_async_loop or (async_comp_count > 0) or any(
+            s.caller_id == func_id and s.has_unknown_async_loop for s in self.call_graph.call_sites
+        )
 
         if has_async_iter:
             if cost.confidence == "HIGH":
@@ -1029,16 +1045,19 @@ class CostComposer:
             # 3. Retained output space (with alias tracking)
             retained_output_class = ComplexityClass.constant()
             if self._detect_retained_loop_appends(func_info.node) and loops:
-                has_unknown_loop = any(l.loop_type == "async_for" or l.bound_symbol == "unknown" for l in loops)
-                if has_unknown_loop:
-                    loop_multiplier = ComplexityClass.unknown("Unknown async iteration cardinality")
-                else:
-                    loop_multiplier = ComplexityClass.polynomial(float(len(loops)))
+                has_unknown_loop = any(l.bound_symbol == "unknown" for l in all_loops)
                 for site in self.call_graph.call_sites:
                     if site.caller_id == func_id and site.is_in_loop and site.callee_id:
                         c_cost = self.computed_costs.get(site.callee_id)
                         if c_cost and c_cost.space_complexity > ComplexityClass.constant():
-                            scaled_out = ComplexityClass.multiply(loop_multiplier, c_cost.space_complexity)
+                            if has_unknown_loop:
+                                multiplier = ComplexityClass.unknown("Unknown loop cardinality")
+                            elif site.finite_async_loop_depth:
+                                depth = site.loop_depth - site.finite_async_loop_depth
+                                multiplier = ComplexityClass.polynomial(float(depth)) if depth else ComplexityClass.constant()
+                            else:
+                                multiplier = ComplexityClass.polynomial(float(len(loops)))
+                            scaled_out = ComplexityClass.multiply(multiplier, c_cost.space_complexity)
                             retained_output_class = ComplexityClass.dominant_of(retained_output_class, scaled_out)
                             cost.detected_patterns.append(f"Retained loop outputs: {retained_output_class.big_o}")
 
@@ -1123,7 +1142,9 @@ class CostComposer:
         for fid in scc:
             finfo = self.index.functions.get(fid)
             if finfo and isinstance(finfo.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                loops = self.loop_analyzer.analyze(finfo.node, skip_nested_functions=True, module_tree=module_tree)
+                loops = self.loop_analyzer.analyze(
+                    finfo.node, skip_nested_functions=True, module_tree=module_tree, finite_async=self.call_graph.finite_async,
+                )
                 for loop in loops:
                     tree_c = loop.compute_tree_complexity()
                     max_local_work = ComplexityClass.dominant_of(max_local_work, tree_c)
@@ -1244,7 +1265,7 @@ class CostComposer:
                         if site.is_builtin and c_cost.category not in ("unknown", "unsupported"):
                             max_combined = ComplexityClass.dominant_of(max_combined, c_cost)
                     else:
-                        if site.is_in_async_loop:
+                        if site.has_unknown_async_loop:
                             scaled_cost = ComplexityClass.unknown("Unknown async iteration cardinality")
                             max_combined = ComplexityClass.dominant_of(max_combined, scaled_cost)
                             if cost.confidence == "HIGH":
@@ -1268,10 +1289,10 @@ class CostComposer:
                                 "reason": f"Call to '{site.callee_name}' ({c_cost.big_o}) inside async loop with unknown stream cardinality",
                             })
                         elif c_cost > ComplexityClass.constant():
-                            loop_depth = max(1, site.loop_depth)
-                            multiplier = ComplexityClass.polynomial(float(loop_depth))
+                            loop_depth = site.loop_depth - site.finite_async_loop_depth
+                            multiplier = ComplexityClass.polynomial(float(loop_depth)) if loop_depth else ComplexityClass.constant()
                             is_independent = any(ac.get("category") == "INDEPENDENT_INPUT_SIZE" for ac in site.arg_classifications)
-                            if is_independent and c_cost.category == "linear":
+                            if loop_depth and is_independent and c_cost.category == "linear":
                                 scaled_cost = ComplexityClass.multi_variable("n*m")
                             else:
                                 scaled_cost = ComplexityClass.multiply(multiplier, c_cost)

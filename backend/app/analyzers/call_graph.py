@@ -1,6 +1,8 @@
 import ast
+
 from collections import deque
 from typing import Dict, Any, Iterator, List, Optional, Set, Tuple
+from app.analyzers.async_iteration import FiniteAsyncBounds, iteration_names
 from app.analyzers.function_index import (
     FunctionIndex,
     FunctionInfo,
@@ -41,6 +43,8 @@ class CallSite:
         is_builtin: bool = False,
         is_in_async_loop: bool = False,
         generator_consumption: str = "deferred",
+        finite_async_loop_depth: int = 0,
+        has_unknown_async_loop: Optional[bool] = None,
     ):
         self.caller_id = caller_id
         self.callee_id = callee_id
@@ -58,6 +62,8 @@ class CallSite:
         self.is_awaited = is_awaited
         self.is_consumed_generator = is_consumed_generator
         self.generator_consumption = generator_consumption
+        self.finite_async_loop_depth = finite_async_loop_depth
+        self.has_unknown_async_loop = is_in_async_loop if has_unknown_async_loop is None else has_unknown_async_loop
         self.is_builtin = is_builtin
         self.is_in_async_loop = is_in_async_loop
 
@@ -109,6 +115,7 @@ class CallGraph:
 
     def __init__(self, function_index: FunctionIndex):
         self.index = function_index
+        self.finite_async = FiniteAsyncBounds(function_index)
         self.call_sites: List[CallSite] = []
         self.adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}
         self.reverse_adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}
@@ -211,7 +218,10 @@ class CallGraph:
                         loop_stack.pop()
 
             def visit_GeneratorExp(self, node: ast.GeneratorExp):
-                if any(gen.is_async for gen in node.generators) or self._generator_consumption(node) == "full":
+                known = self.outer.finite_async.bound(caller_id, node)
+                if self._generator_consumption(node) == "full" or (
+                    known is None and any(gen.is_async for gen in node.generators)
+                ):
                     self._visit_comprehension_construct(node.generators, [node.elt])
                 else:
                     # Creating a generator expression evaluates its outer iterable,
@@ -392,11 +402,18 @@ class CallGraph:
                 effective_loop_stack = loop_stack[:-1] if is_in_iter_header else loop_stack
                 is_in_loop = len(effective_loop_stack) > 0
                 loop_depth = len(effective_loop_stack)
-                is_in_async_loop = any(
-                    isinstance(l, ast.AsyncFor)
-                    or (isinstance(l, ast.comprehension) and getattr(l, "is_async", 0) == 1)
-                    for l in effective_loop_stack
-                )
+                finite_async_loop_depth = 0
+                has_unknown_async_loop = False
+                comprehension_names: Set[str] = set()
+                for loop in effective_loop_stack:
+                    if isinstance(loop, ast.AsyncFor) or (isinstance(loop, ast.comprehension) and loop.is_async):
+                        if self.outer.finite_async.bound(caller_id, loop.iter, comprehension_names) is not None:
+                            finite_async_loop_depth += 1
+                        else:
+                            has_unknown_async_loop = True
+                    if isinstance(loop, ast.comprehension):
+                        comprehension_names.update(iteration_names(loop.target))
+                is_in_async_loop = finite_async_loop_depth > 0 or has_unknown_async_loop
                 enclosing_loop_id = (
                     f"loop@{getattr(effective_loop_stack[-1], 'lineno', node.lineno)}"
                     if effective_loop_stack
@@ -470,6 +487,8 @@ class CallGraph:
                         generator_consumption=consumption,
                         is_builtin=False,
                         is_in_async_loop=is_in_async_loop,
+                        finite_async_loop_depth=finite_async_loop_depth,
+                        has_unknown_async_loop=has_unknown_async_loop,
                     )
                     self.outer.call_sites.append(site)
                     self.outer.adj_list.setdefault(caller_id, set()).add(callee_id)
@@ -495,6 +514,8 @@ class CallGraph:
                         generator_consumption=consumption,
                         is_builtin=is_builtin,
                         is_in_async_loop=is_in_async_loop,
+                        finite_async_loop_depth=finite_async_loop_depth,
+                        has_unknown_async_loop=has_unknown_async_loop,
                     )
                     self.outer.call_sites.append(site)
                     # Only register true unresolved external calls without cost models

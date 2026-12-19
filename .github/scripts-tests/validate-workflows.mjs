@@ -148,6 +148,9 @@ export function validateWorkflowContent(file, content, filePath = path.join(WORK
   if (file === 'pull-request-labeler.yml') {
     const hasWorkflowCall = content.includes('workflow_call:');
     const hasDispatch = content.includes('workflow_dispatch:');
+    const workflowCallMatch = content.match(/workflow_call:[\s\S]*?(?=\n\s*workflow_dispatch:|\npermissions:)/);
+    const workflowCallBlock = workflowCallMatch ? workflowCallMatch[0] : '';
+    const hasStringCallPrNumber = /pr_number:[\s\S]*?\btype:\s*string\b/.test(workflowCallBlock);
     const hasBaseCheckout = content.includes('ref: ${{ github.base_ref || github.event.repository.default_branch }}');
     const hasContentsRead = /\bcontents:\s*read\b/.test(content);
     const hasIssuesWrite = /\bissues:\s*write\b/.test(content);
@@ -155,10 +158,20 @@ export function validateWorkflowContent(file, content, filePath = path.join(WORK
     const hasReadDowngrade = /\bissues:\s*read\b/.test(content) || /\bpull-requests:\s*read\b/.test(content);
     const runsLabelerScript = content.includes('node .github/scripts/pr-labeler.mjs');
 
-    if (hasWorkflowCall && hasDispatch && hasBaseCheckout && hasContentsRead && hasIssuesWrite && hasPullRequestsWrite && !hasReadDowngrade && runsLabelerScript) {
-      logs.push(`  ✔ Reusable PR labeler workflow (workflow_call/dispatch, base checkout, contents: read, issues: write, pull-requests: write, pr-labeler.mjs) verified`);
+    if (
+      hasWorkflowCall &&
+      hasDispatch &&
+      hasStringCallPrNumber &&
+      hasBaseCheckout &&
+      hasContentsRead &&
+      hasIssuesWrite &&
+      hasPullRequestsWrite &&
+      !hasReadDowngrade &&
+      runsLabelerScript
+    ) {
+      logs.push(`  ✔ Reusable PR labeler workflow (workflow_call string pr_number/dispatch, base checkout, contents: read, issues: write, pull-requests: write, pr-labeler.mjs) verified`);
     } else {
-      errors.push(`  ❌ pull-request-labeler.yml must support workflow_call & workflow_dispatch, check out trusted base ref, declare contents: read, issues: write & pull-requests: write (never read-only), and run pr-labeler.mjs!`);
+      errors.push(`  ❌ pull-request-labeler.yml must support workflow_call (with pr_number type: string) & workflow_dispatch, check out trusted base ref, declare contents: read, issues: write & pull-requests: write (never read-only), and run pr-labeler.mjs!`);
     }
   }
 
@@ -177,6 +190,8 @@ export function validateWorkflowContent(file, content, filePath = path.join(WORK
     const hasDependencyGateStep = /needs\.label-pr\.result\s*!=\s*['"]success['"]\s*&&\s*needs\.label-pr\.result\s*!=\s*['"]skipped['"]/.test(content);
 
     const labelPrJob = extractWorkflowJobBlock(content, 'label-pr');
+    const hasStringifiedPrNumber =
+      /pr_number:\s*\$\{\{\s*format\(\s*'\{0\}'\s*,\s*github\.event\.pull_request\.number\s*\|\|\s*inputs\.pr_number\s*\)\s*\}\}/.test(labelPrJob);
     const labelPrPermissionsOk =
       /\bcontents:\s*read\b/.test(labelPrJob) &&
       /\bissues:\s*write\b/.test(labelPrJob) &&
@@ -196,6 +211,7 @@ export function validateWorkflowContent(file, content, filePath = path.join(WORK
       hasLabeled &&
       hasUnlabeled &&
       usesLabeler &&
+      hasStringifiedPrNumber &&
       hasPolicyNeeds &&
       runsPolicyScript &&
       hasCancelFalse &&
@@ -205,9 +221,9 @@ export function validateWorkflowContent(file, content, filePath = path.join(WORK
       labelPrPermissionsOk &&
       validatePolicyReadOnly
     ) {
-      logs.push(`  ✔ Sequenced labeler (issues/pull-requests: write) -> fail-closed read-only policy validation architecture verified`);
+      logs.push(`  ✔ Sequenced labeler (stringified pr_number, issues/pull-requests: write) -> fail-closed read-only policy validation architecture verified`);
     } else {
-      errors.push(`  ❌ pull-request-policy.yml must grant label-pr contents: read + issues: write + pull-requests: write, keep validate-policy strictly read-only, preserve cancel-in-progress: false, use if: \${{ !cancelled() }} with dependency gate, and subscribe to labeled/unlabeled!`);
+      errors.push(`  ❌ pull-request-policy.yml must pass stringified pr_number via format('{0}', ...), grant label-pr contents: read + issues: write + pull-requests: write, keep validate-policy strictly read-only, preserve cancel-in-progress: false, use if: \${{ !cancelled() }} with dependency gate, and subscribe to labeled/unlabeled!`);
     }
   }
 

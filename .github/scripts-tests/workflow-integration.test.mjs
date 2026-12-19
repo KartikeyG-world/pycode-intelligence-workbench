@@ -93,6 +93,35 @@ describe('Workflow Integration & Security Contract Tests', () => {
     assert.equal(evaluateValidatePolicyOutcome({ workflowCancelled: true, labelPrResult: 'failure' }), 'cancelled');
   });
 
+  test('pull-request-policy.yml and pull-request-labeler.yml stringify pr_number across workflow_call boundary', () => {
+    const policy = readWorkflow('pull-request-policy.yml');
+    const labeler = readWorkflow('pull-request-labeler.yml');
+
+    assert.equal(validateWorkflowContent('pull-request-policy.yml', policy).valid, true);
+    assert.equal(validateWorkflowContent('pull-request-labeler.yml', labeler).valid, true);
+
+    assert.match(
+      labeler,
+      /workflow_call:[\s\S]*?pr_number:[\s\S]*?type:\s*string/
+    );
+    assert.match(
+      policy,
+      /uses:\s*\.\/\.github\/workflows\/pull-request-labeler\.yml[\s\S]*?pr_number:\s*\$\{\{\s*format\('\{0\}',\s*github\.event\.pull_request\.number\s*\|\|\s*inputs\.pr_number\)\s*\}\}/
+    );
+
+    const numericCallInput = labeler.replace(
+      /(workflow_call:[\s\S]*?pr_number:[\s\S]*?)type:\s*string/,
+      '$1type: number'
+    );
+    assert.equal(validateWorkflowContent('pull-request-labeler.yml', numericCallInput).valid, false);
+
+    const unstringifiedCaller = policy.replace(
+      "pr_number: ${{ format('{0}', github.event.pull_request.number || inputs.pr_number) }}",
+      'pr_number: ${{ github.event.pull_request.number || inputs.pr_number }}'
+    );
+    assert.equal(validateWorkflowContent('pull-request-policy.yml', unstringifiedCaller).valid, false);
+  });
+
   test('pull-request-policy.yml and pull-request-labeler.yml enforce exact least-privilege write/read permissions and fail validation when downgraded', () => {
     const policy = readWorkflow('pull-request-policy.yml');
     const labeler = readWorkflow('pull-request-labeler.yml');

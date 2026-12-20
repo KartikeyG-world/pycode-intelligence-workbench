@@ -1224,6 +1224,111 @@ class CostComposer:
                 cost.limitations.append("Mutual recursion recurrence could not be mapped to supported closed form.")
             self.computed_costs[fid] = cost
 
+    def _compose_loop_additions(
+        self, func_id: str, loops: List[LoopInfo], cost: FunctionCost, report: OperationReport,
+    ) -> Tuple[ComplexityClass, List[str]]:
+        """Charge cumulative prefix copies only for a proven local accumulator."""
+        result = ComplexityClass.constant()
+        reasons: List[str] = []
+        if not report.loop_additions:
+            return result, reasons
+
+        body, _ = _scope_body(self.index.functions[func_id].node)
+        parents = self._expression_parents()
+        loop_bounds = {(loop.lineno, loop.column): loop for loop in loops}
+
+        for addition, target_type in report.loop_additions:
+            loop = parents.get(id(addition))
+            loop_info = (
+                loop_bounds.get((loop.lineno, loop.col_offset + 1))
+                if isinstance(loop, ast.For)
+                else None
+            )
+            if (
+                target_type == "str"
+                and loop_info is not None
+                and loop_info.complexity_class in ("O(1)", "O(n)")
+                and self._is_bounded_string_accumulator(body, loop, addition)
+            ):
+                bound = ComplexityClass.from_big_o(loop_info.complexity_class)
+                copying = scale_string_call(bound, bound)
+                result = ComplexityClass.dominant_of(result, copying)
+                reason = (
+                    f"Repeated string concatenation on line {addition.lineno} "
+                    f"copies the accumulated prefix ({copying.big_o}, assuming bounded-size string fragments)."
+                )
+                cost.detected_patterns.append(reason)
+                reasons.append(reason)
+                continue
+
+            reason = (
+                "Loop += accumulator type, growth, or fragment size is unproven"
+                f" on line {addition.lineno}."
+            )
+            cost.limitations.append(reason)
+            cost.unresolved_costs.append({
+                "operation": "loop +=",
+                "line": addition.lineno,
+                "context": "loop",
+                "reason": reason,
+            })
+        return result, reasons
+
+    @staticmethod
+    def _is_bounded_string_accumulator(
+        body: List[ast.AST], loop: ast.For, addition: ast.AugAssign,
+    ) -> bool:
+        if loop not in body or not isinstance(addition.target, ast.Name):
+            return False
+        name = addition.target.id
+        position = body.index(loop)
+        if position == 0:
+            return False
+
+        initializer = body[position - 1]
+        if isinstance(initializer, ast.Assign) and len(initializer.targets) == 1:
+            target, value = initializer.targets[0], initializer.value
+        elif isinstance(initializer, ast.AnnAssign):
+            target, value = initializer.target, initializer.value
+        else:
+            return False
+
+        if not (
+            isinstance(target, ast.Name) and target.id == name
+            and isinstance(value, ast.Constant) and isinstance(value.value, str)
+        ):
+            return False
+
+        fragment = addition.value
+        if isinstance(fragment, ast.Constant):
+            if not isinstance(fragment.value, str) or not fragment.value:
+                return False
+            protected_names = {name}
+        elif (
+            isinstance(fragment, ast.Name) and isinstance(loop.target, ast.Name)
+            and fragment.id == loop.target.id and fragment.id != name
+            and isinstance(loop.iter, ast.Name)
+        ):
+            protected_names = {name, fragment.id}
+        else:
+            return False
+
+        if name in bound_names(loop):
+            return False
+        for node in iter_scope_nodes(loop.body):
+            if node is addition:
+                continue
+            if isinstance(node, (ast.Break, ast.Continue, ast.Return, ast.Raise)):
+                return False
+            if protected_names.intersection(bound_names(node)):
+                return False
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in protected_names:
+                return False
+        return not any(
+            isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names
+            for node in iter_scope_nodes(body)
+        )
+
     def _evaluate_loops_with_calls(
         self,
         func_id: str,
@@ -1232,6 +1337,10 @@ class CostComposer:
         op_report: Optional[OperationReport] = None,
     ) -> Tuple[ComplexityClass, str]:
         """Evaluates loops within a function, multiplying loop bounds by enclosed helper call costs."""
+        addition_class, addition_reasons = (
+            self._compose_loop_additions(func_id, loops, cost, op_report)
+            if op_report is not None else (ComplexityClass.constant(), [])
+        )
         if self.loop_tree_evaluator is not None:
             base_class, base_reason, base_patterns, base_conf, base_evidence = self.loop_tree_evaluator(loops)
             cost.detected_patterns.extend(base_patterns)
@@ -1239,7 +1348,7 @@ class CostComposer:
             if base_conf != "HIGH" and cost.confidence == "HIGH":
                 cost.confidence = base_conf
 
-            max_combined = base_class
+            max_combined = ComplexityClass.dominant_of(base_class, addition_class)
 
             has_sync_loop = any(l.loop_type in ("for", "while") for l in loops)
 
@@ -1261,7 +1370,7 @@ class CostComposer:
                     if has_sync_loop:
                         max_combined = ComplexityClass.dominant_of(max_combined, ComplexityClass.polynomial(2.0))
                     cost.detected_patterns.append("List insert(0, ...) inside loop (O(n²))" if has_sync_loop else "List insert(0, ...) inside loop")
-            reasoning_additions: List[str] = []
+            reasoning_additions = addition_reasons
             string_loop_bounds: Optional[Dict[Tuple[str, int], ComplexityClass]] = None
             for site in self.call_graph.call_sites:
                 if site.caller_id == func_id and site.is_in_loop:
@@ -1357,8 +1466,8 @@ class CostComposer:
             if site.caller_id == func_id and site.is_in_loop:
                 loop_calls.setdefault(site.lineno, []).append(site)
 
-        max_loop_class = ComplexityClass.constant()
-        reasoning_items: List[str] = []
+        max_loop_class = addition_class
+        reasoning_items = addition_reasons
 
         for loop in loops:
             l_class, l_reason = self._evaluate_single_loop_tree(loop, loop_calls, cost)

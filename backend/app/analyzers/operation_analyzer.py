@@ -93,6 +93,7 @@ class OperationReport:
         self.has_quadratic_insert: bool = False
         self.has_repeated_sort_in_loop: bool = False
         self.has_string_concat_in_loop: bool = False
+        self.loop_additions: List[Tuple[ast.AugAssign, str]] = []
         self.has_list_copy: bool = False
         self.has_slice_in_loop: bool = False
         self.has_copy_in_loop: bool = False
@@ -1567,6 +1568,9 @@ class OperationAnalyzer:
                     target_name = stmt.target.id if isinstance(stmt.target, ast.Name) else None
                     target_type = current_env.get(target_name, "unknown") if target_name else "unknown"
                     val_type = LocalTypeInference.infer_expr_type(stmt.value, current_env)
+
+                    if target_type in ("str", "unknown"):
+                        report.loop_additions.append((stmt, target_type))
 
                     # Only flag string concatenation if variable or value is confirmed str
                     if target_type == "str" or val_type == "str":

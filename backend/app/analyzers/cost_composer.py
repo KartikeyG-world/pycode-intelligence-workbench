@@ -23,7 +23,12 @@ from app.analyzers.operation_analyzer import (
     _scope_body,
     is_constant_sized_materializing_call,
 )
-from app.schemas.analysis import SpaceBreakdown, RecurrenceInfo
+from app.schemas.analysis import (
+    ARITHMETIC_MODEL_SCHEMA_VERSION,
+    ArithmeticAnalysis,
+    RecurrenceInfo,
+    SpaceBreakdown,
+)
 
 
 COST_MODEL_REVISION: str = "1.0.0"
@@ -419,6 +424,7 @@ class FunctionCost:
         self.known_time_complexity: Optional[str] = None
         self.known_space_complexity: Optional[str] = None
         self.unresolved_costs: List[Dict[str, Any]] = []
+        self.arithmetic_analysis: Optional[ArithmeticAnalysis] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -442,6 +448,11 @@ class FunctionCost:
             "cost_model_complete": self.cost_model_complete,
             "analysis_complete": self.analysis_complete,
             "analysis_status": self.analysis_status,
+            "arithmetic_analysis": (
+                self.arithmetic_analysis.model_dump()
+                if self.arithmetic_analysis is not None
+                else None
+            ),
         }
 
 
@@ -456,6 +467,7 @@ class CostComposer:
         recursion_analyzer: RecursionAnalyzer,
         operation_analyzer: OperationAnalyzer,
         loop_tree_evaluator: Optional[Any] = None,
+        arithmetic_model: str = "unit_cost",
     ):
         self.index = index
         self.call_graph = call_graph
@@ -463,6 +475,7 @@ class CostComposer:
         self.recursion_analyzer = recursion_analyzer
         self.operation_analyzer = operation_analyzer
         self.loop_tree_evaluator = loop_tree_evaluator
+        self.arithmetic_model = arithmetic_model
         self.computed_costs: Dict[str, FunctionCost] = {}
         # Lazily built indexes supporting len() receiver resolution. They are
         # derived from the immutable AST and the function index, so building
@@ -648,6 +661,50 @@ class CostComposer:
             return
 
         cost = FunctionCost(func_id=func_id, name=func_info.name)
+        if self.arithmetic_model == "bit_complexity":
+            scope_result = self.operation_analyzer.analyze_arithmetic(
+                func_info.node, scope_name=func_info.name
+            )
+            limitations = list(scope_result.limitations)
+            if scope_result.complete:
+                bit_complexity = (
+                    scope_result.bit_complexity_class.big_o
+                    if scope_result.bit_complexity_class is not None
+                    else None
+                )
+                bit_tight_bound = (
+                    scope_result.bit_complexity_class.tight_bound
+                    if scope_result.bit_complexity_class is not None
+                    else "Unknown"
+                )
+                result_source = "bit_complexity"
+            else:
+                if scope_result.unresolved:
+                    bit_complexity = "Unknown (unresolved integer arithmetic)"
+                    limitations.append(
+                        "Bit-complexity analysis left one or more integer arithmetic "
+                        "operations unresolved; the unit-cost result is retained as a fallback."
+                    )
+                else:
+                    bit_complexity = None
+                    limitations.append(
+                        "No supported integer arithmetic operations were found in this "
+                        "scope; the unit-cost result is retained."
+                    )
+                bit_tight_bound = "Unknown"
+                result_source = "unit_cost_fallback"
+            cost.arithmetic_analysis = ArithmeticAnalysis(
+                model="bit_complexity",
+                schema_version=ARITHMETIC_MODEL_SCHEMA_VERSION,
+                result_source=result_source,
+                bit_complexity=bit_complexity,
+                bit_tight_bound=bit_tight_bound,
+                input_bit_length_variables=scope_result.input_bit_length_variables,
+                assumptions=scope_result.assumptions,
+                operations=scope_result.operations,
+                unresolved=scope_result.unresolved,
+                limitations=limitations,
+            )
         cost.reachable_callees = self.call_graph.get_reachable_from(func_id) - {func_id}
         cost.func_type = (
             "async_generator"

@@ -38,6 +38,8 @@ The request payload is governed by `AnalyzeRequest` in `backend/app/schemas/anal
 | `code` | `str` | **Yes** | *None* | `min_length=1` | Raw Python source code string to be analyzed statically. |
 | `title` | `Optional[str]` | No | `"Untitled Snippet"` | `max_length=255`, nullable | User-defined snippet title or label. Used when saving to history. |
 | `project_id` | `Optional[str]` | No | `None` | Nullable string | Optional foreign key / identifier associating the submission with a project record. |
+| `arithmetic_model` | `Literal["unit_cost", "bit_complexity"]` | No | `"unit_cost"` | Only these two values | Arithmetic cost model. `unit_cost` preserves the existing O(1) primitive-arithmetic assumption. `bit_complexity` opts into the versioned static integer bit-length model while retaining the unit-cost baseline in `arithmetic_analysis`. |
+| `arithmetic_model_version` | `Literal["1.0.0"]` | No | `"1.0.0"` | Exact supported version string | Version of the selected arithmetic model semantics. Unknown values return HTTP 422 validation errors. |
 | `target_python_version` | `Optional[str]` | No | `None` | `'major.minor'` (`3.4` on Python <= 3.12, `3.7` on Python 3.13+, up to active backend Python version) | Optional target Python syntax version passed to `ast.parse(..., feature_version=...)`. When omitted, uses `settings.DEFAULT_TARGET_PYTHON_VERSION` or the running interpreter version. Controls **syntax acceptance only**; semantic complexity rules remain unified. |
 
 ### 2.2 Example Request Body
@@ -49,6 +51,19 @@ The request payload is governed by `AnalyzeRequest` in `backend/app/schemas/anal
   "project_id": null
 }
 ```
+
+### 2.3 Bit-Complexity Request Example
+
+```json
+{
+  "code": "def cube(x: int) -> int:\n    return x ** 3\n",
+  "title": "Bit-complexity example",
+  "arithmetic_model": "bit_complexity",
+  "arithmetic_model_version": "1.0.0"
+}
+```
+
+With this request, `time_complexity` becomes `"O(a²)"` for the selected scope, where `a` is documented in `arithmetic_analysis.input_bit_length_variables` as `"bit_length(x)"`. The unit-cost result `"O(1)"` remains available in `arithmetic_analysis.unit_cost_complexity`.
 
 ---
 
@@ -205,6 +220,46 @@ The root response contract is `AnalyzeResponse` in `backend/app/schemas/analysis
 |---|---|---|---|
 | `scope_metrics` | `List[UnifiedScopeMetrics]` | Default: `[]` | Canonical inventory of per-scope metrics (cyclomatic, structural, Halstead) in lexical preorder. |
 | `project_metrics` | `Optional[ProjectMetricsSummary]` | Optional (`None`) | Project-wide summary aggregating procedural averages, diagnostic counts, and 5D statistical correlations. |
+
+### 5.8 Arithmetic Model Analysis (`arithmetic_analysis`)
+
+`arithmetic_analysis` is always present. The default unit-cost request returns the selected model and its assumption; bit-complexity requests also expose per-operation bounds, unresolved items, and fallback details.
+
+| Field Name | Type | Optional / Default | Description |
+|---|---|---|---|
+| `model` | `Literal["unit_cost", "bit_complexity"]` | Default: `"unit_cost"` | Selected arithmetic cost model. |
+| `schema_version` | `str` | Default: `"1.0.0"` | Version of the arithmetic model semantics (`ARITHMETIC_MODEL_SCHEMA_VERSION`). |
+| `result_source` | `Literal["unit_cost", "bit_complexity", "unit_cost_fallback"]` | Default: `"unit_cost"` | Whether the headline result came directly from the selected model or retained the unit-cost result because bit-complexity analysis was incomplete. |
+| `unit_cost_complexity` | `Optional[str]` | Optional (`None`) | Unit-cost headline time complexity retained as a comparison baseline. |
+| `unit_cost_tight_bound` | `Optional[str]` | Optional (`None`) | Unit-cost tight bound retained as a comparison baseline. |
+| `bit_complexity` | `Optional[str]` | Optional (`None`) | Bit-complexity upper bound when complete (for example `"O(a*b)"`), `null` when no integer arithmetic was found, or `"Unknown (unresolved integer arithmetic)"` on fallback. |
+| `bit_tight_bound` | `Optional[str]` | Optional (`None`) | Tight-bound text for the bit model when complete; `"Unknown"` on fallback. Bit-cost bounds are upper bounds (`is_tight=False`). |
+| `input_bit_length_variables` | `Dict[str, str]` | Default: `{}` | Mapping from symbolic bit-length variables to parameter names, for example `{"a": "bit_length(x)"}`. |
+| `assumptions` | `List[str]` | Default: `[]` | Explicit model assumptions, including unit-cost vs. schoolbook bit-cost semantics. |
+| `operations` | `List[ArithmeticOperationCost]` | Default: `[]` | Statically resolved arithmetic operations with operand bit lengths, result upper bound, and bit cost. |
+| `unresolved` | `List[ArithmeticUnresolvedCost]` | Default: `[]` | Arithmetic operations whose costs cannot be established statically, with reasons. |
+| `limitations` | `List[str]` | Default: `[]` | Visible fallback and partial-analysis explanations. |
+
+#### `ArithmeticOperationCost`
+```python
+class ArithmeticOperationCost(BaseModel):
+    operation: str                          # Source expression text from ast.unparse, e.g. "x * y"
+    line: Optional[int] = None              # 1-indexed source line
+    operand_bit_lengths: List[str] = []     # Symbolic operand lengths, e.g. ["a", "b"]
+    result_bit_length_upper_bound: Optional[str] = None  # e.g. "a + b"
+    bit_cost: str = "O(1)"                 # e.g. "O(a*b)"
+    bit_cost_degree: int = 0                # Asymptotic degree used for composition
+```
+
+#### `ArithmeticUnresolvedCost`
+```python
+class ArithmeticUnresolvedCost(BaseModel):
+    operation: str                  # Source expression text
+    line: Optional[int] = None      # 1-indexed source line
+    reason: str                     # Why no static bit bound was established
+```
+
+`bit_complexity` fallback behavior: when the selected bit model has any unresolved integer arithmetic, `result_source` is `"unit_cost_fallback"`, the headline `time_complexity` keeps the unit-cost result, `cost_model_complete` becomes `false`, and `analysis_status` becomes `"PARTIAL"`. The selected model, unit-cost baseline, assumptions, operations, unresolved items, and limitations remain visible in the response. The analysis never evaluates or executes submitted expressions.
 
 ---
 
@@ -1091,7 +1146,52 @@ curl -X POST http://127.0.0.1:8000/api/analyze \
 }
 ```
 
-### 9.3 Representative Syntax Error Response (HTTP 200)
+### 9.3 Bit-Complexity Model Example (HTTP 200 excerpt)
+
+Request body (see [2.3](#23-bit-complexity-request-example)):
+
+```json
+{
+  "code": "def f(x: int, y: int) -> int:\\n    z = x * y\\n    return z * z\\n",
+  "arithmetic_model": "bit_complexity",
+  "arithmetic_model_version": "1.0.0"
+}
+```
+
+Response fields (abridged):
+
+```json
+{
+  "time_complexity": "O(a*b + (a + b)²)",
+  "analysis_status": "COMPLETE",
+  "cost_model_complete": true,
+  "arithmetic_analysis": {
+    "model": "bit_complexity",
+    "schema_version": "1.0.0",
+    "result_source": "bit_complexity",
+    "unit_cost_complexity": "O(1)",
+    "bit_complexity": "O(a*b + (a + b)²)",
+    "bit_tight_bound": "Unknown",
+    "input_bit_length_variables": {"a": "bit_length(x)", "b": "bit_length(y)"},
+    "operations": [
+      {
+        "operation": "x * y",
+        "line": 2,
+        "operand_bit_lengths": ["a", "b"],
+        "result_bit_length_upper_bound": "a + b",
+        "bit_cost": "O(a*b)",
+        "bit_cost_degree": 2
+      }
+    ],
+    "unresolved": [],
+    "limitations": []
+  }
+}
+```
+
+On an unresolved expression such as `x ** e` or `x << k`, the headline `time_complexity` keeps the unit-cost result, `arithmetic_analysis.result_source` is `"unit_cost_fallback"`, `arithmetic_analysis.bit_complexity` is `"Unknown (unresolved integer arithmetic)"`, `analysis_status` is `"PARTIAL"`, and `arithmetic_analysis.unresolved` explains why no bound was invented.
+
+### 9.4 Representative Syntax Error Response (HTTP 200)
 
 ```json
 {
@@ -1177,7 +1277,7 @@ curl -X POST http://127.0.0.1:8000/api/analyze \
 }
 ```
 
-### 9.4 Representative Validation Errors
+### 9.5 Representative Validation Errors
 
 #### Whitespace-Only Code (HTTP 400)
 ```json
@@ -1262,3 +1362,4 @@ export async function analyzeCode(code: string, title?: string): Promise<Analyze
 - Persistence Reporting & Status Semantics: [`backend/tests/test_persistence_reporting.py`](../../backend/tests/test_persistence_reporting.py)
 - Metrics Pipeline & Serialization: [`backend/tests/test_metrics_pipeline_integration.py`](../../backend/tests/test_metrics_pipeline_integration.py)
 - Schema Validators & Legacy Fallback: [`backend/tests/test_metrics_schemas.py`](../../backend/tests/test_metrics_schemas.py)
+- Arithmetic Cost Model (unit-cost default, bit-complexity formulas, fallback, zero-execution, API options): [`backend/tests/test_arithmetic_model.py`](../../backend/tests/test_arithmetic_model.py)

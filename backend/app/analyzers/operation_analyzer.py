@@ -1127,6 +1127,21 @@ class OperationAnalyzer:
 
         return shadowed_names
 
+    def analyze_arithmetic(
+        self,
+        tree: ast.AST,
+        scope_name: str = "<scope>",
+    ):
+        """Run the optional static integer bit-complexity model on one scope.
+
+        Delegates to ``arithmetic_model.analyze_integer_arithmetic``. The
+        default unit-cost path does not call this method; the cost composer
+        invokes it only when the caller selects the ``bit_complexity`` model.
+        """
+        from app.analyzers.arithmetic_model import analyze_integer_arithmetic
+
+        return analyze_integer_arithmetic(tree, scope_name=scope_name)
+
     def analyze(self, tree: ast.AST, eager_annotations: Optional[bool] = None, module_tree: Optional[ast.Module] = None) -> OperationReport:
         """Report for one lexical execution scope.
 

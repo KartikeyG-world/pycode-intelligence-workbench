@@ -328,7 +328,36 @@ A class answers for a name only where that name reaches it. A bare name resolves
 
 The same resolution applies inside a deferred lambda body (§7, above). A lambda body is its own scope, so a name the lambda binds is resolved there rather than in the enclosing scope: its `*args`/`**kwargs` start out as a fresh tuple and dict, while any other parameter carries no annotation (a lambda takes none) and is unproven. A `key=` callback invoked in a recognised way needs none of this — its body runs in the enclosing scope, so its `len()` is an ordinary call site.
 
-### 7.2 Diagnosed Performance Pitfalls
+### 7.2 Optional Versioned Bit-Complexity Arithmetic Model
+
+By default (`arithmetic_model="unit_cost"`, schema `1.0.0`), primitive integer arithmetic keeps the conventional unit-cost RAM assumption: it is O(1) and contributes no bit-length work. Callers can opt in with `arithmetic_model="bit_complexity"` and `arithmetic_model_version="1.0.0"` on `AnalyzeRequest` or `ComplexityAnalyzer.analyze()`. Unit-cost results remain available in `arithmetic_analysis.unit_cost_complexity` and `unit_cost_tight_bound` for comparison.
+
+`ArithmeticModelAnalyzer` (`backend/app/analyzers/arithmetic_model.py`) scans each scope statically; it never evaluates, compiles for execution, or runs submitted code. Input-size variables are **integer bit lengths**, for example `a = bit_length(x)` for parameter `x`. Parameters annotated with a non-integer type or with unknown dynamic values are not tracked as proven integers.
+
+| Operation or construct | Result bit-length upper bound | Bit-cost upper bound | Notes |
+|---|---|---|---|
+| Integer literal | Literal `bit_length(value)` (at least 1) | O(1) | Uses AST literal values only |
+| `x + y`, `x - y`, `x \| y`, `x ^ y` | `l_x + l_y` | O(`l_x + l_y`) | Addition/subtraction and bitwise OR/XOR |
+| `x * y` | `l_x + l_y` | O(`l_x * l_y`) | Schoolbook multiplication; constant operand reduces to linear |
+| `x // y`, `x % y` | Bounded by operand lengths (see limitations) | O(`l_x * l_y`) | Literal zero divisor is unresolved |
+| `x & literal_mask` | Constant width bounded by the mask bit length | O(`l_x + l_mask`) | Masking gives a fixed-width-like constant result |
+| `x << k` (literal `k >= 0`) | `l_x + k` | O(`l_x`) (formula O(`l_x + k`); constant `k` drops asymptotically) | Unknown/negative `k` is unresolved |
+| `x >> k` (literal `k >= 0`) | `l_x` (safe upper bound) | O(`l_x`) | Unknown/negative `k` is unresolved |
+| `x ** E` (literal integer `E >= 0`) | `E * l_x` (constant 1 for `E=0`) | O(1) for `E=0`, O(`l_x`) for `E=1`, O(`l_x²`) for `E >= 2` | `pow(x, E)` with two args is supported; unknown/negative exponents are unresolved |
+| `x < y` and integer comparisons | Boolean result (no integer length) | O(`l_x + l_y`) | Comparison between immediately known integer bounds |
+| Fixed `range(k)` loops (`k <= 16`) | Unrolled loop-carried bounds | Composed per operation | Constant-trip loops are unrolled for bound tracking |
+| Symbolic/unbounded loops | No invented length | Unresolved | Arithmetic inside non-constant loops, unknown operands, unknown shift counts/exponents, and non-integer operands is reported in `arithmetic_analysis.unresolved` |
+
+Bounds are conservative upper bounds (`is_tight=False`). Constant coefficients and additive constants are dropped in asymptotic classes, and the operation list still reports exact symbolic lengths such as `16`, `a + 8`, `2a`, or `3a`.
+
+Exposure and fallback:
+- `AnalyzeResponse.arithmetic_analysis` records the selected `model`, `schema_version`, `result_source`, `input_bit_length_variables`, `assumptions`, per-operation `operations`, `unresolved` reasons, and `limitations`.
+- `time_complexity` becomes the composed bit bound only when the selected scope has complete integer-arithmetic analysis. Otherwise the unit-cost result is retained as a visible fallback: `result_source="unit_cost_fallback"`, `bit_complexity="Unknown (unresolved integer arithmetic)"`, `cost_model_complete=false`, and `analysis_status="PARTIAL"`.
+- `unit_cost` remains the default, so existing API consumers and regression results keep the legacy O(1) primitive-arithmetic assumption unless they opt in.
+
+Regression coverage: `backend/tests/test_arithmetic_model.py` covers unit-cost default compatibility, fixed-width masks, addition/subtraction/bitwise/comparison, growing operands, multiplication/division/modulo, shifts, exponentiation, loops, unknown operands and annotations, fallback/partial behavior, schema/API options, per-function metadata, and the zero-execution boundary.
+
+### 7.3 Diagnosed Performance Pitfalls
 
 1. **Repeated Sorting in Loop**: `sorted()` or `.sort()` invoked inside a loop is flagged as a performance pitfall that degrades performance to $O(n^2 \log n)$.
 2. **Quadratic Insertion**: `lst.insert(0, val)` inside a loop shifts elements on each call, producing an $O(n^2)$ bottleneck; suggests `collections.deque`.
@@ -615,5 +644,6 @@ When contributing new rules, adhere to the architectural layers:
 | New loop construct (e.g. step size) | `backend/app/analyzers/loop_analyzer.py` | `backend/tests/test_recurrence_regression.py` |
 | New recurrence relation pattern | `backend/app/analyzers/recurrence_solver.py` | `backend/tests/test_recurrence_regression.py` |
 | New built-in or container cost | `backend/app/analyzers/cost_composer.py` | `backend/tests/test_interprocedural.py` |
+| New integer bit-cost operation or assumption | `backend/app/analyzers/arithmetic_model.py` | `backend/tests/test_arithmetic_model.py` |
 | New CFG branch or AST visitor | `backend/app/analyzers/cfg_builder.py` | `backend/tests/test_cfg_control_flow.py` |
 | New Halstead token categorization | `backend/app/analyzers/halstead_analyzer.py` | `backend/tests/test_halstead_metrics.py` |

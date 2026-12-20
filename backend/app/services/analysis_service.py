@@ -79,7 +79,11 @@ class AnalysisService:
             )
 
         # 2. Perform static analysis
-        response = self.analyzer.analyze(tree)
+        response = self.analyzer.analyze(
+            tree,
+            arithmetic_model=request.arithmetic_model,
+            arithmetic_model_version=request.arithmetic_model_version,
+        )
         if response.provenance is None or effective_target_version is not None:
             response.provenance = collect_analysis_provenance(
                 target_python_syntax_version=effective_target_version

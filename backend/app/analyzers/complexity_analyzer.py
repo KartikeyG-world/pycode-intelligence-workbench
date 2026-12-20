@@ -13,7 +13,9 @@ from app.analyzers.cost_composer import CostComposer, FunctionCost
 from app.analyzers.metrics_pipeline import UnifiedMetricsPipeline
 from app.analyzers.provenance import collect_analysis_provenance
 from app.schemas.analysis import (
+    ARITHMETIC_MODEL_SCHEMA_VERSION,
     AnalyzeResponse,
+    ArithmeticAnalysis,
     CodeStatistics,
     CodeStructureData,
     TheoreticalGraphData,
@@ -36,7 +38,16 @@ class ComplexityAnalyzer:
         self,
         tree: ast.AST,
         target_python_syntax_version: Optional[str] = None,
+        arithmetic_model: str = "unit_cost",
+        arithmetic_model_version: str = ARITHMETIC_MODEL_SCHEMA_VERSION,
     ) -> AnalyzeResponse:
+        if arithmetic_model not in ("unit_cost", "bit_complexity"):
+            raise ValueError(f"Unsupported arithmetic_model: {arithmetic_model}")
+        if arithmetic_model_version != ARITHMETIC_MODEL_SCHEMA_VERSION:
+            raise ValueError(
+                f"Unsupported arithmetic_model_version: {arithmetic_model_version}; "
+                f"expected '{ARITHMETIC_MODEL_SCHEMA_VERSION}'."
+            )
         # 0. Execute unified Phase 1B.2 static metrics pipeline
         scope_metrics, project_metrics = self.metrics_pipeline.run(tree)
 
@@ -66,6 +77,7 @@ class ComplexityAnalyzer:
             recursion_analyzer=self.recursion_analyzer,
             operation_analyzer=self.operation_analyzer,
             loop_tree_evaluator=self._evaluate_loop_trees,
+            arithmetic_model=arithmetic_model,
         )
         composer.compose_all()
 
@@ -153,6 +165,30 @@ class ComplexityAnalyzer:
         else:
             analysis_status = "PARTIAL"
 
+        unit_time_comp = time_comp
+        unit_tight_bound = tight_bound
+        arithmetic_analysis = self._build_arithmetic_analysis(
+            chosen_cost,
+            arithmetic_model=arithmetic_model,
+            arithmetic_model_version=arithmetic_model_version,
+            unit_time_comp=unit_time_comp,
+            unit_tight_bound=unit_tight_bound,
+        )
+        response_limitations = list(chosen_cost.limitations)
+        if arithmetic_model == "bit_complexity":
+            if arithmetic_analysis.result_source == "bit_complexity" and arithmetic_analysis.bit_complexity:
+                time_comp = arithmetic_analysis.bit_complexity
+                tight_bound = arithmetic_analysis.bit_tight_bound or "Unknown"
+            else:
+                # Fall back to the unit-cost result, but keep the selected
+                # model visible and mark the analysis partial.
+                time_comp = unit_time_comp
+                tight_bound = unit_tight_bound
+                cost_model_complete = False
+                analysis_complete = False
+                analysis_status = "PARTIAL"
+            response_limitations.extend(arithmetic_analysis.limitations)
+
         known_time_comp = chosen_cost.known_time_complexity or (time_comp if analysis_complete else "O(1)")
         known_space_comp = chosen_cost.known_space_complexity or space_comp
         provenance = collect_analysis_provenance(
@@ -190,12 +226,64 @@ class ComplexityAnalyzer:
             unresolved_costs=unresolved_costs,
             unresolved_calls=unresolved_calls,
             unsupported_patterns=list(self.structure_analyzer.unsupported_patterns),
-            limitations=chosen_cost.limitations,
+            limitations=response_limitations,
             call_graph=call_graph.to_dict(),
             scope_metrics=scope_metrics,
             project_metrics=project_metrics,
             provenance=provenance,
+            arithmetic_analysis=arithmetic_analysis,
         )
+
+    def _build_arithmetic_analysis(
+        self,
+        chosen_cost: FunctionCost,
+        *,
+        arithmetic_model: str,
+        arithmetic_model_version: str,
+        unit_time_comp: str,
+        unit_tight_bound: str,
+    ) -> ArithmeticAnalysis:
+        if arithmetic_model == "unit_cost":
+            return ArithmeticAnalysis(
+                model="unit_cost",
+                schema_version=arithmetic_model_version,
+                result_source="unit_cost",
+                unit_cost_complexity=unit_time_comp,
+                unit_cost_tight_bound=unit_tight_bound,
+                assumptions=[
+                    "Unit-cost RAM model: primitive integer arithmetic is O(1); "
+                    "integer bit lengths are not modelled unless arithmetic_model="
+                    "'bit_complexity' is selected."
+                ],
+            )
+
+        result = chosen_cost.arithmetic_analysis
+        if result is None:
+            result = ArithmeticAnalysis(
+                model="bit_complexity",
+                schema_version=arithmetic_model_version,
+                result_source="unit_cost_fallback",
+                bit_complexity=None,
+                bit_tight_bound="Unknown",
+                limitations=[
+                    "Bit-complexity analysis was not available for the selected scope; "
+                    "the unit-cost result is retained."
+                ],
+            )
+        else:
+            result = result.model_copy(deep=True)
+            result.model = "bit_complexity"
+            result.schema_version = arithmetic_model_version
+        result.unit_cost_complexity = unit_time_comp
+        result.unit_cost_tight_bound = unit_tight_bound
+        if result.bit_complexity and not result.unresolved:
+            result.result_source = "bit_complexity"
+        else:
+            result.result_source = "unit_cost_fallback"
+            result.bit_tight_bound = "Unknown"
+            if result.unresolved and not result.bit_complexity:
+                result.bit_complexity = "Unknown (unresolved integer arithmetic)"
+        return result
 
     def _compute_complexities(
         self,

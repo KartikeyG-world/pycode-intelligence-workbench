@@ -1131,6 +1131,7 @@ class OperationAnalyzer:
         self,
         tree: ast.AST,
         scope_name: str = "<scope>",
+        user_function_names: Optional[Set[str]] = None,
     ):
         """Run the optional static integer bit-complexity model on one scope.
 
@@ -1140,7 +1141,11 @@ class OperationAnalyzer:
         """
         from app.analyzers.arithmetic_model import analyze_integer_arithmetic
 
-        return analyze_integer_arithmetic(tree, scope_name=scope_name)
+        return analyze_integer_arithmetic(
+            tree,
+            scope_name=scope_name,
+            user_function_names=user_function_names,
+        )
 
     def analyze(self, tree: ast.AST, eager_annotations: Optional[bool] = None, module_tree: Optional[ast.Module] = None) -> OperationReport:
         """Report for one lexical execution scope.

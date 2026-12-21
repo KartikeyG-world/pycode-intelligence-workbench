@@ -674,7 +674,9 @@ class CostComposer:
         cost = FunctionCost(func_id=func_id, name=func_info.name)
         if self.arithmetic_model == "bit_complexity":
             scope_result = self.operation_analyzer.analyze_arithmetic(
-                func_info.node, scope_name=func_info.name
+                func_info.node,
+                scope_name=func_info.name,
+                user_function_names=set(self.index.name_to_funcs),
             )
             limitations = list(scope_result.limitations)
             if scope_result.complete:

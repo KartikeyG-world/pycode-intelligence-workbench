@@ -494,3 +494,148 @@ def test_api_rejects_unknown_arithmetic_model_or_version(client):
     ):
         response = client.post("/api/analyze", json=payload)
         assert response.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# Review regressions: negative masks, match paths, user calls, shadowed range
+# ---------------------------------------------------------------------------
+
+
+def test_negative_bitwise_mask_keeps_input_dependent_width():
+    response = _analyze(
+        "def f(x: int) -> int:\n"
+        "    y = x & -1\n"
+        "    return y * y\n",
+    )
+
+    analysis = response.arithmetic_analysis
+    assert analysis.result_source == "bit_complexity"
+    by_operation = {op.operation: op for op in analysis.operations}
+    mask = by_operation["x & -1"]
+    assert mask.result_bit_length_upper_bound == "a"
+    multiply = by_operation["y * y"]
+    assert multiply.operand_bit_lengths == ["a", "a"]
+    assert multiply.bit_cost == "O(a²)"
+    assert analysis.bit_complexity == "O(a²)"
+    assert response.time_complexity == "O(a²)"
+
+
+def test_match_without_irrefutable_case_keeps_unmatched_path():
+    response = _analyze(
+        "def f(x: int, tag: int) -> int:\n"
+        "    match tag:\n"
+        "        case 0:\n"
+        "            x = 1\n"
+        "    return x * x\n",
+    )
+
+    analysis = response.arithmetic_analysis
+    assert analysis.result_source == "unit_cost_fallback"
+    assert analysis.bit_complexity == "Unknown (unresolved integer arithmetic)"
+    assert any(
+        "operand bit lengths are not statically established" in item.reason
+        for item in analysis.unresolved
+    )
+    assert response.analysis_status == "PARTIAL"
+    assert response.time_complexity == "O(1)"
+
+
+def test_match_with_irrefutable_case_can_report_bit_complexity():
+    response = _analyze(
+        "def f(x: int, tag: int) -> int:\n"
+        "    match tag:\n"
+        "        case _:\n"
+        "            x = 1\n"
+        "    return x * x\n",
+    )
+
+    analysis = response.arithmetic_analysis
+    assert analysis.result_source == "bit_complexity"
+    assert analysis.bit_complexity == "O(1)"
+
+
+@pytest.mark.parametrize(
+    "case_clause",
+    [
+        "        case 0 if x > 0:\n            x = 1\n",
+        "        case _ if x > 0:\n            x = 1\n",
+    ],
+)
+def test_guarded_match_case_keeps_unmatched_path(case_clause):
+    response = _analyze(
+        "def f(x: int, tag: int) -> int:\n"
+        "    match tag:\n"
+        f"{case_clause}"
+        "    return x * x\n",
+    )
+
+    analysis = response.arithmetic_analysis
+    assert analysis.result_source == "unit_cost_fallback"
+    assert analysis.unresolved
+    assert response.analysis_status == "PARTIAL"
+
+
+def test_user_defined_call_keeps_unit_cost_result_and_marks_partial():
+    response = _analyze(
+        "def work(n: int) -> int:\n"
+        "    total = 0\n"
+        "    for i in range(n):\n"
+        "        total += i\n"
+        "    return total\n"
+        "def run(n: int) -> int:\n"
+        "    work(n)\n"
+        "    return n * n\n",
+    )
+
+    analysis = response.arithmetic_analysis
+    assert analysis.result_source == "unit_cost_fallback"
+    assert analysis.bit_complexity == "Unknown (unresolved integer arithmetic)"
+    assert any(
+        "user-defined function 'work'" in item.reason for item in analysis.unresolved
+    )
+    assert response.time_complexity == analysis.unit_cost_complexity
+    assert response.time_complexity != "O(a²)"
+    assert response.analysis_status == "PARTIAL"
+    assert response.cost_model_complete is False
+
+
+@pytest.mark.parametrize(
+    "shadow_statement",
+    [
+        "    range = lambda n: [0] * n\n",
+        "    def range(n):\n        return [0] * n\n",
+    ],
+)
+def test_shadowed_range_is_not_unrolled(shadow_statement):
+    response = _analyze(
+        "def f(x: int) -> int:\n"
+        f"{shadow_statement}"
+        "    total = 0\n"
+        "    for i in range(4):\n"
+        "        total += x * i\n"
+        "    return total\n",
+    )
+
+    analysis = response.arithmetic_analysis
+    assert analysis.result_source == "unit_cost_fallback"
+    assert any(
+        "non-constant iteration count" in item.reason for item in analysis.unresolved
+    )
+    assert response.analysis_status == "PARTIAL"
+
+
+def test_parameter_named_range_is_not_unrolled():
+    response = _analyze(
+        "def f(x: int, range) -> int:\n"
+        "    total = 0\n"
+        "    for i in range(4):\n"
+        "        total += x * i\n"
+        "    return total\n",
+    )
+
+    analysis = response.arithmetic_analysis
+    assert analysis.result_source == "unit_cost_fallback"
+    assert any(
+        "non-constant iteration count" in item.reason for item in analysis.unresolved
+    )
+    assert response.analysis_status == "PARTIAL"

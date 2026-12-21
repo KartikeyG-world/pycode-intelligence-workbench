@@ -13,7 +13,9 @@ Model summary (schema version 1.0.0):
 * Multiplication and floor division/modulo use the schoolbook upper bound
   O(l_a * l_b); a constant-length operand is therefore O(l_a).
 * Bitwise AND with a non-negative integer literal mask has a constant result
-  bit length bounded by the mask width.
+  bit length bounded by the mask width. A negative constant operand (for
+  example ``x & -1``) is not a fixed-width mask: the result keeps the
+  input-dependent bit length of the other operand.
 * Left shift by a non-negative literal ``k`` costs O(l_a + k) bit operations
   (reported asymptotically as O(l_a) because ``k`` is constant) and has length
   bounded by l_a + k. Right shift by a literal costs O(l_a) and keeps l_a as
@@ -80,6 +82,7 @@ _BASE_ASSUMPTIONS = [
     "Integer operands are assumed to be Python int values; non-int or unknown runtime types are not modelled.",
     "Bit costs are upper bounds in bit operations under a schoolbook arithmetic model.",
     "Addition, subtraction, bitwise OR/XOR and comparisons are upper-bounded by O(l_a + l_b); multiplication and floor division/modulo by O(l_a * l_b).",
+    "Only a non-negative integer literal mask bounds the result width of bitwise AND; a negative constant operand keeps the input-dependent width.",
     "Left shift by a literal k costs O(l_a + k); right shift by a literal costs O(l_a); constant-exponent power costs O(l_a^2) for exponent >= 2 under binary exponentiation.",
     "Integer literals have statically known bit lengths; unknown integers, exponent values, and shift counts are left unresolved instead of receiving invented bounds.",
     "Constant coefficients and additive constants are O(1) asymptotic factors in reported complexity classes.",
@@ -276,8 +279,9 @@ def _annotation_allows_int(annotation: Optional[ast.AST]) -> bool:
 class ArithmeticModelAnalyzer:
     """Scans one module or function scope without executing submitted code."""
 
-    def __init__(self) -> None:
+    def __init__(self, user_function_names: Optional[Set[str]] = None) -> None:
         self._var_letters = "abcdefghijklmnopqrstuvwxyz"
+        self._user_function_names: Set[str] = set(user_function_names or ())
 
     def analyze_scope(self, tree: ast.AST, scope_name: str = "<scope>") -> ArithmeticScopeResult:
         result = ArithmeticScopeResult(assumptions=list(_BASE_ASSUMPTIONS))
@@ -289,6 +293,9 @@ class ArithmeticModelAnalyzer:
         self._resolved_costs: List[_Cost] = []
         self._has_operations = False
         self._unbounded_loop = 0
+        # Names bound anywhere in this scope (parameters, assignments, imports,
+        # function/class definitions). Used to detect shadowed builtins.
+        self._bound_names: Set[str] = set()
 
         if isinstance(tree, (ast.FunctionDef, ast.AsyncFunctionDef)):
             self._bind_parameters(tree)
@@ -337,6 +344,7 @@ class ArithmeticModelAnalyzer:
 
     def _bind_parameter(self, arg: ast.arg) -> None:
         name = arg.arg
+        self._bound_names.add(name)
         if not _annotation_allows_int(arg.annotation):
             self._env[name] = _Value.unknown()
             return
@@ -423,6 +431,7 @@ class ArithmeticModelAnalyzer:
             # function bodies are analysed separately by the cost composer.
             for decorator in stmt.decorator_list:
                 self._eval_expr(decorator, unbounded_loop=0)
+            self._bound_names.add(stmt.name)
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 for default in list(stmt.args.defaults) + [d for d in stmt.args.kw_defaults if d is not None]:
                     self._eval_expr(default, unbounded_loop=0)
@@ -507,11 +516,24 @@ class ArithmeticModelAnalyzer:
             self._eval_expr(stmt.subject, unbounded_loop=0)
             before = dict(self._env)
             merged: Optional[Dict[str, _Value]] = None
+            exhaustive = False
             for case in stmt.cases:
                 self._env = dict(before)
+                if case.guard is not None:
+                    # A guard can fail, so the case is only conditionally taken.
+                    self._eval_expr(case.guard, unbounded_loop=0)
                 self._visit_statements(case.body)
                 merged = dict(self._env) if merged is None else self._merge_envs(merged, self._env)
-            self._env = merged if merged is not None else before
+                if case.guard is None and self._is_irrefutable_pattern(case.pattern):
+                    exhaustive = True
+            if merged is None:
+                self._env = before
+                return
+            if not exhaustive:
+                # No case is guaranteed to match: keep the pre-match
+                # environment for the possible unmatched path.
+                merged = self._merge_envs(merged, before)
+            self._env = merged
             return
 
         if isinstance(stmt, ast.Assert):
@@ -535,7 +557,13 @@ class ArithmeticModelAnalyzer:
                     self._eval_expr(target, unbounded_loop=0)
             return
 
-        if isinstance(stmt, (ast.Import, ast.ImportFrom, ast.Pass, ast.Break, ast.Continue, ast.Global, ast.Nonlocal)):
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            for alias in stmt.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                self._bound_names.add(bound)
+            return
+
+        if isinstance(stmt, (ast.Pass, ast.Break, ast.Continue, ast.Global, ast.Nonlocal)):
             return
 
         # Fallback: inspect any expression descendants for arithmetic.
@@ -545,6 +573,7 @@ class ArithmeticModelAnalyzer:
 
     def _assign_target(self, target: ast.AST, value: _Value) -> None:
         if isinstance(target, ast.Name):
+            self._bound_names.add(target.id)
             self._env[target.id] = value
         elif isinstance(target, (ast.Tuple, ast.List)):
             for element in target.elts:
@@ -572,8 +601,26 @@ class ArithmeticModelAnalyzer:
                     names.add(node.name)
         return names
 
+    @staticmethod
+    def _is_irrefutable_pattern(pattern: Optional[ast.AST]) -> bool:
+        """True when a match pattern always matches (wildcard or capture)."""
+        if pattern is None:
+            return True
+        if isinstance(pattern, ast.MatchAs):
+            return pattern.pattern is None
+        if isinstance(pattern, ast.MatchOr):
+            return any(
+                ArithmeticModelAnalyzer._is_irrefutable_pattern(sub)
+                for sub in pattern.patterns
+            )
+        return False
+
     def _literal_range_info(self, node: ast.AST) -> Optional[Tuple[int, int]]:
         """Return (iteration_count, max_loop_value_bit_length) for literal range()."""
+        if "range" in self._bound_names:
+            # A local binding, parameter, import or definition shadows the
+            # built-in range(); do not unroll it as a finite built-in loop.
+            return None
         if not (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
@@ -873,6 +920,15 @@ class ArithmeticModelAnalyzer:
             self._eval_expr(arg, unbounded_loop=unbounded_loop)
         for keyword in node.keywords:
             self._eval_expr(keyword.value, unbounded_loop=unbounded_loop)
+        if isinstance(func, ast.Name) and func.id in self._user_function_names:
+            # The bit-complexity model analyzes one scope at a time and does
+            # not compose bit costs of user-defined callees. Mark the call
+            # unresolved instead of silently dropping its cost.
+            self._record_unresolved(
+                node,
+                _unparse(node),
+                f"call to user-defined function '{func.id}' is not composed by bit-complexity {ARITHMETIC_MODEL_SCHEMA_VERSION}",
+            )
         return _Value.unknown()
 
     def _apply_binop(
@@ -940,12 +996,37 @@ class ArithmeticModelAnalyzer:
             result_bound = _sum_bounds(left_bound, right_bound)
             cost = _linear_cost(left_bound, right_bound)
         elif isinstance(op, ast.BitAnd):
-            if not left_bound.variables and not right_bound.variables:
+            left_mask = (
+                left_node is not None
+                and self._literal_nonneg_int(left_node) is not None
+            )
+            right_mask = (
+                right_node is not None
+                and self._literal_nonneg_int(right_node) is not None
+            )
+            if left_mask and right_mask:
+                result_bound = _Bound.constant_bits(min(left_bound.const, right_bound.const))
+            elif right_mask and not right_bound.variables:
+                result_bound = (
+                    _Bound.constant_bits(right_bound.const)
+                    if left_bound.variables
+                    else _Bound.constant_bits(min(left_bound.const, right_bound.const))
+                )
+            elif left_mask and not left_bound.variables:
+                result_bound = (
+                    _Bound.constant_bits(left_bound.const)
+                    if right_bound.variables
+                    else _Bound.constant_bits(min(left_bound.const, right_bound.const))
+                )
+            elif not left_bound.variables and not right_bound.variables:
                 result_bound = _Bound.constant_bits(min(left_bound.const, right_bound.const))
             elif not left_bound.variables:
-                result_bound = _Bound.constant_bits(left_bound.const)
+                # A constant operand that is not a non-negative literal mask
+                # (for example -1) leaves the result with the other operand's
+                # input-dependent width.
+                result_bound = right_bound
             elif not right_bound.variables:
-                result_bound = _Bound.constant_bits(right_bound.const)
+                result_bound = left_bound
             else:
                 result_bound = _mul_bounds(left_bound, right_bound)
             cost = _linear_cost(left_bound, right_bound)
@@ -1090,9 +1171,15 @@ class ArithmeticModelAnalyzer:
         return _Value("int", result_bound)
 
 
-def analyze_integer_arithmetic(tree: ast.AST, scope_name: str = "<scope>") -> ArithmeticScopeResult:
+def analyze_integer_arithmetic(
+    tree: ast.AST,
+    scope_name: str = "<scope>",
+    user_function_names: Optional[Set[str]] = None,
+) -> ArithmeticScopeResult:
     """Public entry point for static bit-complexity analysis of one scope."""
-    return ArithmeticModelAnalyzer().analyze_scope(tree, scope_name=scope_name)
+    return ArithmeticModelAnalyzer(user_function_names=user_function_names).analyze_scope(
+        tree, scope_name=scope_name
+    )
 
 
 __all__ = [

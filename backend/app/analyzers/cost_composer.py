@@ -1446,6 +1446,37 @@ class CostComposer:
         else:
             return False
 
+        # A named iterable may grow through direct mutation or an alias.
+        # Reject escaping references and writes rather than assume a fixed bound.
+        if isinstance(loop.iter, ast.Name):
+            iterable = loop.iter.id
+            aliases = {iterable}
+            changed = True
+            while changed:
+                changed = False
+                for node in iter_scope_nodes(body):
+                    if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                        value = node.value
+                        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                        if isinstance(value, ast.Name) and value.id in aliases:
+                            for target in targets:
+                                if isinstance(target, ast.Name) and target.id not in aliases:
+                                    aliases.add(target.id)
+                                    changed = True
+            for node in iter_scope_nodes(loop.body):
+                if aliases.intersection(bound_names(node)):
+                    return False
+                if isinstance(node, ast.Call):
+                    if any(isinstance(ref, ast.Name) and ref.id in aliases
+                           for ref in ast.walk(node)):
+                        return False
+                if isinstance(node, (ast.Subscript, ast.Attribute)) and isinstance(
+                    node.ctx, (ast.Store, ast.Del)
+                ):
+                    if any(isinstance(ref, ast.Name) and ref.id in aliases
+                           for ref in ast.walk(node)):
+                        return False
+
         if name in bound_names(loop):
             return False
         for node in iter_scope_nodes(loop.body):

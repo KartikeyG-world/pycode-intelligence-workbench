@@ -57,3 +57,31 @@ def test_loop_string_concatenation_cost(client, code, known, status):
         assert data["time_complexity"] == known
     if known == "O(n²)":
         assert any("copies the accumulated prefix" in pattern for pattern in data["detected_patterns"])
+
+@pytest.mark.parametrize("setup,mutation", [
+    ("", "parts.append(part)"),
+    ("", "parts.extend([part])"),
+    ("", "parts += [part]"),
+    ("", "parts[:] = parts + [part]"),
+    ("    alias = parts\n", "alias.append(part)"),
+    ("", "mutate(parts)"),
+])
+def test_string_accumulator_with_unproven_iteration_bound(client, setup, mutation):
+    code = (
+        "def build(parts: list[str]):\n" + setup
+        + '    result = ""\n'
+        + "    for part in parts:\n"
+        + "        result += part\n"
+        + f"        {mutation}\n"
+        + "    return result\n"
+    )
+    response = client.post("/api/analyze", json={"code": code})
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["analysis_status"] == "PARTIAL", data
+    assert data["time_complexity"].startswith("Unknown"), data
+    assert any("Loop +=" in message for message in data["limitations"]), data
+    assert not any(
+        "copies the accumulated prefix" in pattern
+        for pattern in data["detected_patterns"]
+    ), data

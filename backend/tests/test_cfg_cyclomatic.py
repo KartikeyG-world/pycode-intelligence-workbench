@@ -181,7 +181,7 @@ def safe_div(a, b):
         cfg = cfgs["safe_div@2"]
 
         assert cfg.cyclomatic_status == "PARTIAL"
-        assert "Exception flow does not represent all statement-level implicit exceptions" in cfg.limitations
+        assert any(l.startswith("Statement-level implicit exception edges (table v") for l in cfg.limitations)
         # 2 except handlers
         assert cfg.decision_points == {"except_handler": 2}
         assert cfg.decision_cyclomatic == 3
@@ -271,7 +271,7 @@ def try_finally_check(x):
         assert cfg.cyclomatic_status == "PARTIAL"
         assert "Finally cleanup transitions on abrupt control transfers (return/break/raise/continue) are summarized" not in cfg.limitations
         assert any(e.edge_type == "finally_cleanup" for e in cfg.edges)
-        assert "Exception flow does not represent all statement-level implicit exceptions" in cfg.limitations
+        assert any(l.startswith("Statement-level implicit exception edges (table v") for l in cfg.limitations)
         # Verify candidate dispatch edge exists
         edge_types = [e.edge_type for e in cfg.edges]
         assert "finally_cleanup" in edge_types or "raise" in edge_types

@@ -1274,9 +1274,12 @@ def context_use(filepath):
         cfgs = CFGBuilder.build_all(tree)
         cfg = cfgs["context_use@2"]
 
-        # with does not add decision points (+0)
-        assert cfg.cyclomatic_status == "COMPLETE"
+        # with does not add decision points (+0). The body statement f.read()
+        # and context entry are statement-level implicit exception candidates
+        # routed through the with cleanup, so exception flow is PARTIAL.
+        assert cfg.cyclomatic_status == "PARTIAL"
         assert cfg.cyclomatic_complexity == 1
+        assert any(e.edge_type == "with_cleanup" and "implicit" in (e.label or "") for e in cfg.edges)
 
     def test_embedded_bool_op_in_call_return(self):
         code = """

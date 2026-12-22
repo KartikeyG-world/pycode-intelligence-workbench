@@ -298,42 +298,50 @@ class RecursionAnalyzer:
                 calls_on_path += ctx_calls + body_calls
 
             elif isinstance(stmt, try_types):
-                try_normal = self._calculate_worst_case_branches(
+                # An exception may occur after recursive calls in the try body.
+                body_calls = self._calculate_worst_case_branches(
                     stmt.body, func_name, eager_annotations=eager_annotations
-                ) + (
-                    self._calculate_worst_case_branches(stmt.orelse, func_name, eager_annotations=eager_annotations)
-                    if stmt.orelse
-                    else 0
                 )
-                handler_max = max(
-                    (
-                        self._calculate_worst_case_branches(h.body, func_name, eager_annotations=eager_annotations)
-                        for h in stmt.handlers
-                    ),
-                    default=0,
+                else_calls = self._calculate_worst_case_branches(
+                    stmt.orelse, func_name, eager_annotations=eager_annotations
                 )
-                final_calls = (
-                    self._calculate_worst_case_branches(stmt.finalbody, func_name, eager_annotations=eager_annotations)
-                    if stmt.finalbody
-                    else 0
+                handler_counts = [
+                    self._calculate_worst_case_branches(
+                        h.body, func_name, eager_annotations=eager_annotations
+                    )
+                    for h in stmt.handlers
+                ]
+                # Exception-group handlers can all execute, unlike ordinary except.
+                handler_calls = (
+                    sum(handler_counts)
+                    if hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)
+                    else max(handler_counts, default=0)
                 )
-                calls_on_path += max(try_normal, handler_max) + final_calls
+                # Handler type expressions may be evaluated while searching.
+                handler_calls += sum(
+                    self._count_calls_in_expr(h.type, func_name, eager_annotations=eager_annotations)
+                    for h in stmt.handlers if h.type is not None
+                )
+                final_calls = self._calculate_worst_case_branches(
+                    stmt.finalbody, func_name, eager_annotations=eager_annotations
+                )
+                calls_on_path += body_calls + max(else_calls, handler_calls) + final_calls
 
             elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
                 subj_calls = self._count_calls_in_expr(stmt.subject, func_name, eager_annotations=eager_annotations)
-                case_max = max(
-                    (
-                        (
-                            self._count_calls_in_expr(c.guard, func_name, eager_annotations=eager_annotations)
-                            if c.guard
-                            else 0
+                # Failed guards can execute before a later case is selected.
+                guard_prefix = 0
+                case_max = 0
+                for case in stmt.cases:
+                    if case.guard is not None:
+                        guard_prefix += self._count_calls_in_expr(
+                            case.guard, func_name, eager_annotations=eager_annotations
                         )
-                        + self._calculate_worst_case_branches(c.body, func_name, eager_annotations=eager_annotations)
-                        for c in stmt.cases
-                    ),
-                    default=0,
-                )
-                calls_on_path += subj_calls + case_max
+                    body_calls = self._calculate_worst_case_branches(
+                        case.body, func_name, eager_annotations=eager_annotations
+                    )
+                    case_max = max(case_max, guard_prefix + body_calls)
+                calls_on_path += subj_calls + max(case_max, guard_prefix)
 
             elif isinstance(stmt, (ast.Assign, ast.AugAssign)):
                 calls_on_path += self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)

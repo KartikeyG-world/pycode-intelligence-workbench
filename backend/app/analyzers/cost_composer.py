@@ -700,11 +700,13 @@ class CostComposer:
             return
 
         cost = FunctionCost(func_id=func_id, name=func_info.name)
+        module_tree = self.index.module_func.node if self.index.module_func is not None else None
         if self.arithmetic_model == "bit_complexity":
             scope_result = self.operation_analyzer.analyze_arithmetic(
                 func_info.node,
                 scope_name=func_info.name,
                 user_function_names=set(self.index.name_to_funcs),
+                module_tree=module_tree,
             )
             limitations = list(scope_result.limitations)
             if scope_result.complete:

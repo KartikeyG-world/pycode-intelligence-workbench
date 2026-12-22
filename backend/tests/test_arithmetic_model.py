@@ -639,3 +639,64 @@ def test_parameter_named_range_is_not_unrolled():
         "non-constant iteration count" in item.reason for item in analysis.unresolved
     )
     assert response.analysis_status == "PARTIAL"
+
+
+def test_module_level_range_rebinding_prevents_literal_unrolling():
+    response = _analyze(
+        "range = lambda n: [0] * n\n"
+        "def f(x: int) -> int:\n"
+        "    total = 0\n"
+        "    for i in range(3):\n"
+        "        total += x * i\n"
+        "    return total\n",
+    )
+
+    analysis = response.arithmetic_analysis
+    assert analysis.result_source == "unit_cost_fallback"
+    assert analysis.bit_complexity == "Unknown (unresolved integer arithmetic)"
+    assert any(
+        "non-constant iteration count" in item.reason
+        for item in analysis.unresolved
+    )
+    assert any("range" in item.reason for item in analysis.unresolved)
+    assert response.analysis_status == "PARTIAL"
+    assert response.cost_model_complete is False
+
+
+def test_imported_call_is_marked_unresolved_and_retains_partial_status():
+    response = _analyze(
+        "from helpers import work\n"
+        "def run(n: int) -> int:\n"
+        "    work(n)\n"
+        "    return n * n\n",
+    )
+
+    analysis = response.arithmetic_analysis
+    assert analysis.result_source == "unit_cost_fallback"
+    assert analysis.bit_complexity == "Unknown (unresolved integer arithmetic)"
+    assert any(
+        "work" in item.reason and "not" in item.reason
+        for item in analysis.unresolved
+    )
+    assert response.time_complexity == analysis.unit_cost_complexity
+    assert response.analysis_status == "PARTIAL"
+    assert response.cost_model_complete is False
+
+
+def test_attribute_based_call_is_marked_unresolved_and_retains_partial_status():
+    response = _analyze(
+        "def run(n: int, helper) -> int:\n"
+        "    helper.work(n)\n"
+        "    return n * n\n",
+    )
+
+    analysis = response.arithmetic_analysis
+    assert analysis.result_source == "unit_cost_fallback"
+    assert analysis.bit_complexity == "Unknown (unresolved integer arithmetic)"
+    assert any(
+        "attribute-based" in item.reason and "helper.work" in item.reason
+        for item in analysis.unresolved
+    )
+    assert response.time_complexity == analysis.unit_cost_complexity
+    assert response.analysis_status == "PARTIAL"
+    assert response.cost_model_complete is False

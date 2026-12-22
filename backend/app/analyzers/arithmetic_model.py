@@ -38,6 +38,7 @@ structure and literal values are inspected.
 from __future__ import annotations
 
 import ast
+import builtins
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -77,6 +78,11 @@ _BINOP_SYMBOLS = {
     ast.BitXor: "^",
     ast.Pow: "**",
 }
+# Built-ins whose calls the arithmetic model recognizes without inventing a
+# bit cost. ``range`` is handled by loop unrolling, ``len`` is treated as a
+# proven built-in no-op for integer arithmetic, and ``pow``/``abs`` are
+# modelled explicitly.
+_KNOWN_BUILTIN_CALLS = frozenset({"pow", "abs", "range", "len"})
 _BASE_ASSUMPTIONS = [
     "Input-size variables denote integer bit lengths in bits (for example a = bit_length(x)).",
     "Integer operands are assumed to be Python int values; non-int or unknown runtime types are not modelled.",
@@ -279,9 +285,17 @@ def _annotation_allows_int(annotation: Optional[ast.AST]) -> bool:
 class ArithmeticModelAnalyzer:
     """Scans one module or function scope without executing submitted code."""
 
-    def __init__(self, user_function_names: Optional[Set[str]] = None) -> None:
+    def __init__(
+        self,
+        user_function_names: Optional[Set[str]] = None,
+        shadowed_names: Optional[Set[str]] = None,
+    ) -> None:
         self._var_letters = "abcdefghijklmnopqrstuvwxyz"
         self._user_function_names: Set[str] = set(user_function_names or ())
+        # Names bound in this scope, enclosing lexical scopes, or the module.
+        # Supplied by the operation analyzer so built-in origin checks see
+        # module-level and enclosing-scope rebindings as well as locals.
+        self._initial_shadowed_names: Set[str] = set(shadowed_names or ())
 
     def analyze_scope(self, tree: ast.AST, scope_name: str = "<scope>") -> ArithmeticScopeResult:
         result = ArithmeticScopeResult(assumptions=list(_BASE_ASSUMPTIONS))
@@ -294,8 +308,9 @@ class ArithmeticModelAnalyzer:
         self._has_operations = False
         self._unbounded_loop = 0
         # Names bound anywhere in this scope (parameters, assignments, imports,
-        # function/class definitions). Used to detect shadowed builtins.
-        self._bound_names: Set[str] = set()
+        # function/class definitions) plus enclosing/module bindings. Used to
+        # detect shadowed builtins before trusting a built-in identity.
+        self._bound_names: Set[str] = set(self._initial_shadowed_names)
 
         if isinstance(tree, (ast.FunctionDef, ast.AsyncFunctionDef)):
             self._bind_parameters(tree)
@@ -878,7 +893,13 @@ class ArithmeticModelAnalyzer:
 
     def _eval_call(self, node: ast.Call, *, unbounded_loop: int = 0) -> _Value:
         func = node.func
-        if isinstance(func, ast.Name) and func.id == "pow" and not node.keywords:
+        func_name = func.id if isinstance(func, ast.Name) else None
+        builtin_origin = (
+            func_name is not None
+            and func_name in _KNOWN_BUILTIN_CALLS
+            and func_name not in self._bound_names
+        )
+        if builtin_origin and func_name == "pow" and not node.keywords:
             if len(node.args) == 2:
                 return self._apply_pow(
                     node.args[0],
@@ -896,7 +917,7 @@ class ArithmeticModelAnalyzer:
                     "modular pow() with three arguments is not modelled by bit-complexity 1.0.0",
                 )
                 return _Value.unknown()
-        if isinstance(func, ast.Name) and func.id == "abs" and len(node.args) == 1 and not node.keywords:
+        if builtin_origin and func_name == "abs" and len(node.args) == 1 and not node.keywords:
             operand = self._eval_expr(node.args[0], unbounded_loop=unbounded_loop)
             if operand.is_int:
                 if getattr(self, "_unbounded_loop", 0):
@@ -920,14 +941,45 @@ class ArithmeticModelAnalyzer:
             self._eval_expr(arg, unbounded_loop=unbounded_loop)
         for keyword in node.keywords:
             self._eval_expr(keyword.value, unbounded_loop=unbounded_loop)
-        if isinstance(func, ast.Name) and func.id in self._user_function_names:
+        if builtin_origin and func_name in ("range", "len"):
+            # Established built-ins with no bit-cost contribution of their own.
+            return _Value.unknown()
+        if (
+            func_name is not None
+            and func_name not in self._bound_names
+            and callable(getattr(builtins, func_name, None))
+        ):
+            # A bare name that resolves to a real built-in without being
+            # rebound in the module or any lexical scope. Unmodelled built-ins
+            # (for example exception constructors) do not threaten the local
+            # integer-arithmetic bound; imported, shadowed, and unknown calls
+            # are still marked unresolved below.
+            return _Value.unknown()
+        if func_name is not None and func_name in self._user_function_names:
             # The bit-complexity model analyzes one scope at a time and does
             # not compose bit costs of user-defined callees. Mark the call
             # unresolved instead of silently dropping its cost.
             self._record_unresolved(
                 node,
                 _unparse(node),
-                f"call to user-defined function '{func.id}' is not composed by bit-complexity {ARITHMETIC_MODEL_SCHEMA_VERSION}",
+                f"call to user-defined function '{func_name}' is not composed by bit-complexity {ARITHMETIC_MODEL_SCHEMA_VERSION}",
+            )
+        elif func_name is not None:
+            origin_note = (
+                "a shadowed or rebound callable"
+                if func_name in self._bound_names
+                else "a call whose origin or cost is not proven"
+            )
+            self._record_unresolved(
+                node,
+                _unparse(node),
+                f"call to '{func_name}' is {origin_note} and its cost is not composed by bit-complexity {ARITHMETIC_MODEL_SCHEMA_VERSION}",
+            )
+        else:
+            self._record_unresolved(
+                node,
+                _unparse(node),
+                f"attribute-based or dynamic call '{_unparse(func)}' is not proven or composed by bit-complexity {ARITHMETIC_MODEL_SCHEMA_VERSION}",
             )
         return _Value.unknown()
 
@@ -1175,11 +1227,13 @@ def analyze_integer_arithmetic(
     tree: ast.AST,
     scope_name: str = "<scope>",
     user_function_names: Optional[Set[str]] = None,
+    shadowed_names: Optional[Set[str]] = None,
 ) -> ArithmeticScopeResult:
     """Public entry point for static bit-complexity analysis of one scope."""
-    return ArithmeticModelAnalyzer(user_function_names=user_function_names).analyze_scope(
-        tree, scope_name=scope_name
-    )
+    return ArithmeticModelAnalyzer(
+        user_function_names=user_function_names,
+        shadowed_names=shadowed_names,
+    ).analyze_scope(tree, scope_name=scope_name)
 
 
 __all__ = [

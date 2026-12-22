@@ -126,7 +126,7 @@ def test_issue_reproduction_via_analyze_endpoint():
 def test_nested_function_operations_are_not_charged_to_enclosing(nested_body, flag):
     tree = _tree(f"""
         def outer(values):
-            def helper():
+            def helper(values: list):
                 {nested_body}
             return len(values)
     """)
@@ -329,7 +329,7 @@ def test_file_suggestions_still_include_nested_function_hints_once():
     result, _ = _analyses("""
         def outer(rows, enabled):
             if enabled:
-                def helper(items):
+                def helper(items: list):
                     for item in items:
                         items.sort()
                     return items
@@ -343,7 +343,7 @@ def test_file_suggestions_still_include_nested_function_hints_once():
 
 def test_analyze_all_scopes_merges_every_scope():
     tree = _tree("""
-        def a(v):
+        def a(v: list):
             for x in v:
                 v.sort()
 
@@ -352,10 +352,12 @@ def test_analyze_all_scopes_merges_every_scope():
                 return [[0] * len(v) for _ in v]
 
         data = list([1])
+        copied = list(data_source)
     """)
     merged = OperationAnalyzer().analyze_all_scopes(tree)
     assert merged.has_sorting and merged.has_repeated_sort_in_loop
     assert merged.space_complexity_from_allocations == "O(n²)"
+    # list([1]) is constant-sized construction; list(data_source) copies an input (issue #177).
     assert merged.has_list_copy
     assert len([h for h in merged.optimization_hints if "Repeated sorting" in h]) == 1
 

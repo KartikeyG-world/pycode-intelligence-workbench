@@ -850,8 +850,10 @@ def duplicate(arr):
         arr.copy()
 """
     res = parse_and_analyze(code)
-    # See test_g2: the quadratic copy cost stays the known bound (issue #125).
-    assert res.known_time_complexity == "O(n²)"
+    # See test_g2: len(arr) on an unannotated parameter leaves the total unresolved (issue #125).
+    # arr.copy() on an unannotated parameter is not proven to be a built-in
+    # container copy, so the quadratic copy cost is no longer assumed (issue #177).
+    assert res.known_time_complexity == "O(n)"
     assert res.time_complexity.startswith("Unknown")
 
 

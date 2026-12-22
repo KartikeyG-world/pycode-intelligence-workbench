@@ -2027,7 +2027,47 @@ class CostComposer:
                     return ComplexityClass.linear(), True, f"list.insert({idx}, ...) shifts elements in O(n) time on '{receiver_name}'"
             return ComplexityClass.linear(), True, f"list.insert() shifts subsequent elements requiring O(n) time on '{receiver_name}'"
 
-        if method_name in ("extend", "copy", "remove", "count", "index", "update"):
+        if method_name == "copy":
+            # Issue #177: the linear built-in copy model needs evidence that
+            # the receiver is a built-in list, dict or set. A user-defined
+            # copy() (possibly resolved through the call graph, otherwise
+            # unknown) must not be charged as a container copy.
+            receiver = call_node.func.value if isinstance(call_node.func, ast.Attribute) else None
+            kind: Optional[str] = None
+            fixed = False
+            if _is_fixed_size_literal(receiver) and isinstance(receiver, (ast.List, ast.Dict, ast.Set)):
+                kind, fixed = {ast.List: "list", ast.Dict: "dict", ast.Set: "set"}[type(receiver)], True
+            elif isinstance(receiver, (ast.ListComp, ast.DictComp, ast.SetComp)):
+                kind = {ast.ListComp: "list", ast.DictComp: "dict", ast.SetComp: "set"}[type(receiver)]
+            elif isinstance(receiver, ast.Name):
+                if _is_builtin_container_local(scope_node, receiver.id, self.index):
+                    kind = "container"
+                    fixed = _is_fixed_size_local(scope_node, receiver.id)
+                else:
+                    annotation = _receiver_annotation(scope_node, receiver.id)
+                    if annotation is not None and LocalTypeInference.infer_annotation_type(annotation) in ("list", "dict", "set"):
+                        kind = LocalTypeInference.infer_annotation_type(annotation)
+            elif (
+                isinstance(receiver, ast.Call)
+                and isinstance(receiver.func, ast.Name)
+                and receiver.func.id in ("list", "dict", "set", "sorted")
+                and not _name_is_rebound_in_enclosing_functions(scope_node, receiver.func.id, self.index)
+            ):
+                kind = "list" if receiver.func.id in ("list", "sorted") else receiver.func.id
+            elif isinstance(receiver, ast.BinOp) and _is_builtin_container_expr(receiver, scope_node, self.index):
+                kind = "container"
+            if kind is None:
+                target = receiver_name or (ast.unparse(receiver) if receiver is not None and hasattr(ast, "unparse") else "receiver")
+                return (
+                    ComplexityClass.unknown(f"copy() receiver '{target}' is not proven to be a built-in container"),
+                    False,
+                    f"copy() on '{target}': no literal, binding or annotation establishes it as a built-in list, dict or set",
+                )
+            if fixed:
+                return ComplexityClass.constant(), True, f"Built-in copy() duplicates a fixed-size container in O(1) time on '{receiver_name or 'literal'}'"
+            return ComplexityClass.linear(), True, f"Built-in container copy() traverses elements in O(n) time on '{receiver_name or 'receiver'}'"
+
+        if method_name in ("extend", "remove", "count", "index", "update"):
             return ComplexityClass.linear(), True, f"Container method '{method_name}' traverses elements in O(n) time on '{receiver_name}' (assuming standard built-in type)"
 
         if method_name in ("append", "add", "discard", "get", "keys", "values", "items"):
@@ -4530,7 +4570,7 @@ class CostComposer:
             )
             if valid:
                 return include_arguments(cost, description)
-            if method_name == "clear":
+            if method_name in ("clear", "copy"):
                 return cost, False, description
 
         if (

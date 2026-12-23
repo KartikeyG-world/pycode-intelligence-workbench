@@ -24,6 +24,16 @@ import pytest
             "O(n)", "COMPLETE", id="numeric-accumulator",
         ),
         pytest.param(
+            'def build(n, result):\n    for i in range(n):\n'
+            '        result += i\n    return result',
+            "O(n)", "COMPLETE", id="unknown-target-numeric-range-fragment",
+        ),
+        pytest.param(
+            'def build(parts, result):\n    for part in parts:\n'
+            '        result += "x"\n    return result',
+            "O(n)", "PARTIAL", id="unknown-target-string-fragment",
+        ),
+        pytest.param(
             'def build(parts, result):\n    for part in parts:\n'
             '        result += part\n    return result',
             "O(n)", "PARTIAL", id="dynamic-accumulator",

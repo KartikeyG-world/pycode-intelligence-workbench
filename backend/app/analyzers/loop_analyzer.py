@@ -766,6 +766,9 @@ class LoopAnalyzer:
         has_break = _has_own_break(node)
 
         is_halving, is_doubling, is_binary_search, var_modified = self._inspect_while_body(node)
+        condition_names = {part.id for part in ast.walk(node.test) if isinstance(part, ast.Name)}
+        if not is_binary_search and var_modified not in condition_names:
+            is_halving = is_doubling = False
         bound_symbol = var_modified or "n"
 
         if is_binary_search:
@@ -778,8 +781,17 @@ class LoopAnalyzer:
             complexity_class = "O(log n)"
             reasoning = f"Loop repeatedly doubles variable '{bound_symbol}', reaching boundary in O(log n) steps."
         else:
-            complexity_class = "O(n)"
-            reasoning = f"While loop condition '{cond_str}' appears to iterate proportionally to input size."
+            linear_var = self._linear_while_counter(node)
+            if isinstance(node.test, ast.Constant) and node.test.value is False:
+                bound_symbol, complexity_class = "constant", "O(1)"
+                reasoning = "Constant false condition: loop body is never entered."
+            elif linear_var is not None:
+                var_modified = bound_symbol = linear_var
+                complexity_class = "O(n)"
+                reasoning = f"Counter '{linear_var}' moves by a fixed nonzero step toward an invariant bound."
+            else:
+                bound_symbol, complexity_class = "unknown", "Unknown"
+                reasoning = f"While loop condition '{cond_str}' has no proven finite iteration bound."
             deferred = self._deferred_condition_updates(node)
             if deferred:
                 reasoning += (
@@ -804,6 +816,62 @@ class LoopAnalyzer:
             is_binary_search=is_binary_search,
             has_break=has_break,
         )
+
+    def _linear_while_counter(self, node: ast.While) -> Optional[str]:
+        """Recognize a direct, monotone integer counter against a stable bound."""
+        test = node.test
+        if not isinstance(test, ast.Compare) or len(test.ops) != 1:
+            return None
+        op = test.ops[0]
+        if not isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)):
+            return None
+        body_nodes = list(iter_scope_nodes(node.body))
+        if any(isinstance(part, (ast.Continue, ast.Global, ast.Nonlocal)) for part in body_nodes):
+            return None
+        for counter, bound, reversed_test in (
+            (test.left, test.comparators[0], False),
+            (test.comparators[0], test.left, True),
+        ):
+            if not isinstance(counter, ast.Name):
+                continue
+            if not (isinstance(bound, ast.Name) or self._int_literal(bound) is not None
+                    or self._is_proven_len_call(bound)):
+                continue
+            name = counter.id
+            bound_names = {part.id for part in ast.walk(bound) if isinstance(part, ast.Name)}
+            if name in bound_names:
+                continue
+            writes = [part for part in body_nodes if isinstance(part, ast.Name)
+                      and isinstance(part.ctx, (ast.Store, ast.Del))]
+            if any(part.id in bound_names for part in writes):
+                continue
+            if self._is_proven_len_call(bound) and any(
+                isinstance(part, ast.Name) and part.id in bound_names
+                for part in body_nodes
+            ):
+                # A collection used in the body may be mutated or escape.
+                continue
+            if sum(part.id == name for part in writes) != 1:
+                continue
+            increasing = isinstance(op, (ast.Lt, ast.LtE)) != reversed_test
+            for stmt in node.body:
+                if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == name:
+                    operator, value = stmt.op, stmt.value
+                elif (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                      and isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id == name
+                      and isinstance(stmt.value, ast.BinOp) and isinstance(stmt.value.left, ast.Name)
+                      and stmt.value.left.id == name):
+                    operator, value = stmt.value.op, stmt.value.right
+                else:
+                    continue
+                step = self._int_literal(value)
+                if step is None or not isinstance(operator, (ast.Add, ast.Sub)):
+                    continue
+                if isinstance(operator, ast.Sub):
+                    step = -step
+                if (increasing and step > 0) or (not increasing and step < 0):
+                    return name
+        return None
 
     def _inspect_while_body(self, while_node: ast.While) -> Tuple[bool, bool, bool, Optional[str]]:
         is_halving = False

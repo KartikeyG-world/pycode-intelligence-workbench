@@ -963,7 +963,7 @@ class CostComposer:
         if async_comp_count > 0:
             cost.detected_patterns.append(f"{async_comp_count} asynchronous comprehension(s) (Unknown cardinality)")
 
-        has_async_loop = any(l.loop_type == "async_for" or l.bound_symbol == "unknown" for l in loops)
+        has_async_loop = any(l.loop_type == "async_for" for l in loops)
         has_async_iter = has_async_loop or (async_comp_count > 0) or any(s.caller_id == func_id and s.is_in_async_loop for s in self.call_graph.call_sites)
 
         if has_async_iter:
@@ -981,6 +981,26 @@ class CostComposer:
                     "loop_depth": loops[0].depth if loops else 1,
                     "reason": "Unknown asynchronous iteration cardinality: stream size cannot be bounded statically",
                 })
+
+        pending_loops = list(loops)
+        while pending_loops:
+            loop = pending_loops.pop()
+            pending_loops.extend(loop.children)
+            if loop.loop_type == "async_for" or loop.bound_symbol != "unknown":
+                continue
+            cost.cost_model_complete = False
+            cost.analysis_complete = False
+            cost.analysis_status = "PARTIAL"
+            if cost.confidence == "HIGH":
+                cost.confidence = "MEDIUM"
+            cost.limitations.append(loop.reasoning)
+            cost.unresolved_costs.append({
+                "operation": loop.loop_type,
+                "line": loop.lineno,
+                "context": "loop",
+                "loop_depth": loop.depth,
+                "reason": loop.reasoning,
+            })
 
         for site in self.call_graph.call_sites:
             if site.caller_id != func_id:

@@ -7,6 +7,8 @@ from app.analyzers.function_index import (
     IMMEDIATE_KEY_CALLBACK_FUNCTIONS,
     IMMEDIATE_KEY_CALLBACK_METHODS,
     annotations_evaluated_eagerly,
+    bound_names,
+    iter_binding_nodes,
     iter_execution_nodes,
 )
 
@@ -1098,27 +1100,40 @@ def _annotation_root_name(ann: Optional[ast.AST]) -> Optional[str]:
     return root.id if isinstance(root, ast.Name) else None
 
 
-def _annotated_container_type(
+def _annotation_scope_statements(scope: Optional[ast.AST]) -> List[ast.stmt]:
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
+        return list(scope.body)
+    return []
+
+
+def _is_scope_parameter(scope: Optional[ast.AST], name: str) -> bool:
+    if not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        return False
+    args = scope.args
+    return any(
+        arg is not None and arg.arg == name
+        for arg in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs) + [args.vararg, args.kwarg]
+    )
+
+
+def _declared_container_annotation(
     scope: Optional[ast.AST], name: str, shadowed_names: Set[str]
 ) -> Optional[str]:
-    """Built-in container type declared for parameter/local ``name``, if any."""
+    """Built-in container type declared for parameter/local ``name``, if any.
+
+    This is the raw annotation only. Callers that need live receiver evidence
+    must still check whether a later binding replaced the annotated value.
+    """
     annotations: List[ast.AST] = []
     if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
         args = scope.args
         for arg in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs):
             if arg.arg == name and arg.annotation is not None:
                 annotations.append(arg.annotation)
-        body: List[ast.AST] = list(scope.body) if not isinstance(scope, ast.Lambda) else []
-    elif isinstance(scope, ast.Module):
-        body = list(scope.body)
-    else:
-        return None
-    for node in body:
-        for sub in ast.walk(node):
-            if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and sub is not node:
-                continue
-            if isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.target.id == name:
-                annotations.append(sub.annotation)
+    body = _annotation_scope_statements(scope)
+    for node in iter_binding_nodes(body):
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
+            annotations.append(node.annotation)
     if not annotations:
         return None
     types = set()
@@ -1131,6 +1146,92 @@ def _annotated_container_type(
         only = types.pop()
         return only if only != "unknown" else None
     return None
+
+
+def _expression_proves_container_type(
+    node: Optional[ast.AST], expected: str, shadowed_names: Set[str]
+) -> bool:
+    """True when ``node`` is an expression form that yields ``expected``."""
+    if node is None:
+        return False
+    kind, _ = builtin_container_evidence(node, {}, None, shadowed_names)
+    return kind == expected
+
+
+def _binding_preserves_container_type(
+    node: ast.AST, name: str, expected: str, shadowed_names: Set[str]
+) -> bool:
+    """True when this binding cannot replace ``name`` with an unknown type."""
+    if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) and node.targets[0].id == name:
+        return _expression_proves_container_type(node.value, expected, shadowed_names)
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
+        if node.value is None:
+            return True
+        return _expression_proves_container_type(node.value, expected, shadowed_names)
+    return False
+
+
+def _annotation_survives_bindings(
+    scope: Optional[ast.AST], name: str, declared: str, shadowed_names: Set[str]
+) -> bool:
+    """Keep annotation evidence only while every binding preserves that type.
+
+    A parameter annotation is withdrawn by any later assignment, loop/branch
+    rebinding, or other replacement with an unknown or different value. An
+    annotated local is withdrawn when its initializer or a later binding is
+    not proven to be the same built-in container.
+    """
+    if scope is None or declared not in COPYABLE_BUILTIN_CONTAINERS:
+        return False
+    body = _annotation_scope_statements(scope)
+    if isinstance(scope, ast.Lambda):
+        return _is_scope_parameter(scope, name)
+    for node in iter_binding_nodes(body):
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+            return False
+        bound = bound_names(node)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound = [node.name]
+        if name not in bound:
+            continue
+        if not _binding_preserves_container_type(node, name, declared, shadowed_names):
+            return False
+    return True
+
+
+def _bindings_prove_container_type(
+    scope: Optional[ast.AST], name: str, expected: str, shadowed_names: Set[str]
+) -> bool:
+    """True when every binding of ``name`` is a proven ``expected`` container."""
+    if scope is None or expected not in COPYABLE_BUILTIN_CONTAINERS:
+        return False
+    if _is_scope_parameter(scope, name):
+        return False
+    proven = False
+    for node in iter_binding_nodes(_annotation_scope_statements(scope)):
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+            return False
+        bound = bound_names(node)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound = [node.name]
+        if name not in bound:
+            continue
+        if not _binding_preserves_container_type(node, name, expected, shadowed_names):
+            return False
+        proven = True
+    return proven
+
+
+def _annotated_container_type(
+    scope: Optional[ast.AST], name: str, shadowed_names: Set[str]
+) -> Optional[str]:
+    """Built-in container type declared for ``name``, if it still holds."""
+    declared = _declared_container_annotation(scope, name, shadowed_names)
+    if declared not in COPYABLE_BUILTIN_CONTAINERS:
+        return None
+    if not _annotation_survives_bindings(scope, name, declared, shadowed_names):
+        return None
+    return declared
 
 
 def _fixed_size_literal(node: Optional[ast.AST]) -> bool:
@@ -1195,8 +1296,17 @@ def builtin_container_evidence(
         declared = _annotated_container_type(scope, receiver.id, shadowed_names)
         if declared in COPYABLE_BUILTIN_CONTAINERS:
             return declared, False
+        withdrawn = _declared_container_annotation(scope, receiver.id, shadowed_names)
         inferred = env.get(receiver.id, "unknown")
         if inferred in COPYABLE_BUILTIN_CONTAINERS:
+            # AnnAssign currently seeds the environment from the annotation
+            # even when the initializer is unknown. After a withdrawn
+            # annotation, trust the environment only when the bindings
+            # themselves prove the container type.
+            if withdrawn in COPYABLE_BUILTIN_CONTAINERS and not _bindings_prove_container_type(
+                scope, receiver.id, inferred, shadowed_names
+            ):
+                return None, False
             fixed = False
             if scope is not None:
                 bindings = [

@@ -262,3 +262,67 @@ def test_variable_names_are_not_type_evidence():
     """)
     assert res.analysis_status == "PARTIAL"
     assert "Container copy inside loop (O(n²))" not in res.detected_patterns
+
+
+# --------------------------------------------------------------------------
+# Annotation evidence is withdrawn when a later binding can replace the name.
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("source", [
+    """
+    def process(items: list, other, n):
+        items = other
+        for _ in range(n):
+            items.copy()
+    """,
+    """
+    def process(items: list, other, n):
+        for _ in range(n):
+            items = other
+            items.copy()
+    """,
+    """
+    def process(items: list, other, n, flag):
+        if flag:
+            items = other
+        for _ in range(n):
+            items.copy()
+    """,
+    """
+    def process(other, n):
+        items: list = []
+        items = other
+        for _ in range(n):
+            items.copy()
+    """,
+    """
+    def process(other, n):
+        items: list = other
+        for _ in range(n):
+            items.copy()
+    """,
+])
+def test_reassigned_annotated_receiver_is_not_a_proven_copy(source):
+    res = _analyze(source)
+    fn = _function(res, "process")
+    assert fn["time_complexity"] != "O(n²)"
+    assert "O(n²)" not in str(fn.get("known_time_complexity"))
+    assert fn["analysis_status"] == "PARTIAL"
+    assert "Container copy inside loop (O(n²))" not in res.detected_patterns
+    report = _ops(source)
+    assert report.has_copy_in_loop is False
+    assert any(op["name"] == "copy" and op["cost"] == "unknown" for op in report.operations)
+
+
+def test_annotated_parameter_reassigned_to_list_literal_stays_proven():
+    source = """
+        def process(items: list, n):
+            items = [1, 2, 3]
+            for _ in range(n):
+                items.copy()
+    """
+    res = _analyze(source)
+    fn = _function(res, "process")
+    assert fn["analysis_status"] == "COMPLETE"
+    assert fn["time_complexity"] in ("O(n)", "O(n²)")
+    assert _ops(source).has_copy_in_loop is True

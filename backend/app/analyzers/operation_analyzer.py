@@ -1232,6 +1232,36 @@ class OperationAnalyzer:
 
         return shadowed_names
 
+    def analyze_arithmetic(
+        self,
+        tree: ast.AST,
+        scope_name: str = "<scope>",
+        user_function_names: Optional[Set[str]] = None,
+        module_tree: Optional[ast.Module] = None,
+        shadowed_names: Optional[Set[str]] = None,
+    ):
+        """Run the optional static integer bit-complexity model on one scope.
+
+        Delegates to ``arithmetic_model.analyze_integer_arithmetic``. The
+        default unit-cost path does not call this method; the cost composer
+        invokes it only when the caller selects the ``bit_complexity`` model.
+        Built-in identity is established from module, lexical, and local
+        bindings before the model is invoked.
+        """
+        from app.analyzers.arithmetic_model import analyze_integer_arithmetic
+
+        if shadowed_names is None:
+            body, _ = _scope_body(tree)
+            shadowed_names = self.get_shadowed_names(
+                body, tree=tree, module_tree=module_tree
+            )
+        return analyze_integer_arithmetic(
+            tree,
+            scope_name=scope_name,
+            user_function_names=user_function_names,
+            shadowed_names=shadowed_names,
+        )
+
     def analyze(self, tree: ast.AST, eager_annotations: Optional[bool] = None, module_tree: Optional[ast.Module] = None, container_calls: Optional[Dict[int, str]] = None) -> OperationReport:
         """Report for one lexical execution scope.
 

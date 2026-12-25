@@ -92,6 +92,32 @@ class ComplexityClass:
         return cls("unknown", custom_str=custom, is_tight=False)
 
     @classmethod
+    def bit_complexity_bound(
+        cls, expression: str, variables: Tuple[str, ...] = ("a",)
+    ) -> "ComplexityClass":
+        """Represent an asymptotic upper bound over integer bit-length variables.
+
+        Bit-length variables are supplied as canonical single-letter names by
+        the arithmetic model (for example ``a`` maps to ``bit_length(x)``).
+        The result is an upper bound (``is_tight=False``) because the
+        schoolbook arithmetic model reports conservative bit-operation costs.
+        """
+        clean = expression.strip()
+        if clean in ("", "1"):
+            return cls.constant()
+        clean_vars = tuple(sorted(set(variables))) or ("a",)
+        if len(clean_vars) == 1 and re.fullmatch(
+            rf"{re.escape(clean_vars[0])}(?:\^\d+|²|³)?", clean
+        ):
+            var = clean_vars[0]
+            if clean.endswith("²") or clean.endswith("^2"):
+                return cls("polynomial", poly_degree=2.0, variables=(var,), is_tight=False)
+            if clean.endswith("³") or clean.endswith("^3"):
+                return cls("polynomial", poly_degree=3.0, variables=(var,), is_tight=False)
+            return cls("linear", poly_degree=1.0, variables=(var,), is_tight=False)
+        return cls("custom", custom_str=clean, variables=clean_vars, is_tight=False)
+
+    @classmethod
     def from_big_o(cls, notation: str, is_tight: Optional[bool] = None) -> "ComplexityClass":
         clean = notation.strip()
         is_explicit_theta = clean.startswith("Θ(") or clean.startswith("Theta(")

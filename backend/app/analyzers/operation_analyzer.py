@@ -7,7 +7,10 @@ from app.analyzers.function_index import (
     IMMEDIATE_KEY_CALLBACK_FUNCTIONS,
     IMMEDIATE_KEY_CALLBACK_METHODS,
     annotations_evaluated_eagerly,
+    bound_names,
+    iter_binding_nodes,
     iter_execution_nodes,
+    iter_scope_nodes,
 )
 
 Walker = Callable[..., Iterator[ast.AST]]
@@ -1086,6 +1089,320 @@ def _collect_shadowed_names(scope_node: Optional[ast.AST], statements: List[ast.
     return shadowed
 
 
+COPYABLE_BUILTIN_CONTAINERS = ("list", "dict", "set")
+
+
+def _annotation_root_name(ann: Optional[ast.AST]) -> Optional[str]:
+    root: Optional[ast.AST] = ann
+    while isinstance(root, ast.Subscript):
+        root = root.value
+    if isinstance(root, ast.Attribute):
+        root = root.value
+    return root.id if isinstance(root, ast.Name) else None
+
+
+def _annotation_scope_statements(scope: Optional[ast.AST]) -> List[ast.stmt]:
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
+        return list(scope.body)
+    return []
+
+
+def _is_scope_parameter(scope: Optional[ast.AST], name: str) -> bool:
+    if not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        return False
+    args = scope.args
+    return any(
+        arg is not None and arg.arg == name
+        for arg in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs) + [args.vararg, args.kwarg]
+    )
+
+
+def _declared_container_annotation(
+    scope: Optional[ast.AST], name: str, shadowed_names: Set[str]
+) -> Optional[str]:
+    """Built-in container type declared for parameter/local ``name``, if any.
+
+    This is the raw annotation only. Callers that need live receiver evidence
+    must still check whether a later binding replaced the annotated value.
+    """
+    annotations: List[ast.AST] = []
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        args = scope.args
+        for arg in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs):
+            if arg.arg == name and arg.annotation is not None:
+                annotations.append(arg.annotation)
+    body = _annotation_scope_statements(scope)
+    for node in iter_binding_nodes(body):
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
+            annotations.append(node.annotation)
+    if not annotations:
+        return None
+    types = set()
+    for ann in annotations:
+        root = _annotation_root_name(ann)
+        if root is not None and root in shadowed_names:
+            return None
+        types.add(LocalTypeInference.infer_annotation_type(ann))
+    if len(types) == 1:
+        only = types.pop()
+        return only if only != "unknown" else None
+    return None
+
+
+def _expression_proves_container_type(
+    node: Optional[ast.AST], expected: str, shadowed_names: Set[str]
+) -> bool:
+    """True when ``node`` is an expression form that yields ``expected``."""
+    if node is None:
+        return False
+    kind, _ = builtin_container_evidence(node, {}, None, shadowed_names)
+    return kind == expected
+
+
+def _binding_preserves_container_type(
+    node: ast.AST, name: str, expected: str, shadowed_names: Set[str]
+) -> bool:
+    """True when this binding cannot replace ``name`` with an unknown type."""
+    if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) and node.targets[0].id == name:
+        return _expression_proves_container_type(node.value, expected, shadowed_names)
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
+        if node.value is None:
+            return True
+        return _expression_proves_container_type(node.value, expected, shadowed_names)
+    return False
+
+
+def _annotation_survives_bindings(
+    scope: Optional[ast.AST], name: str, declared: str, shadowed_names: Set[str]
+) -> bool:
+    """Keep annotation evidence only while every binding preserves that type.
+
+    A parameter annotation is withdrawn by any later assignment, loop/branch
+    rebinding, or other replacement with an unknown or different value. An
+    annotated local is withdrawn when its initializer or a later binding is
+    not proven to be the same built-in container.
+    """
+    if scope is None or declared not in COPYABLE_BUILTIN_CONTAINERS:
+        return False
+    body = _annotation_scope_statements(scope)
+    if isinstance(scope, ast.Lambda):
+        return _is_scope_parameter(scope, name)
+    for node in iter_binding_nodes(body):
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+            return False
+        bound = bound_names(node)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound = [node.name]
+        if name not in bound:
+            continue
+        if not _binding_preserves_container_type(node, name, declared, shadowed_names):
+            return False
+    return True
+
+
+def _bindings_prove_container_type(
+    scope: Optional[ast.AST], name: str, expected: str, shadowed_names: Set[str]
+) -> bool:
+    """True when every binding of ``name`` is a proven ``expected`` container."""
+    if scope is None or expected not in COPYABLE_BUILTIN_CONTAINERS:
+        return False
+    if _is_scope_parameter(scope, name):
+        return False
+    proven = False
+    for node in iter_binding_nodes(_annotation_scope_statements(scope)):
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+            return False
+        bound = bound_names(node)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound = [node.name]
+        if name not in bound:
+            continue
+        if not _binding_preserves_container_type(node, name, expected, shadowed_names):
+            return False
+        proven = True
+    return proven
+
+
+def _annotated_container_type(
+    scope: Optional[ast.AST], name: str, shadowed_names: Set[str]
+) -> Optional[str]:
+    """Built-in container type declared for ``name``, if it still holds."""
+    declared = _declared_container_annotation(scope, name, shadowed_names)
+    if declared not in COPYABLE_BUILTIN_CONTAINERS:
+        return None
+    if not _annotation_survives_bindings(scope, name, declared, shadowed_names):
+        return None
+    return declared
+
+
+def _fixed_size_literal(node: Optional[ast.AST]) -> bool:
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return not any(isinstance(e, ast.Starred) for e in node.elts)
+    if isinstance(node, ast.Dict):
+        return not any(k is None for k in node.keys)
+    return False
+
+
+# Methods that cannot increase a built-in container's size. Growth or any
+# other untracked use leaves a local's size unproven, matching CostComposer.
+_NON_GROWING_CONTAINER_METHODS = frozenset({
+    "clear", "pop", "popitem", "remove", "discard", "get", "copy",
+    "index", "count", "keys", "values", "items", "sort", "reverse",
+})
+
+
+def _binds_name_without_name_node(node: ast.AST, name: str) -> bool:
+    if isinstance(node, (getattr(ast, "MatchAs", ()), getattr(ast, "MatchStar", ()))):
+        return getattr(node, "name", None) == name
+    if isinstance(node, getattr(ast, "MatchMapping", ())):
+        return getattr(node, "rest", None) == name
+    if isinstance(node, ast.ExceptHandler):
+        return node.name == name
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        return any((alias.asname or alias.name.split(".")[0]) == name for alias in node.names)
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return node.name == name
+    return False
+
+
+def _name_is_fixed_size_local(scope: Optional[ast.AST], name: str) -> bool:
+    """True when ``name`` is a local bound only to fixed-size container literals.
+
+    Annotated and unannotated locals share the same safety rules: every
+    binding must be a plain or annotated assignment of a fixed-size list,
+    dict or set literal, and every other use must be ``len(name)`` or a
+    non-growing method such as ``copy()``. Parameters, later reassignment to
+    an unknown or non-fixed value, growth/mutation, aliasing, and other
+    binding forms leave the size unproven.
+    """
+    if scope is None or not name or _is_scope_parameter(scope, name):
+        return False
+
+    accepted: Set[int] = set()
+    bound = False
+    scope_nodes = list(iter_scope_nodes(_annotation_scope_statements(scope)))
+    for node in scope_nodes:
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+            return False
+        if _binds_name_without_name_node(node, name):
+            return False
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+            if len(node.targets) != 1 or not _fixed_size_literal(node.value):
+                return False
+            accepted.add(id(node.targets[0]))
+            bound = True
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
+            if node.value is None or not _fixed_size_literal(node.value):
+                return False
+            accepted.add(id(node.target))
+            bound = True
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == name
+            and node.func.attr in _NON_GROWING_CONTAINER_METHODS
+        ):
+            accepted.add(id(node.func.value))
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "len"
+            and len(node.args) == 1
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == name
+        ):
+            accepted.add(id(node.args[0]))
+
+    if not bound:
+        return False
+    return all(
+        id(node) in accepted
+        for node in scope_nodes
+        if isinstance(node, ast.Name) and node.id == name
+    )
+
+
+def builtin_container_evidence(
+    receiver: Optional[ast.AST],
+    env: Dict[str, str],
+    scope: Optional[ast.AST],
+    shadowed_names: Set[str],
+) -> Tuple[Optional[str], bool]:
+    """Evidence that ``receiver`` is a built-in list/dict/set.
+
+    Returns ``(type_name, fixed_size)``. ``type_name`` is ``None`` when the
+    analysed source does not establish a built-in container type; identifier
+    spelling is never used as evidence. Evidence comes from the expression
+    form (displays, comprehensions, ``[x] * n``), unrebound constructor calls
+    (``list()``, ``dict()``, ``set()``, ``sorted()``), local assignments and
+    aliases recorded in ``env``, and ``list``/``dict``/``set`` annotations.
+    """
+    if receiver is None:
+        return None, False
+    if isinstance(receiver, (ast.List, ast.ListComp)):
+        return "list", _fixed_size_literal(receiver)
+    if isinstance(receiver, (ast.Dict, ast.DictComp)):
+        return "dict", _fixed_size_literal(receiver)
+    if isinstance(receiver, (ast.Set, ast.SetComp)):
+        return "set", _fixed_size_literal(receiver)
+    if isinstance(receiver, ast.BinOp):
+        if isinstance(receiver.op, ast.Mult):
+            for a, b in ((receiver.left, receiver.right), (receiver.right, receiver.left)):
+                if isinstance(a, (ast.List, ast.ListComp)):
+                    fixed = _fixed_size_literal(a) and isinstance(b, ast.Constant) and isinstance(b.value, int)
+                    return "list", bool(fixed)
+        if isinstance(receiver.op, ast.Add) and isinstance(receiver.left, (ast.List, ast.ListComp)):
+            return "list", False
+        return None, False
+    if isinstance(receiver, ast.Call):
+        if isinstance(receiver.func, ast.Name):
+            fname = receiver.func.id
+            if fname in shadowed_names:
+                return None, False
+            if fname in ("list", "dict", "set"):
+                return fname, _classify_materializing_call_size(receiver, shadowed_names) == "constant"
+            if fname == "sorted":
+                return "list", False
+            return None, False
+        if (
+            isinstance(receiver.func, ast.Attribute)
+            and receiver.func.attr == "copy"
+            and not receiver.args
+            and not receiver.keywords
+        ):
+            return builtin_container_evidence(receiver.func.value, env, scope, shadowed_names)
+        return None, False
+    if isinstance(receiver, ast.Name):
+        declared = _annotated_container_type(scope, receiver.id, shadowed_names)
+        if declared in COPYABLE_BUILTIN_CONTAINERS:
+            return declared, _name_is_fixed_size_local(scope, receiver.id)
+        withdrawn = _declared_container_annotation(scope, receiver.id, shadowed_names)
+        inferred = env.get(receiver.id, "unknown")
+        if inferred in COPYABLE_BUILTIN_CONTAINERS:
+            # AnnAssign currently seeds the environment from the annotation
+            # even when the initializer is unknown. After a withdrawn
+            # annotation, trust the environment only when the bindings
+            # themselves prove the container type.
+            if withdrawn in COPYABLE_BUILTIN_CONTAINERS and not _bindings_prove_container_type(
+                scope, receiver.id, inferred, shadowed_names
+            ):
+                return None, False
+            return inferred, _name_is_fixed_size_local(scope, receiver.id)
+        return None, False
+    return None, False
+
+
+def proven_list_evidence(
+    receiver: Optional[ast.AST],
+    env: Dict[str, str],
+    scope: Optional[ast.AST],
+    shadowed_names: Set[str],
+) -> bool:
+    kind, _ = builtin_container_evidence(receiver, env, scope, shadowed_names)
+    return kind == "list"
+
+
 class OperationAnalyzer:
     """Analyzes built-in operations, container allocations, performance pitfalls, and Python cost model."""
 
@@ -1825,21 +2142,84 @@ class OperationAnalyzer:
                             and id(child) not in container_calls):
                         continue
 
-                    if func_name in ("list", "copy"):
-                        report.has_list_copy = True
-                        if in_loop:
-                            report.has_copy_in_loop = True
-                        report.operations.append({
-                            "name": "list_copy",
-                            "cost": "O(n)",
-                            "line": lineno,
-                            "column": column,
-                            "in_loop": in_loop,
-                            "loop_depth": loop_depth,
-                            "basis": "Named list/copy operation detected by the operation scan.",
-                        })
+                    if isinstance(child.func, ast.Name) and func_name == "list" and func_name not in shadowed_names:
+                        # Built-in list(): copying an iterable, unless the
+                        # constructed list is provably constant-sized
+                        # (list(), list([1, 2]), list(range(3))).
+                        size = _classify_materializing_call_size(child, shadowed_names)
+                        if size == "constant":
+                            report.operations.append({
+                                "name": "list_construction",
+                                "cost": "O(1)",
+                                "line": lineno,
+                                "column": column,
+                                "in_loop": in_loop,
+                                "loop_depth": loop_depth,
+                                "basis": "Built-in list() over a provably constant-sized (or empty) input.",
+                            })
+                        else:
+                            report.has_list_copy = True
+                            if in_loop:
+                                report.has_copy_in_loop = True
+                            report.operations.append({
+                                "name": "list_copy",
+                                "cost": "O(n)",
+                                "line": lineno,
+                                "column": column,
+                                "in_loop": in_loop,
+                                "loop_depth": loop_depth,
+                                "basis": "Built-in list() materializes its iterable; input size is not provably constant.",
+                            })
 
-                    elif func_name in ("sorted", "sort"):
+                    elif isinstance(child.func, ast.Attribute) and func_name == "copy":
+                        kind, fixed = builtin_container_evidence(
+                            child.func.value, env_map, tree, shadowed_names
+                        )
+                        if kind is None:
+                            report.operations.append({
+                                "name": "copy",
+                                "cost": "unknown",
+                                "line": lineno,
+                                "column": column,
+                                "in_loop": in_loop,
+                                "loop_depth": loop_depth,
+                                "basis": (
+                                    "'.copy()' receiver is not established as a built-in list, dict or set; "
+                                    "a user-defined copy() may have any cost."
+                                ),
+                            })
+                        elif fixed:
+                            report.operations.append({
+                                "name": "copy",
+                                "cost": "O(1)",
+                                "line": lineno,
+                                "column": column,
+                                "in_loop": in_loop,
+                                "loop_depth": loop_depth,
+                                "basis": f"Built-in {kind}.copy() on a provably fixed-size {kind}.",
+                            })
+                        else:
+                            report.has_list_copy = True
+                            if in_loop:
+                                report.has_copy_in_loop = True
+                            report.operations.append({
+                                "name": "list_copy",
+                                "cost": "O(n)",
+                                "line": lineno,
+                                "column": column,
+                                "in_loop": in_loop,
+                                "loop_depth": loop_depth,
+                                "basis": f"Receiver established as a built-in {kind}; copy() traverses its elements.",
+                            })
+
+                    elif (
+                        (isinstance(child.func, ast.Name) and func_name == "sorted" and func_name not in shadowed_names)
+                        or (
+                            isinstance(child.func, ast.Attribute)
+                            and func_name == "sort"
+                            and proven_list_evidence(child.func.value, env_map, tree, shadowed_names)
+                        )
+                    ):
                         report.has_sorting = True
                         report.operations.append({
                             "name": func_name,
@@ -1848,7 +2228,7 @@ class OperationAnalyzer:
                             "column": column,
                             "in_loop": in_loop,
                             "loop_depth": loop_depth,
-                            "basis": "Named sorting operation detected by the operation scan.",
+                            "basis": "Built-in sorting operation established by callee origin and receiver evidence.",
                         })
                         if in_loop:
                             report.has_repeated_sort_in_loop = True
@@ -1868,11 +2248,6 @@ class OperationAnalyzer:
                                     "Inserting at the beginning shifts all elements (O(n) per call); "
                                     "consider using 'collections.deque' for O(1) appends to the left."
                                 )
-
-                    elif func_name == "copy" and isinstance(child.func, ast.Attribute):
-                        report.has_list_copy = True
-                        if in_loop:
-                            report.has_copy_in_loop = True
 
                     elif func_name in ("min", "max", "sum"):
                         report.operations.append({

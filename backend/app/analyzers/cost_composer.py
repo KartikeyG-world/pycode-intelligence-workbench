@@ -1988,7 +1988,18 @@ class CostComposer:
                     return ComplexityClass.linear(), True, f"list.insert({idx}, ...) shifts elements in O(n) time on '{receiver_name}'"
             return ComplexityClass.linear(), True, f"list.insert() shifts subsequent elements requiring O(n) time on '{receiver_name}'"
 
-        if method_name in ("extend", "extendleft", "copy", "remove", "count", "index", "update", "reverse"):
+        if method_name == "copy":
+            # Issue #177: ContainerReceivers already established a compatible
+            # built-in receiver. A fixed-size literal or local still copies in
+            # O(1); otherwise the built-in copy traverses every element.
+            receiver = call_node.func.value if isinstance(call_node.func, ast.Attribute) else None
+            if _is_fixed_size_literal(receiver) or (
+                isinstance(receiver, ast.Name) and _is_fixed_size_local(scope_node, receiver.id)
+            ):
+                return ComplexityClass.constant(), True, f"Built-in copy() duplicates a fixed-size container in O(1) time on '{receiver_name or 'literal'}'"
+            return ComplexityClass.linear(), True, f"Built-in container copy() traverses elements in O(n) time on '{receiver_name or 'receiver'}'"
+
+        if method_name in ("extend", "extendleft", "remove", "count", "index", "update", "reverse"):
             return ComplexityClass.linear(), True, f"Container method '{method_name}' traverses elements in O(n) time on '{receiver_name}' (assuming standard built-in type)"
 
         if method_name in ("append", "add", "discard", "get", "keys", "values", "items"):

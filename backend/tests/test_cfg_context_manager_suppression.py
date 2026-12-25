@@ -115,11 +115,9 @@ class TestContextlibSuppressDefiniteSuppression:
                 return 1
         """)
 
-        _assert_complete_invariants(cfg, expected_cc=2)
-        assert not any(
-            e.edge_type == "raise" and e.target == cfg.exit_id
-            for e in cfg.edges
-        )
+        # work() is an unknown implicit call candidate and is not proven to be
+        # suppressed by the listed exception types.
+        _assert_partial_invariants(cfg)
         ret_blocks = _blocks_with_snippet(cfg, "return 1")
         assert len(ret_blocks) == 1
         assert not ret_blocks[0].is_unreachable
@@ -212,7 +210,8 @@ class TestContextlibSuppressDefiniteSuppression:
                 return None
         """)
 
-        _assert_complete_invariants(cfg, expected_cc=5)
+        # Comparisons on items and after_with() are implicit candidates.
+        _assert_partial_invariants(cfg)
         for label, edge_type in [
             ("With Cleanup (continue)", "continue"),
             ("With Cleanup (break)", "break"),
@@ -241,11 +240,15 @@ class TestContextlibSuppressNestedAndTryIntegration:
                 return 1
         """)
 
-        # Only after_with() could raise implicitly; wait: explicit raise does not reach handler
+        # The suppressed raise itself does not dispatch to the handler.
+        # after_with() remains an implicit candidate and can still reach it.
         raise_blocks = [b for b in cfg.nodes.values() if b.terminator_type == "raise"]
         assert len(raise_blocks) == 1
         handler = [b for b in cfg.nodes.values() if b.block_type == "except_handler"][0]
-        assert handler.block_id not in _reachable_from(cfg, raise_blocks[0].block_id)
+        assert not any(
+            e.source == raise_blocks[0].block_id and e.target == handler.block_id
+            for e in cfg.edges
+        )
         after_blocks = _blocks_with_snippet(cfg, "after_with()")
         assert len(after_blocks) == 1
         assert after_blocks[0].block_id in _reachable_from(cfg, raise_blocks[0].block_id)
@@ -295,7 +298,10 @@ class TestContextlibSuppressNestedAndTryIntegration:
         type_reach = _reachable_from(cfg, type_raise.block_id)
 
         assert after_blocks[0].block_id in val_reach
-        assert handler.block_id not in val_reach
+        assert not any(
+            e.source == val_raise.block_id and e.target == handler.block_id
+            for e in cfg.edges
+        )
         assert handler.block_id in type_reach
         assert after_blocks[0].block_id not in type_reach
 
@@ -312,14 +318,12 @@ class TestContextlibSuppressNestedAndTryIntegration:
                 after_with()
         """)
 
-        # `try` always adds the implicit-exception limitation, while suppress
-        # avoids the __exit__/__aexit__ limitation and keeps graph/decision parity.
+        # inner_cleanup() and after_with() are implicit call candidates, so
+        # suppress cannot prove it swallows every exceptional path.
         _assert_partial_invariants(cfg)
-        assert "Exception flow does not represent all statement-level implicit exceptions" in cfg.limitations
-        assert not any("__exit__/__aexit__" in lim for lim in cfg.limitations)
-        assert cfg.graph_cyclomatic == 1
+        assert any("__exit__/__aexit__" in lim for lim in cfg.limitations)
+        assert cfg.graph_cyclomatic == 2
         assert cfg.decision_cyclomatic == 1
-        assert cfg.cyclomatic_discrepancy == 0
         fin_blocks = [b for b in _blocks_with_snippet(cfg, "inner_cleanup()") if not b.is_unreachable]
         after_blocks = _blocks_with_snippet(cfg, "after_with()")
         raise_block = _blocks_with_snippet(cfg, "raise ValueError()")[0]
@@ -327,7 +331,6 @@ class TestContextlibSuppressNestedAndTryIntegration:
         assert len(after_blocks) == 1
         assert fin_blocks[0].block_id in _reachable_from(cfg, raise_block.block_id)
         assert after_blocks[0].block_id in _reachable_from(cfg, fin_blocks[0].block_id)
-        assert not any(e.edge_type == "raise" for e in cfg.edges)
 
     def test_outer_custom_cm_inner_suppress_avoids_outer_exception_cleanup(self):
         cfg = _build("""
@@ -341,7 +344,7 @@ class TestContextlibSuppressNestedAndTryIntegration:
                 return 1
         """)
 
-        _assert_complete_invariants(cfg, expected_cc=1)
+        _assert_partial_invariants(cfg)
         assert not any(
             b.label.startswith("With Cleanup (raise") or b.label.startswith("With Cleanup (except")
             for b in cfg.nodes.values()
@@ -380,12 +383,11 @@ class TestContextlibSuppressNestedAndTryIntegration:
                 after_outer()
         """)
 
-        _assert_complete_invariants(cfg, expected_cc=1)
+        _assert_partial_invariants(cfg)
         after_inner = _blocks_with_snippet(cfg, "after_inner()")[0]
         after_outer = _blocks_with_snippet(cfg, "after_outer()")[0]
         assert after_inner.is_unreachable
         assert not after_outer.is_unreachable
-        assert not any(e.edge_type == "raise" for e in cfg.edges)
 
     def test_multi_item_with_suppress_second_and_first(self):
         cfg_second = _build("""
@@ -670,7 +672,8 @@ class TestContextlibSuppressAdditionalEdgeCases:
         """)
 
         assert not any(b.label == "With Cleanup (suppressed)" for b in cfg.nodes.values())
-        assert not any("__exit__/__aexit__" in lim for lim in cfg.limitations)
+        # inner_handle() is an implicit call candidate inside suppress().
+        assert any("__exit__/__aexit__" in lim for lim in cfg.limitations)
         assert _reachable_handlers(cfg) == ["except ValueError"]
         assert not _blocks_with_snippet(cfg, "return 1")[0].is_unreachable
 
@@ -688,11 +691,10 @@ class TestContextlibSuppressAdditionalEdgeCases:
                 return 0
         """)
 
-        _assert_complete_invariants(cfg, expected_cc=3)
+        _assert_partial_invariants(cfg)
         after_blocks = _blocks_with_snippet(cfg, "after_item()")
         assert len(after_blocks) == 1
         assert not after_blocks[0].is_unreachable
-        assert not any(e.edge_type == "raise" for e in cfg.edges)
 
     def test_enclosing_function_verified_import_applies_to_nested_function(self):
         cfg = _build(
@@ -1017,7 +1019,7 @@ class TestContextlibSuppressPrePRReviewRegressions:
                         raise TypeError()
                 return 1
         """)
-        _assert_partial_invariants(suppressed_cfg)
+        _assert_complete_invariants(suppressed_cfg, expected_cc=1)
         assert not any("__exit__/__aexit__" in lim for lim in suppressed_cfg.limitations)
         assert not any(e.edge_type == "raise" for e in suppressed_cfg.edges)
         assert not _blocks_with_snippet(suppressed_cfg, "return 1")[0].is_unreachable
@@ -1034,7 +1036,7 @@ class TestContextlibSuppressPrePRReviewRegressions:
                         raise TypeError()
                 return 1
         """)
-        _assert_partial_invariants(propagated_cfg)
+        _assert_complete_invariants(propagated_cfg, expected_cc=1)
         assert not any("__exit__/__aexit__" in lim for lim in propagated_cfg.limitations)
         assert any(e.edge_type == "raise" and e.target == propagated_cfg.exit_id for e in propagated_cfg.edges)
         assert _blocks_with_snippet(propagated_cfg, "return 1")[0].is_unreachable
@@ -1051,7 +1053,7 @@ class TestContextlibSuppressPrePRReviewRegressions:
                         raise ValueError()
                 return 2
         """)
-        _assert_partial_invariants(override_return_cfg)
+        _assert_complete_invariants(override_return_cfg, expected_cc=1)
         assert not any("__exit__/__aexit__" in lim for lim in override_return_cfg.limitations)
         ret1 = _blocks_with_snippet(override_return_cfg, "return 1")[0]
         ret2 = _blocks_with_snippet(override_return_cfg, "return 2")[0]
@@ -2051,8 +2053,8 @@ class TestAssertSuppressionRouting:
                 return 1
         """)
         _assert_partial_invariants(cfg)
-        assert not any("__exit__/__aexit__" in lim for lim in cfg.limitations)
-        assert not any(e.edge_type == "raise" for e in cfg.edges)
+        # inner_cleanup() is an implicit call candidate inside suppress().
+        assert any("__exit__/__aexit__" in lim for lim in cfg.limitations)
         fin_blocks = [b for b in _blocks_with_snippet(cfg, "inner_cleanup()") if not b.is_unreachable]
         assert len(fin_blocks) >= 1
         assert not _blocks_with_snippet(cfg, "return 1")[0].is_unreachable

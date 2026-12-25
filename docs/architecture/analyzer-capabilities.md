@@ -531,6 +531,32 @@ The analyzer distinguishes between **Confidence in the derived bound** and **Com
    - `class_body`: Class body definitions. The public scope type is canonically `class_body` (matching `PublicScopeType` in `backend/app/schemas/metrics.py` and `backend/app/analyzers/scope_discovery.py`), distinguishing class definition suites from functions, methods, and modules.
 2. **Deterministic Preorder Invariant**: Scopes are indexed strictly by their occurrence in the AST:
    - Downstream metrics engines (CFG, Halstead, Structural) preserve this exact canonical sequence.
+
+### Statement-Level Implicit Exception Sources (table v1.2)
+
+For statements evaluated inside an enclosing `try`, `finally` or `with`, the CFG builder records conservative exceptional edges that start at the basic block evaluating the statement (issue #199). The versioned table in `backend/app/analyzers/implicit_exceptions.py` defines the modeled operations. Built-in exception classes from the table are assigned only when the receiver, operands, and index/slice bounds are proven to use built-in semantics (literal values, displays, or unshadowed built-in constructors). Otherwise the source stays an unknown candidate so custom properties, descriptors, and dunder overrides can still raise types outside the table:
+
+| Operation | Conservative exception classes when built-in semantics are proven |
+|---|---|
+| Subscription `a[i]` (load/store/delete) | `IndexError`, `KeyError`, `TypeError` |
+| Slicing `a[i:j]` | `TypeError` (slice store/delete: candidate) |
+| Attribute access `a.b` (load/store/delete) | `AttributeError` |
+| Arithmetic, unary and ordering comparisons | `TypeError`, `ZeroDivisionError`, `OverflowError`, `ValueError` (shifts: `TypeError`, `ValueError`) |
+| Membership tests `in` / `not in` | candidate (unknown) |
+| Calls (dynamic calls and unproven built-in calls) | candidate (unknown) |
+| `for` iteration and comprehension/generator-expression iterables | `TypeError` |
+| Iterable unpacking | `TypeError`, `ValueError` |
+| `with` / `async with` context entry | candidate (unknown) |
+| `await` | candidate (unknown) |
+
+Operations are omitted only when literal syntax proves they cannot fail (for example `1 + 2`, `[1, 2][0]`, `len([1])`, `for i in range(3)`, or unpacking a same-length display). Built-in names bound anywhere in the module are not trusted. An unproven receiver such as `data.attr`, `left + right`, `data[0]`, or `for item in data` remains a candidate with unknown type.
+
+Generator expressions are iterable but not sized: `len(item for item in data)` is a `TypeError` candidate, and creating a generator expression evaluates only its outermost iterable. When a generator expression is consumed (`for`, `list`, `sum`, `any`, `all`, and similar built-ins), the analyzer inspects the element expression, filters, and nested generator iterables. A generator expression that is only stored, returned, or passed to an unknown call is reported as deferred/unmodeled and keeps an unknown exception candidate so later consumption cannot disappear from the CFG.
+
+Routing reuses explicit-raise dispatch: a handler that catches every possible class stops propagation (labelled `matched`); a handler that catches only some possible classes, an unresolved handler, `except*`, or an unknown-type candidate keeps later handlers and the unhandled path reachable (labelled `candidate`). Edges pass through active `finally` and `with` cleanup contexts inside-out. Context-manager entry edges do not pass through that same `with`'s cleanup, because `__exit__` is not called when `__enter__` fails. Unknown calls and dynamic protocols stay candidates and are never given a fabricated exception type.
+
+Limitations: a `try` whose body has modeled sources reports a versioned "conservative candidates" limitation; a body with unmodeled operations (`import`, `match` patterns, decorator application, async iteration/comprehensions/context managers, deferred generator-expression execution, exception injection at `yield`) keeps the coarse try-entry candidate dispatch and reports which operations were not modeled. Statement bodies that provably cannot raise keep their handlers unreachable. Implicit exceptions raised outside any `try`/`finally`/`with` are not drawn, since they simply leave the scope. Regression tests: `test_cfg_implicit_exceptions.py`.
+
    - UI views (e.g. `ScopeMetricsTable.tsx`) rely on this ordering for predictable user navigation.
 
 ---

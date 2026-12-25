@@ -1274,9 +1274,12 @@ def context_use(filepath):
         cfgs = CFGBuilder.build_all(tree)
         cfg = cfgs["context_use@2"]
 
-        # with does not add decision points (+0)
-        assert cfg.cyclomatic_status == "COMPLETE"
+        # with does not add decision points (+0). The body statement f.read()
+        # and context entry are statement-level implicit exception candidates
+        # routed through the with cleanup, so exception flow is PARTIAL.
+        assert cfg.cyclomatic_status == "PARTIAL"
         assert cfg.cyclomatic_complexity == 1
+        assert any(e.edge_type == "with_cleanup" and "implicit" in (e.label or "") for e in cfg.edges)
 
     def test_embedded_bool_op_in_call_return(self):
         code = """
@@ -2006,9 +2009,9 @@ def validate(flag):
         # Handler returns False to exit
         assert any(e.source == handler_block.block_id and e.target == cfg.exit_id and e.edge_type == "return" for e in cfg.edges)
 
-        assert cfg.cyclomatic_status == "PARTIAL"
+        assert cfg.cyclomatic_status == "COMPLETE"
         assert cfg.decision_points == {"except_handler": 1, "assert": 1}
-        assert cfg.graph_cyclomatic == 3
+        assert cfg.graph_cyclomatic == 2
         assert cfg.decision_cyclomatic == 3
         assert cfg.cyclomatic_discrepancy == 0
         assert cfg.unreachable_basic_blocks == 0
@@ -2061,7 +2064,7 @@ def catch_first_matching_only(flag):
             handler_block = next(b for b in cfg.nodes.values() if b.block_type == "except_handler")
             assert any(e.source == raise_block.block_id and e.target == handler_block.block_id and e.edge_type == "except_dispatch" for e in cfg.edges)
             assert not any(e.source == raise_block.block_id and e.target == cfg.exit_id for e in cfg.edges)
-            assert cfg.cyclomatic_status == "PARTIAL"
+            assert cfg.cyclomatic_status == "COMPLETE"
             assert cfg.cyclomatic_discrepancy == 0
 
         first_only = cfgs["catch_first_matching_only@30"]
@@ -2106,7 +2109,7 @@ def maybe_caught_custom_error(flag):
         val_handler = next(b for b in wrong_type.nodes.values() if b.label == "except ValueError")
         assert not any(e.source == rb_wrong.block_id and e.target == val_handler.block_id for e in wrong_type.edges)
         assert any(e.source == rb_wrong.block_id and e.target == wrong_type.exit_id and e.edge_type == "raise" for e in wrong_type.edges)
-        assert wrong_type.cyclomatic_status == "PARTIAL"
+        assert wrong_type.cyclomatic_status == "COMPLETE"
         assert wrong_type.cyclomatic_discrepancy == 0
 
         custom = cfgs["maybe_caught_custom_error@13"]
@@ -2252,7 +2255,8 @@ def with_inside_try_except(cm, flag):
         assert any(e.source == fin_inner_b.block_id and e.target == fin_mid_b.block_id and e.edge_type == "finally_cleanup" for e in nested_fin.edges)
         assert any(e.source == fin_mid_b.block_id and e.target == outer_handler_nf.block_id and e.edge_type == "except_dispatch" for e in nested_fin.edges)
         assert not any(e.source == rb_nf.block_id and e.target == nested_fin.exit_id for e in nested_fin.edges)
-        assert not any(e.source == fin_mid_b.block_id and e.target == nested_fin.exit_id for e in nested_fin.edges)
+        # fin_mid() is an implicit call candidate and may leave the scope.
+        assert any(e.source == fin_mid_b.block_id and e.edge_type == "except_dispatch" for e in nested_fin.edges)
 
         # 4. with context manager inside try/except routes AssertionError through With Cleanup -> handler
         with_cfg = cfgs["with_inside_try_except@31"]
@@ -2314,9 +2318,9 @@ def assert_ifexp_in_try(cond, a, b):
             assert handler.block_id in self._reachable_from(cfg, rb.block_id)
             assert join.block_id not in self._reachable_from(cfg, rb.block_id)
 
-            assert cfg.cyclomatic_status == "PARTIAL"
+            assert cfg.cyclomatic_status == "COMPLETE"
             assert cfg.decision_points == dp
-            assert cfg.graph_cyclomatic == 4
+            assert cfg.graph_cyclomatic == 3
             assert cfg.decision_cyclomatic == 4
             assert cfg.cyclomatic_discrepancy == 0
             assert cfg.unreachable_basic_blocks == 0

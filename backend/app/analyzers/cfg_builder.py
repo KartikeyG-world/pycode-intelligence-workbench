@@ -1,9 +1,14 @@
 import ast
+import builtins
 import copy
 from collections import deque
 from typing import Dict, Any, List, Optional, Set, Tuple, Literal
 
 from app.analyzers.exception_types import ExceptionComposition, ExceptionTypes
+from app.analyzers.implicit_exceptions import (
+    IMPLICIT_EXCEPTION_TABLE_VERSION,
+    ImplicitExceptionAnalyzer,
+)
 from app.analyzers.generator_delegation import DelegationResolver, UNKNOWN
 
 _ASSERTION_ANCESTORS = tuple(
@@ -339,6 +344,11 @@ class CFGBuilder:
         self.function_index = None
         self.scope_node = None
         self.delegation_resolver: Optional[DelegationResolver] = None
+        self.implicit_analyzer: Optional[ImplicitExceptionAnalyzer] = None
+        # One frame per enclosing try statement while its body is built.
+        self.implicit_try_frames: List[Dict[str, Any]] = []
+        self.modeled_implicit_sources: Set[str] = set()
+        self.unmodeled_implicit_ops: Set[str] = set()
 
     def _collect_scope_names(self, body: List[ast.stmt]) -> Set[str]:
         names: Set[str] = set()
@@ -660,6 +670,8 @@ class CFGBuilder:
                 curr.add_statement(stmt)
                 continue
 
+            owner_before = curr
+
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 # Declarations count as atomic statements in enclosing scope; bodies are not traversed here
                 curr.add_statement(stmt)
@@ -777,6 +789,8 @@ class CFGBuilder:
             else:
                 self._inspect_statement_expressions(stmt)
                 curr.add_statement(stmt)
+
+            self._attach_statement_implicit_sources(stmt, owner_before)
 
         return curr
 
@@ -1424,6 +1438,186 @@ class CFGBuilder:
                     return continuation
         self._route_abrupt_transfer(header, "raise", self.exit_id, "delegate exception (unhandled candidate)")
         return continuation
+
+    # -- statement-level implicit exceptions -------------------------------
+    @staticmethod
+    def _contains_nested_try(stmt: ast.stmt) -> bool:
+        try_types = (ast.Try, getattr(ast, "TryStar", ast.Try))
+        return any(isinstance(node, try_types) for node in ast.walk(stmt))
+
+    def _attach_statement_implicit_sources(self, stmt: ast.stmt, before: BasicBlock) -> None:
+        """Emit conservative exceptional edges from the block that evaluates stmt."""
+        if self.implicit_analyzer is None:
+            return
+        if isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+            return
+        sources, uncovered = self.implicit_analyzer.statement_sources(stmt)
+        if isinstance(stmt, (ast.With, ast.AsyncWith)):
+            suppress_items = [
+                self._resolve_with_item_suppression(item, isinstance(stmt, ast.AsyncWith))
+                for item in stmt.items
+            ]
+            if suppress_items and all(is_sup and clean_args for is_sup, _, _, clean_args in suppress_items):
+                # Verified contextlib.suppress(...) entry does not raise, and the
+                # constructor call is a trusted stdlib helper rather than a
+                # dynamic protocol.
+                sources = [
+                    source for source in sources
+                    if source.kind not in ("context_entry", "call", "builtin_call")
+                ]
+        if isinstance(stmt, ast.Raise) and stmt.exc is not None and self._raised_type(stmt) is not None:
+            # A statically resolved explicit raise already dispatches the
+            # constructed exception; constructing it from literal arguments
+            # is not an additional implicit source.
+            sources = [source for source in sources if source.kind not in ("call", "builtin_call")]
+        elif isinstance(stmt, ast.Raise):
+            # An unresolved explicit raise already dispatches conservatively to
+            # every active handler and the unhandled path.
+            sources = []
+        if uncovered:
+            self.unmodeled_implicit_ops.update(uncovered)
+            if not isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for frame in self.implicit_try_frames:
+                    frame["unmodeled"].update(uncovered)
+        if not sources:
+            if not uncovered and not self._contains_nested_try(stmt):
+                for frame in self.implicit_try_frames:
+                    frame.setdefault("safe_statements", 0)
+                    frame["safe_statements"] += 1
+                    frame["analyzed_safe"] = frame.get("unsafe_statements", 0) == 0
+            return
+
+        for frame in self.implicit_try_frames:
+            frame["unsafe_statements"] = frame.get("unsafe_statements", 0) + 1
+            frame["analyzed_safe"] = False
+
+        if not (self.try_stack or self.cleanup_stack):
+            # Without an enclosing try/finally/with, implicit exceptions simply
+            # leave the scope; the graph keeps its existing normal-flow shape.
+            return
+        owner = self._implicit_owner_block(stmt, before)
+        if owner is None or owner.is_unreachable:
+            return
+
+        for frame in self.implicit_try_frames:
+            frame["modeled"] = True
+
+        unknown = any(source.exceptions is None for source in sources)
+        ancestors: Optional[Set[type]] = None
+        if not unknown:
+            ancestors = set()
+            for source in sources:
+                ancestors |= {getattr(builtins, name) for name in source.exceptions or ()}
+        kinds = sorted({source.kind for source in sources})
+        self.modeled_implicit_sources.update(kinds)
+        names = sorted({name for source in sources if source.exceptions for name in source.exceptions})
+        detail = "candidate" if unknown else "possible " + "/".join(names)
+        label = f"implicit {'/'.join(kinds)} ({detail})"
+        self._mark_implicit_cleanup_contexts(ancestors, unknown)
+        self._route_implicit_exception(owner, ancestors, unknown, label)
+
+    def _implicit_owner_block(self, stmt: ast.stmt, before: BasicBlock) -> Optional[BasicBlock]:
+        if isinstance(stmt, ast.If):
+            expr = getattr(stmt, "_condition_expr", stmt.test)
+        elif isinstance(stmt, ast.While):
+            expr = stmt.test
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            expr = stmt.iter
+        elif isinstance(stmt, ast.Assert):
+            return next(
+                (b for b in self.cfg.nodes.values()
+                 if b.block_type == "branch_header" and any(s is stmt for s in b.statements)),
+                before,
+            )
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            return next(
+                (b for b in self.cfg.nodes.values() if any(s is stmt for s in b.statements)),
+                before,
+            )
+        elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+            expr = stmt.subject
+        else:
+            return before if any(s is stmt for s in before.statements) else self._find_statement_block(stmt, before)
+
+        for block in self.cfg.nodes.values():
+            for stored in block.statements:
+                if stored is expr or getattr(stored, "_original_expr", None) is expr:
+                    return block
+                if isinstance(stored, ast.stmt) and any(n is expr for n in ast.walk(stored)):
+                    return block
+        return before
+
+    def _find_statement_block(self, stmt: ast.stmt, before: BasicBlock) -> BasicBlock:
+        for block in self.cfg.nodes.values():
+            if any(s is stmt for s in block.statements):
+                return block
+        return before
+
+    def _mark_implicit_cleanup_contexts(self, ancestors: Optional[Set[type]], unknown: bool) -> None:
+        """Record that an implicit exception reached active with-cleanup contexts."""
+        ancestor_tuple = tuple(ancestors) if ancestors is not None else None
+        for cleanup_ctx in self.cleanup_stack:
+            if cleanup_ctx.edge_type != "with_cleanup":
+                continue
+            if not cleanup_ctx.is_known_suppress:
+                cleanup_ctx.saw_arbitrary_exception = True
+                continue
+            match = None if unknown else self._match_suppressed_types(ancestor_tuple, cleanup_ctx)
+            if match is True:
+                continue
+            cleanup_ctx.saw_arbitrary_exception = True
+            if match is None:
+                cleanup_ctx.saw_uncertain_suppression = True
+
+    def _route_implicit_exception(
+        self,
+        owner: BasicBlock,
+        ancestors: Optional[Set[type]],
+        unknown: bool,
+        label: str,
+    ) -> None:
+        emitted: Set[Tuple[str, str]] = set()
+        for depth in range(len(self.try_stack), 0, -1):
+            context = self.try_stack[depth - 1]
+            for handler, target in context.handlers:
+                if context.is_star or unknown:
+                    match = None
+                else:
+                    match = self._implicit_handler_match(handler, ancestors)
+                if match is False:
+                    continue
+                key = (owner.block_id, target)
+                if key not in emitted:
+                    emitted.add(key)
+                    self._route_abrupt_transfer(
+                        owner, "except_dispatch", target,
+                        f"{label} -> except" + (" (candidate)" if match is None else " (matched)"),
+                        target_try_depth=depth,
+                    )
+                if match is True:
+                    return
+        key = (owner.block_id, self.exit_id)
+        if key not in emitted:
+            self._route_abrupt_transfer(owner, "raise", self.exit_id, f"{label} -> unhandled")
+
+    def _implicit_handler_match(self, handler, ancestors: Optional[Set[type]]) -> Optional[bool]:
+        """True if the handler catches every possible class, False if none, else None."""
+        if handler.type is None:
+            return True
+        if ancestors is None or self.exception_types is None:
+            return None
+        expressions = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+        caught: List[type] = []
+        for expression in expressions:
+            resolved = self.exception_types.resolve(expression, self.exception_scope, handler.lineno)
+            if resolved is None:
+                return None
+            caught.append(resolved[0][0])
+        if all(any(issubclass(possible, c) for c in caught) for possible in ancestors):
+            return True
+        if not any(any(issubclass(possible, c) for c in caught) for possible in ancestors):
+            return False
+        return None
 
     def _handle_return(self, stmt: ast.Return, curr: BasicBlock) -> BasicBlock:
         self._inspect_statement_expressions(stmt)
@@ -2479,10 +2673,63 @@ class CFGBuilder:
 
         return body_final
 
-    def _handle_try(self, stmt: ast.stmt, curr: BasicBlock) -> BasicBlock:
-        self._add_limitation("Exception flow does not represent all statement-level implicit exceptions")
-        is_star = not isinstance(stmt, ast.Try)
+    def _emit_except_star_implicit_candidates(
+        self,
+        stmt: ast.stmt,
+        try_start: BasicBlock,
+        handler_blocks: List[BasicBlock],
+        try_context: _TryContext,
+    ) -> None:
+        """Keep except* implicit exceptions as candidate subgroup matches."""
+        self._add_limitation(
+            "Implicit exceptions in exception-group try bodies use candidate subgroup matching"
+        )
+        active_handlers = list(zip(stmt.handlers, handler_blocks))
+        if self.exception_types is not None:
+            first_invalid = next(
+                (
+                    index
+                    for index, (handler, _block) in enumerate(active_handlers)
+                    if (
+                        self.exception_types.resolve_except_star_handler_types(
+                            handler, self.exception_scope
+                        )[0]
+                        and self.exception_types.resolve_except_star_handler_types(
+                            handler, self.exception_scope
+                        )[2]
+                    )
+                ),
+                None,
+            )
+            if first_invalid is not None:
+                active_handlers = active_handlers[:first_invalid]
+                try_context.outcome_uncertain = True
+                self._add_limitation(
+                    "except* handlers cannot catch exception-group classes; invalid handler types raise TypeError"
+                )
+        for _h, h_block in active_handlers:
+            self._add_edge(
+                try_start.block_id,
+                h_block.block_id,
+                edge_type="except_group_match",
+                label="except_group_match (implicit candidate)",
+            )
+        residual_block = self._create_block(
+            block_type="except_group_residual",
+            label="except* residual (implicit candidate)",
+            lineno=stmt.lineno,
+        )
+        self._add_edge(
+            try_start.block_id,
+            residual_block.block_id,
+            edge_type="except_group_residual",
+            label="except_group_residual (implicit candidate)",
+        )
+        try_context.outcome_blocks.append(residual_block.block_id)
+        try_context.outcome_uncertain = True
 
+    def _handle_try(self, stmt: ast.stmt, curr: BasicBlock) -> BasicBlock:
+        is_star = not isinstance(stmt, ast.Try)
         try_start = self._create_block(block_type="basic_block", label="Try Body", lineno=stmt.lineno)
         self._add_edge(curr.block_id, try_start.block_id, edge_type="fallthrough")
 
@@ -2499,14 +2746,11 @@ class CFGBuilder:
         )
 
         handler_blocks: List[BasicBlock] = []
-        implicit_candidate = self._may_raise_implicitly(stmt.body)
         for h in stmt.handlers:
-            prefix = "except" if isinstance(stmt, ast.Try) else "except*"
+            prefix = "except*" if is_star else "except"
             label = f"{prefix} {ast.unparse(h.type)}" if h.type is not None else prefix
             h_block = self._create_block(block_type="except_handler", label=label, lineno=h.lineno)
             handler_blocks.append(h_block)
-            if implicit_candidate and not is_star:
-                self._add_edge(try_start.block_id, h_block.block_id, edge_type="except_dispatch", label="except (implicit candidate)")
 
         try_context = _TryContext(
             [(handler, block.block_id) for handler, block in zip(stmt.handlers, handler_blocks)],
@@ -2526,57 +2770,46 @@ class CFGBuilder:
         if cleanup_ctx is not None:
             self.cleanup_stack.append(cleanup_ctx)
 
-        if is_star and implicit_candidate:
-            self._add_limitation(
-                "Implicit exceptions in exception-group try bodies use candidate subgroup matching"
-            )
-            active_handlers = list(zip(stmt.handlers, handler_blocks))
-            if self.exception_types is not None:
-                first_invalid = next(
-                    (
-                        index
-                        for index, (handler, _block) in enumerate(active_handlers)
-                        if (
-                            self.exception_types.resolve_except_star_handler_types(
-                                handler, self.exception_scope
-                            )[0]
-                            and self.exception_types.resolve_except_star_handler_types(
-                                handler, self.exception_scope
-                            )[2]
-                        )
-                    ),
-                    None,
-                )
-                if first_invalid is not None:
-                    active_handlers = active_handlers[:first_invalid]
-                    try_context.outcome_uncertain = True
-                    self._add_limitation(
-                        "except* handlers cannot catch exception-group classes; invalid handler types raise TypeError"
-                    )
-            for _h, h_block in active_handlers:
-                self._add_edge(
-                    try_start.block_id,
-                    h_block.block_id,
-                    edge_type="except_group_match",
-                    label="except_group_match (implicit candidate)",
-                )
-            residual_block = self._create_block(
-                block_type="except_group_residual",
-                label="except* residual (implicit candidate)",
-                lineno=stmt.lineno,
-            )
-            self._add_edge(
-                try_start.block_id,
-                residual_block.block_id,
-                edge_type="except_group_residual",
-                label="except_group_residual (implicit candidate)",
-            )
-            try_context.outcome_blocks.append(residual_block.block_id)
-            try_context.outcome_uncertain = True
-
+        frame: Dict[str, Any] = {
+            "start": try_start,
+            "handlers": list(zip(stmt.handlers, handler_blocks)),
+            "is_star": is_star,
+            "modeled": False,
+            "coarse": False,
+            "unmodeled": set(),
+            "analyzed_safe": False,
+        }
+        self.implicit_try_frames.append(frame)
         try_final = self._build_statements(stmt.body, current_block=try_start)
+        self.implicit_try_frames.pop()
         # Handler/else suites are protected only by enclosing try blocks and this try's finally.
         self.try_stack.pop()
+
+        needs_implicit_candidates = (
+            frame["modeled"]
+            or frame["unmodeled"]
+            or (not frame["analyzed_safe"] and self._may_raise_implicitly(stmt.body))
+        )
+        if not frame["modeled"] and not frame["analyzed_safe"] and self._may_raise_implicitly(stmt.body):
+            # No whitelisted statement-level source was found in the body, so
+            # keep the coarse try-entry candidate dispatch.
+            frame["coarse"] = True
+            if not is_star:
+                for _, h_block in frame["handlers"]:
+                    self._add_edge(try_start.block_id, h_block.block_id, edge_type="except_dispatch", label="except (implicit candidate)")
+        if is_star and needs_implicit_candidates:
+            self._emit_except_star_implicit_candidates(stmt, try_start, handler_blocks, try_context)
+        if frame["coarse"] or frame["unmodeled"] or is_star:
+            detail = ", ".join(sorted(frame["unmodeled"]))
+            self._add_limitation(
+                "Exception flow does not represent all statement-level implicit exceptions"
+                + (f" (not modeled in a try body: {detail})" if detail else "")
+            )
+        elif frame["modeled"]:
+            self._add_limitation(
+                f"Statement-level implicit exception edges (table v{IMPLICIT_EXCEPTION_TABLE_VERSION}) "
+                "are conservative candidates: an operation may or may not raise at runtime"
+            )
         if stmt.orelse:
             else_start = self._create_block(block_type="basic_block", label="Try Else")
             if try_final and not try_final.is_unreachable and try_final.terminator_type == "fallthrough":
@@ -2808,6 +3041,22 @@ class CFGBuilder:
         index = FunctionIndex.from_ast(tree)
         exception_types = ExceptionTypes(tree)
         delegation_resolver = DelegationResolver(index)
+        bound_names = {
+            node.id for node in ast.walk(tree)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
+        }
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bound_names.add(node.name)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    bound_names.update(
+                        arg.arg for arg in ast.walk(node.args) if isinstance(arg, ast.arg)
+                    )
+            elif isinstance(node, ast.alias):
+                bound_names.add((node.asname or node.name).split(".")[0])
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                bound_names.add(node.name)
+        implicit_analyzer = ImplicitExceptionAnalyzer(bound_names)
 
         # 1. Module-level CFG
         module_lineno = 1
@@ -2820,6 +3069,7 @@ class CFGBuilder:
             end_lineno=module_end_lineno,
         )
         mod_builder.exception_types = exception_types
+        mod_builder.implicit_analyzer = implicit_analyzer
         mod_builder.exception_scope = exception_types.scopes[tree]
         mod_builder.function_index = index
         mod_builder.scope_node = tree
@@ -2844,6 +3094,7 @@ class CFGBuilder:
                 end_lineno=func_info.end_lineno,
             )
             f_builder.exception_types = exception_types
+            f_builder.implicit_analyzer = implicit_analyzer
             f_builder.exception_scope = exception_types.scopes.get(f_node)
             f_builder.function_index = index
             f_builder.scope_node = f_node
@@ -2866,6 +3117,7 @@ class CFGBuilder:
                     end_lineno=getattr(node, "end_lineno", node.lineno),
                 )
                 cb_builder.exception_types = exception_types
+                cb_builder.implicit_analyzer = implicit_analyzer
                 cb_builder.exception_scope = exception_types.scopes.get(node)
                 cb_builder.function_index = index
                 cb_builder.scope_node = node

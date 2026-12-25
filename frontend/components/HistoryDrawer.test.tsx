@@ -1,4 +1,5 @@
 import React from "react";
+import userEvent from "@testing-library/user-event";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { render, screen, fireEvent, cleanup, waitFor, act } from "@testing-library/react";
 import type { HistoryComparisonResponse, HistoryDeleteOutcome, HistoryItem, HistoryTrendsResponse } from "@/types/analysis";
@@ -113,6 +114,74 @@ describe("HistoryDrawer filters and pagination", () => {
     expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
   });
 });
+describe("HistoryDrawer keyboard actions", () => {
+  it.each(["{Enter}", " "])("restores the focused analysis with %s", async (key) => {
+    const user = userEvent.setup();
+    const { onClose, onSelectSubmission } = await renderDrawer();
+    screen.getByRole("button", { name: "Apply filters" }).focus();
+
+    await user.tab();
+    const restore = screen.getByRole("button", { name: 'Restore analysis "Pair Finder"' });
+    expect(document.activeElement).toBe(restore);
+    expect(restore.hasAttribute("aria-pressed")).toBe(false);
+    await user.keyboard(key);
+
+    expect(onSelectSubmission).toHaveBeenCalledExactlyOnceWith(ITEMS[0].submission_id);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(mockedDeleteHistoryItem).not.toHaveBeenCalled();
+  });
+
+  it("exposes compare selection and deselection without restoring the record", async () => {
+    const user = userEvent.setup();
+    const { onClose, onSelectSubmission } = await renderDrawer();
+    screen.getByTitle("Toggle Compare Mode").focus();
+    await user.keyboard("{Enter}");
+    screen.getByRole("button", { name: "Apply filters" }).focus();
+    await user.tab();
+
+    const toggle = screen.getByRole("button", { name: 'Compare analysis "Pair Finder"', pressed: false });
+    expect(document.activeElement).toBe(toggle);
+    await user.keyboard(" ");
+    expect(screen.getByRole("button", { name: 'Compare analysis "Pair Finder"', pressed: true })).toBe(toggle);
+    expect(screen.getByText("BASE")).toBeTruthy();
+    await user.keyboard("{Enter}");
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.queryByText("BASE")).toBeNull();
+    expect(onSelectSubmission).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("keeps delete separate, restores focus on Escape, and deletes only after confirmation", async () => {
+    const user = userEvent.setup();
+    mockedDeleteHistoryItem.mockResolvedValueOnce("deleted");
+    const { onClose, onSelectSubmission } = await renderDrawer();
+    const restore = screen.getByRole("button", { name: 'Restore analysis "Pair Finder"' });
+    const trigger = screen.getByRole("button", { name: 'Delete analysis "Pair Finder"' });
+    restore.focus();
+    await user.tab();
+    expect(document.activeElement).toBe(trigger);
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(restore);
+    await user.tab();
+    await user.keyboard("{Enter}");
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
+    expect((restore as HTMLButtonElement).disabled).toBe(true);
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).toBe(trigger);
+    expect(screen.queryByRole("group")).toBeNull();
+    expect(mockedDeleteHistoryItem).not.toHaveBeenCalled();
+
+    await user.keyboard(" ");
+    await user.tab();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Delete" }));
+    await user.keyboard("{Enter}");
+    expect(mockedDeleteHistoryItem).toHaveBeenCalledExactlyOnceWith(ITEMS[0].submission_id);
+    expect(screen.queryByText("Pair Finder")).toBeNull();
+    expect(onSelectSubmission).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+});
+
 describe("HistoryDrawer delete controls", () => {
   it("renders a keyboard-accessible delete button for every history item", async () => {
     await renderDrawer();

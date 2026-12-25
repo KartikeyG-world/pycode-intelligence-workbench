@@ -49,6 +49,14 @@ from app.schemas.analysis import (
     ARITHMETIC_MODEL_SCHEMA_VERSION,
 )
 
+class _LoopBreak(Exception):
+    """Raised when a ``break`` statement is encountered during abstract traversal."""
+
+
+class _LoopContinue(Exception):
+    """Raised when a ``continue`` statement is encountered during abstract traversal."""
+
+
 _MAX_UNROLLED_ITERATIONS = 16
 _SUPPORTED_BINOPS = (
     ast.Add,
@@ -82,7 +90,7 @@ _BINOP_SYMBOLS = {
 # bit cost. ``range`` is handled by loop unrolling, ``len`` is treated as a
 # proven built-in no-op for integer arithmetic, and ``pow``/``abs`` are
 # modelled explicitly.
-_KNOWN_BUILTIN_CALLS = frozenset({"pow", "abs", "range", "len"})
+_KNOWN_BUILTIN_CALLS = frozenset({"pow", "abs", "range"})
 _BASE_ASSUMPTIONS = [
     "Input-size variables denote integer bit lengths in bits (for example a = bit_length(x)).",
     "Integer operands are assumed to be Python int values; non-int or unknown runtime types are not modelled.",
@@ -221,15 +229,48 @@ def _combine_costs(costs: List[_Cost]) -> _Cost:
     non_constant = [cost for cost in costs if cost.degree > 0]
     if not non_constant:
         return _Cost("1", 0, ())
-    max_degree = max(cost.degree for cost in non_constant)
+    # Preserve terms that are not asymptotically dominated. Dropping a
+    # lower-degree term in an independent variable would produce an invalid
+    # upper bound (for example O(a²) for O(a² + b)).  Lower-degree linear
+    # terms are split so that a variable already covered by a higher-degree
+    # term does not create a redundant summand (O(a² + a + b) -> O(a² + b)).
+    non_constant_sorted = sorted(non_constant, key=lambda item: item.degree, reverse=True)
+    max_degree = non_constant_sorted[0].degree
+    higher_vars: Set[str] = set()
+    for cost in non_constant_sorted:
+        if cost.degree == max_degree:
+            higher_vars.update(cost.variables)
+    covered_vars: Set[str] = set(higher_vars)
     terms: List[str] = []
     variables: Set[str] = set()
-    for cost in non_constant:
+    # Max-degree terms are always kept in full.
+    for cost in non_constant_sorted:
         if cost.degree != max_degree:
             continue
         if cost.expression not in terms:
             terms.append(cost.expression)
         variables.update(cost.variables)
+    # Lower-degree terms: keep only variables not already covered by a
+    # higher-degree term.  Degree-1 (linear) terms can be split by variable;
+    # higher-degree products are kept or dropped as a whole.
+    for cost in non_constant_sorted:
+        if cost.degree == max_degree:
+            continue
+        cost_vars = set(cost.variables)
+        uncovered = cost_vars - covered_vars
+        if not uncovered:
+            continue
+        if cost.degree == 1:
+            term = " + ".join(sorted(uncovered))
+        else:
+            term = cost.expression
+        if term not in terms:
+            terms.append(term)
+        variables.update(uncovered if cost.degree == 1 else cost_vars)
+        covered_vars.update(cost_vars)
+    if not terms:
+        terms = [non_constant_sorted[0].expression]
+        variables.update(non_constant_sorted[0].variables)
     return _Cost(" + ".join(terms), max_degree, tuple(sorted(variables)))
 
 
@@ -272,15 +313,6 @@ def _unparse(node: ast.AST) -> str:
         return type(node).__name__
 
 
-def _annotation_allows_int(annotation: Optional[ast.AST]) -> bool:
-    if annotation is None:
-        return True
-    if isinstance(annotation, ast.Name):
-        return annotation.id in ("int",)
-    if isinstance(annotation, ast.Attribute):
-        return annotation.attr == "int"
-    return False
-
 
 class ArithmeticModelAnalyzer:
     """Scans one module or function scope without executing submitted code."""
@@ -296,6 +328,18 @@ class ArithmeticModelAnalyzer:
         # Supplied by the operation analyzer so built-in origin checks see
         # module-level and enclosing-scope rebindings as well as locals.
         self._initial_shadowed_names: Set[str] = set(shadowed_names or ())
+
+    def _annotation_allows_int(self, annotation: Optional[ast.AST]) -> bool:
+        if annotation is None:
+            return True
+        if isinstance(annotation, ast.Name):
+            if annotation.id != "int":
+                return False
+            # Reject a module- or scope-level rebinding of the built-in int type.
+            return "int" not in self._bound_names
+        # Qualified annotations such as ``builtins.int`` cannot be proven to
+        # resolve to the built-in integer type without import resolution.
+        return False
 
     def analyze_scope(self, tree: ast.AST, scope_name: str = "<scope>") -> ArithmeticScopeResult:
         result = ArithmeticScopeResult(assumptions=list(_BASE_ASSUMPTIONS))
@@ -314,16 +358,25 @@ class ArithmeticModelAnalyzer:
 
         if isinstance(tree, (ast.FunctionDef, ast.AsyncFunctionDef)):
             self._bind_parameters(tree)
-            self._visit_statements(tree.body)
+            try:
+                self._visit_statements(tree.body)
+            except (_LoopBreak, _LoopContinue):
+                pass
         elif isinstance(tree, ast.Module):
-            self._visit_statements(tree.body)
+            try:
+                self._visit_statements(tree.body)
+            except (_LoopBreak, _LoopContinue):
+                pass
         elif isinstance(tree, ast.Lambda):
             self._bind_lambda_parameters(tree.args)
             self._eval_expr(tree.body, unbounded_loop=0)
         else:
             body = getattr(tree, "body", [])
             if isinstance(body, list):
-                self._visit_statements(body)
+                try:
+                    self._visit_statements(body)
+                except (_LoopBreak, _LoopContinue):
+                    pass
 
         result.has_integer_arithmetic = self._has_operations
         if self._has_operations and not result.unresolved and self._resolved_costs:
@@ -360,7 +413,7 @@ class ArithmeticModelAnalyzer:
     def _bind_parameter(self, arg: ast.arg) -> None:
         name = arg.arg
         self._bound_names.add(name)
-        if not _annotation_allows_int(arg.annotation):
+        if not self._annotation_allows_int(arg.annotation):
             self._env[name] = _Value.unknown()
             return
         letter = self._next_letter()
@@ -578,7 +631,11 @@ class ArithmeticModelAnalyzer:
                 self._bound_names.add(bound)
             return
 
-        if isinstance(stmt, (ast.Pass, ast.Break, ast.Continue, ast.Global, ast.Nonlocal)):
+        if isinstance(stmt, ast.Break):
+            raise _LoopBreak
+        if isinstance(stmt, ast.Continue):
+            raise _LoopContinue
+        if isinstance(stmt, (ast.Pass, ast.Global, ast.Nonlocal)):
             return
 
         # Fallback: inspect any expression descendants for arithmetic.
@@ -673,18 +730,35 @@ class ArithmeticModelAnalyzer:
         before = dict(self._env)
         if info is not None and 0 <= info[0] <= _MAX_UNROLLED_ITERATIONS:
             count, loop_var_bits = info
+            broken = False
             for _ in range(count):
                 self._assign_target(
                     stmt.target, _Value("int", _Bound.constant_bits(loop_var_bits))
                 )
-                self._visit_statements(stmt.body)
-            self._visit_statements(stmt.orelse)
+                try:
+                    self._visit_statements(stmt.body)
+                except _LoopBreak:
+                    broken = True
+                    break
+                except _LoopContinue:
+                    continue
+            if not broken:
+                try:
+                    self._visit_statements(stmt.orelse)
+                except (_LoopBreak, _LoopContinue):
+                    pass
             return
         target_names = self._assigned_names([stmt.target]) if isinstance(stmt.target, ast.AST) else set()
         body_names = self._assigned_names(stmt.body)
         self._assign_target(stmt.target, _Value.unknown())
-        self._visit_statements_unbounded(stmt.body)
-        self._visit_statements_unbounded(stmt.orelse)
+        try:
+            self._visit_statements_unbounded(stmt.body)
+        except (_LoopBreak, _LoopContinue):
+            pass
+        try:
+            self._visit_statements_unbounded(stmt.orelse)
+        except (_LoopBreak, _LoopContinue):
+            pass
         self._env = dict(before)
         for name in target_names | body_names | self._assigned_names(stmt.orelse):
             self._env[name] = _Value.unknown()
@@ -696,8 +770,14 @@ class ArithmeticModelAnalyzer:
             return
         before = dict(self._env)
         names = self._assigned_names(stmt.body) | self._assigned_names(stmt.orelse)
-        self._visit_statements_unbounded(stmt.body)
-        self._visit_statements_unbounded(stmt.orelse)
+        try:
+            self._visit_statements_unbounded(stmt.body)
+        except (_LoopBreak, _LoopContinue):
+            pass
+        try:
+            self._visit_statements_unbounded(stmt.orelse)
+        except (_LoopBreak, _LoopContinue):
+            pass
         self._env = dict(before)
         for name in names:
             self._env[name] = _Value.unknown()
@@ -941,19 +1021,8 @@ class ArithmeticModelAnalyzer:
             self._eval_expr(arg, unbounded_loop=unbounded_loop)
         for keyword in node.keywords:
             self._eval_expr(keyword.value, unbounded_loop=unbounded_loop)
-        if builtin_origin and func_name in ("range", "len"):
-            # Established built-ins with no bit-cost contribution of their own.
-            return _Value.unknown()
-        if (
-            func_name is not None
-            and func_name not in self._bound_names
-            and callable(getattr(builtins, func_name, None))
-        ):
-            # A bare name that resolves to a real built-in without being
-            # rebound in the module or any lexical scope. Unmodelled built-ins
-            # (for example exception constructors) do not threaten the local
-            # integer-arithmetic bound; imported, shadowed, and unknown calls
-            # are still marked unresolved below.
+        if builtin_origin and func_name == "range":
+            # Established built-in with no bit-cost contribution of its own.
             return _Value.unknown()
         if func_name is not None and func_name in self._user_function_names:
             # The bit-complexity model analyzes one scope at a time and does

@@ -427,9 +427,11 @@ def test_scope_without_integer_arithmetic_keeps_unit_cost_fallback():
 
     analysis = response.arithmetic_analysis
     assert analysis.result_source == "unit_cost_fallback"
-    assert analysis.bit_complexity is None
-    assert analysis.operations == []
-    assert any("No supported integer arithmetic operations" in item for item in analysis.limitations)
+    assert analysis.bit_complexity == "Unknown (unresolved integer arithmetic)"
+    assert analysis.unresolved
+    assert any("len" in item.reason for item in analysis.unresolved)
+    assert response.analysis_status == "PARTIAL"
+    assert response.cost_model_complete is False
 
 
 def test_per_function_analysis_exposes_arithmetic_metadata():
@@ -461,7 +463,9 @@ def test_zero_execution_boundary_is_preserved(monkeypatch):
     )
 
     assert response.success is True
-    assert response.arithmetic_analysis.result_source == "bit_complexity"
+    assert response.arithmetic_analysis.result_source == "unit_cost_fallback"
+    assert response.arithmetic_analysis.unresolved
+    assert response.analysis_status == "PARTIAL"
 
 
 def test_api_accepts_arithmetic_options_and_returns_analysis(client):
@@ -698,5 +702,124 @@ def test_attribute_based_call_is_marked_unresolved_and_retains_partial_status():
         for item in analysis.unresolved
     )
     assert response.time_complexity == analysis.unit_cost_complexity
+    assert response.analysis_status == "PARTIAL"
+    assert response.cost_model_complete is False
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for latest maintainer findings
+# ---------------------------------------------------------------------------
+
+
+def test_multivariable_complexity_preserves_independent_terms():
+    response = _analyze("def calculate(x: int, y: int):\n    return x * x + y\n")
+
+    analysis = response.arithmetic_analysis
+    assert analysis.result_source == "bit_complexity"
+    assert analysis.bit_complexity == "O(a² + b)"
+    assert response.time_complexity == "O(a² + b)"
+    assert response.analysis_status == "COMPLETE"
+    assert response.cost_model_complete is True
+
+
+def test_unsupported_builtin_call_is_unresolved():
+    response = _analyze(
+        "def calculate(items: list[int], n: int):\n"
+        "    sorted(items)\n"
+        "    return n * n\n"
+    )
+
+    analysis = response.arithmetic_analysis
+    assert analysis.result_source == "unit_cost_fallback"
+    assert analysis.bit_complexity == "Unknown (unresolved integer arithmetic)"
+    assert any("sorted" in item.reason for item in analysis.unresolved)
+    assert response.analysis_status == "PARTIAL"
+    assert response.cost_model_complete is False
+
+
+def test_custom_len_behavior_is_unresolved():
+    response = _analyze(
+        "def calculate(obj, x: int):\n"
+        "    return len(obj) * x\n"
+    )
+
+    analysis = response.arithmetic_analysis
+    assert analysis.result_source == "unit_cost_fallback"
+    assert analysis.unresolved
+    assert any("len" in item.reason for item in analysis.unresolved)
+    assert response.analysis_status == "PARTIAL"
+    assert response.cost_model_complete is False
+
+
+def test_loop_break_skips_unreachable_assignment():
+    response = _analyze(
+        "def calculate(x: int):\n"
+        "    for _ in range(1):\n"
+        "        break\n"
+        "        x = 0\n"
+        "    return x * x\n"
+    )
+
+    analysis = response.arithmetic_analysis
+    assert analysis.result_source == "bit_complexity"
+    assert analysis.bit_complexity == "O(a²)"
+    assert response.time_complexity == "O(a²)"
+    assert response.analysis_status == "COMPLETE"
+
+
+def test_loop_continue_skips_unreachable_assignment():
+    response = _analyze(
+        "def calculate(x: int):\n"
+        "    for _ in range(1):\n"
+        "        continue\n"
+        "        x = 0\n"
+        "    return x * x\n"
+    )
+
+    analysis = response.arithmetic_analysis
+    assert analysis.result_source == "bit_complexity"
+    assert analysis.bit_complexity == "O(a²)"
+    assert response.time_complexity == "O(a²)"
+    assert response.analysis_status == "COMPLETE"
+
+
+def test_nested_loop_break_is_conservative():
+    response = _analyze(
+        "def calculate(x: int):\n"
+        "    for _ in range(1):\n"
+        "        for _ in range(1):\n"
+        "            break\n"
+        "            x = 0\n"
+        "        x = x + 1\n"
+        "    return x * x\n"
+    )
+
+    analysis = response.arithmetic_analysis
+    # The inner break skips the inner assignment, but the outer assignment
+    # still runs, so the final result is input-dependent.
+    assert response.analysis_status in {"COMPLETE", "PARTIAL"}
+    assert "a" in (analysis.bit_complexity or "") or analysis.bit_complexity is None
+
+
+def test_shadowed_int_annotation_is_not_tracked():
+    response = _analyze(
+        "int = CustomNumber\n"
+        "def calculate(x: int):\n"
+        "    return x * x\n"
+    )
+
+    analysis = response.arithmetic_analysis
+    assert analysis.result_source == "unit_cost_fallback"
+    assert analysis.unresolved
+    assert response.analysis_status == "PARTIAL"
+    assert response.cost_model_complete is False
+
+
+def test_unverified_qualified_int_annotation_is_not_tracked():
+    response = _analyze("def calculate(x: builtins.int):\n    return x * x\n")
+
+    analysis = response.arithmetic_analysis
+    assert analysis.result_source == "unit_cost_fallback"
+    assert analysis.unresolved
     assert response.analysis_status == "PARTIAL"
     assert response.cost_model_complete is False

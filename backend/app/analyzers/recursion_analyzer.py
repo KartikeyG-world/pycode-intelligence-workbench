@@ -330,18 +330,44 @@ class RecursionAnalyzer:
             elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
                 subj_calls = self._count_calls_in_expr(stmt.subject, func_name, eager_annotations=eager_annotations)
                 # Failed guards can execute before a later case is selected.
-                guard_prefix = 0
+                # Partition simple literal patterns by possible subject value.
+                # Unknown patterns remain conservatively compatible with every value.
+                def literal_values(pattern):
+                    if isinstance(pattern, ast.MatchSingleton):
+                        return {pattern.value}
+                    if isinstance(pattern, ast.MatchValue) and isinstance(pattern.value, ast.Constant):
+                        value = pattern.value.value
+                        if isinstance(value, (str, bytes, int, float, complex)):
+                            return {value}
+                    if isinstance(pattern, ast.MatchOr):
+                        alternatives = [literal_values(p) for p in pattern.patterns]
+                        if all(values is not None for values in alternatives):
+                            return set().union(*alternatives)
+                    return None
+
+                patterns = [literal_values(case.pattern) for case in stmt.cases]
+                subjects = set().union(*(values for values in patterns if values is not None))
+                subjects.add(object())
                 case_max = 0
-                for case in stmt.cases:
-                    if case.guard is not None:
-                        guard_prefix += self._count_calls_in_expr(
-                            case.guard, func_name, eager_annotations=eager_annotations
+                for subject in subjects:
+                    guard_prefix = 0
+                    for case, values in zip(stmt.cases, patterns):
+                        if values is not None and subject not in values:
+                            continue
+                        if case.guard is not None:
+                            guard_prefix += self._count_calls_in_expr(
+                                case.guard, func_name, eager_annotations=eager_annotations
+                            )
+                        body_calls = self._calculate_worst_case_branches(
+                            case.body, func_name, eager_annotations=eager_annotations
                         )
-                    body_calls = self._calculate_worst_case_branches(
-                        case.body, func_name, eager_annotations=eager_annotations
-                    )
-                    case_max = max(case_max, guard_prefix + body_calls)
-                calls_on_path += subj_calls + max(case_max, guard_prefix)
+                        case_max = max(case_max, guard_prefix + body_calls)
+                        if case.guard is None and (values is not None or (
+                            isinstance(case.pattern, ast.MatchAs) and case.pattern.pattern is None
+                        )):
+                            break
+                    case_max = max(case_max, guard_prefix)
+                calls_on_path += subj_calls + case_max
 
             elif isinstance(stmt, (ast.Assign, ast.AugAssign)):
                 calls_on_path += self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
@@ -387,6 +413,9 @@ class RecursionAnalyzer:
                     self._count_calls_in_expr(expr, func_name, eager_annotations=eager_annotations)
                     for expr in def_exprs
                 )
+
+            if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+                break
 
         return calls_on_path
 

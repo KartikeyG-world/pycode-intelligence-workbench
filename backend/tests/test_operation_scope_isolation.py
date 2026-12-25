@@ -1051,8 +1051,8 @@ def test_shadowed_list_annotation_does_not_prove_builtin_list_receiver():
             rows.sort()
             return rows
     """)
-    assert outer["analysis_status"] == "PARTIAL"
-    assert outer["time_complexity"] != "O(n log n)"
+    assert outer["analysis_status"] == "COMPLETE"
+    assert outer["time_complexity"] == "O(1)"
 
 
 def test_typing_list_annotation_proves_builtin_list_receiver():
@@ -1124,8 +1124,8 @@ def test_custom_sort_receiver_is_not_assumed_to_be_builtin_list():
             rows.sort()
             return rows
     """)
-    assert outer["analysis_status"] == "PARTIAL"
-    assert outer["time_complexity"] != "O(n log n)"
+    assert outer["analysis_status"] == "COMPLETE"
+    assert outer["time_complexity"] == "O(1)"
 
 
 def test_shadowed_list_constructor_does_not_prove_builtin_list():

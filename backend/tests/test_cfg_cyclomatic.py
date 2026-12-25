@@ -323,20 +323,20 @@ def uncaught_assert(flag):
         cfgs = CFGBuilder.build_all(ast.parse(code))
 
         caught = cfgs["caught_assert@2"]
-        assert caught.cyclomatic_status == "PARTIAL"
-        assert caught.is_provisional is True
+        assert caught.cyclomatic_status == "COMPLETE"
+        assert caught.is_provisional is False
         assert caught.decision_points == {"except_handler": 1, "assert": 1}
-        assert caught.graph_cyclomatic == 3
+        assert caught.graph_cyclomatic == 2
         assert caught.decision_cyclomatic == 3
         assert caught.cyclomatic_discrepancy == 0
         assert caught.unreachable_basic_blocks == 0
-        assert "Exception flow does not represent all statement-level implicit exceptions" in caught.limitations
+        assert "Exception flow does not represent all statement-level implicit exceptions" not in caught.limitations
 
         uncaught = cfgs["uncaught_assert@9"]
-        assert uncaught.cyclomatic_status == "PARTIAL"
-        assert uncaught.is_provisional is True
-        assert uncaught.decision_points == {"except_handler": 1, "assert": 1}
-        assert uncaught.graph_cyclomatic == 3
-        assert uncaught.decision_cyclomatic == 3
+        assert uncaught.cyclomatic_status == "COMPLETE"
+        assert uncaught.is_provisional is False
+        assert uncaught.decision_points == {"assert": 1}
+        assert uncaught.graph_cyclomatic == 2
+        assert uncaught.decision_cyclomatic == 2
         assert uncaught.cyclomatic_discrepancy == 0
-        assert uncaught.unreachable_basic_blocks == 0
+        assert uncaught.unreachable_basic_blocks == 1

@@ -50,7 +50,7 @@ def kinds(statement):
 # -- table ------------------------------------------------------------------
 
 def test_table_is_versioned_and_documents_unknown_candidates():
-    assert IMPLICIT_EXCEPTION_TABLE_VERSION == "1.0"
+    assert IMPLICIT_EXCEPTION_TABLE_VERSION == "1.1"
     for kind in ("subscription", "attribute", "iteration", "unpacking", "call", "context_entry"):
         assert kind in IMPLICIT_EXCEPTION_TABLE
     assert IMPLICIT_EXCEPTION_TABLE["call"] is None
@@ -148,14 +148,11 @@ def test_uncaught_implicit_source_keeps_unhandled_path(kind):
     cfg = build(_wrap(statement, other))
     targets = implicit_targets(cfg)
     assert any(edge_type == "raise" and target == "EXIT" for _, edge_type, target, _ in targets)
-    if kind in ("call", "subscription"):
-        # Unknown calls stay candidates for every handler, and KeyError is one
-        # of the possible subscription failures.
-        assert handler_targets(cfg) == [other.rstrip(":")]
-        dispatched = [label for _, _, target, label in targets if target == other.rstrip(":")]
-        assert dispatched and all("candidate" in label for label in dispatched)
-    else:
-        assert handler_targets(cfg) == []
+    # Unproven receivers and protocols stay unknown candidates, so a handler
+    # for a type outside the built-in table remains reachable.
+    assert handler_targets(cfg) == [other.rstrip(":")]
+    dispatched = [label for _, _, target, label in targets if target == other.rstrip(":")]
+    assert dispatched and all("candidate" in label for label in dispatched)
 
 
 def test_dynamic_calls_do_not_claim_exception_types():
@@ -175,7 +172,7 @@ def test_possible_types_are_listed_for_known_operations():
     cfg = build("""
 def subject(data):
     try:
-        value = data[0]
+        value = [1][5]
     except IndexError:
         pass
 """)
@@ -191,8 +188,8 @@ def test_base_handler_catches_every_possible_type():
     cfg = build("""
 def subject(data):
     try:
-        value = data[0]
-        other = data.attr
+        value = [1][5]
+        other = 'abc'.missing
     except Exception:
         pass
 """)
@@ -200,11 +197,27 @@ def subject(data):
     assert not any(e.edge_type == "raise" and "implicit" in (e.label or "") for e in cfg.edges)
 
 
+def test_unproven_receivers_keep_unknown_candidates_even_for_exception():
+    cfg = build("""
+def subject(data):
+    try:
+        value = data[0]
+        other = data.attr
+    except Exception:
+        pass
+""")
+    labels = [e.label for e in implicit_edges(cfg)]
+    assert labels
+    assert all("candidate" in label and "possible" not in label for label in labels)
+    assert handler_targets(cfg) == ["except Exception"]
+    assert any(e.edge_type == "raise" and "implicit" in (e.label or "") for e in cfg.edges)
+
+
 def test_tuple_handler_and_subclass_matching():
     cfg = build("""
 def subject(data):
     try:
-        value = data.attr
+        value = 'abc'.missing
     except (KeyError, AttributeError):
         pass
 """)
@@ -214,11 +227,11 @@ def subject(data):
     cfg = build("""
 def subject(data):
     try:
-        value = 1 / data
+        value = 1 / 0
     except ArithmeticError:
         pass
 """)
-    # Arithmetic may raise TypeError, which ArithmeticError does not catch.
+    # Proven arithmetic may raise TypeError, which ArithmeticError does not catch.
     assert any("unhandled" in e.label for e in implicit_edges(cfg))
     assert handler_targets(cfg) == ["except ArithmeticError"]
 
@@ -310,9 +323,14 @@ def subject(data):
 """)
     inner = [e for e in implicit_edges(cfg) if e.edge_type == "finally_cleanup"]
     assert inner
-    for edge in inner:
-        outgoing = [e for e in cfg.edges if e.source == edge.target]
-        assert any(cfg.nodes[e.target].label == "except AttributeError" for e in outgoing)
+    handler_cleanups = [
+        edge for edge in inner
+        if any(
+            cfg.nodes[e.target].label == "except AttributeError"
+            for e in cfg.edges if e.source == edge.target
+        )
+    ]
+    assert handler_cleanups
     # The inner statement does not jump straight to the outer handler.
     source_ids = {e.source for e in inner}
     assert not any(
@@ -369,7 +387,7 @@ def test_inner_matching_handler_stops_propagation():
 def subject(data):
     try:
         try:
-            value = data.attr
+            value = 'abc'.missing
         except AttributeError:
             pass
     except Exception:
@@ -383,7 +401,7 @@ def test_inner_non_matching_handler_propagates_outward():
 def subject(data):
     try:
         try:
-            value = data.attr
+            value = 'abc'.missing
         except KeyError:
             pass
     except AttributeError:
@@ -429,7 +447,7 @@ def subject(data):
         pass
 """)
     assert cfg.cyclomatic_status == "PARTIAL"
-    assert any(l.startswith("Statement-level implicit exception edges (table v1.0)") for l in cfg.limitations)
+    assert any(l.startswith("Statement-level implicit exception edges (table v1.1)") for l in cfg.limitations)
     assert not any(l.startswith("Exception flow does not represent") for l in cfg.limitations)
 
 
@@ -456,6 +474,58 @@ def subject():
         pass
 """)
     assert implicit_edges(cfg) == []
+
+
+def test_custom_property_keeps_unknown_candidate_for_non_attribute_errors():
+    cfg = build("""
+class Box:
+    @property
+    def attr(self):
+        raise KeyError("missing")
+
+def subject(data):
+    try:
+        value = data.attr
+    except KeyError:
+        handled = True
+""")
+    labels = [e.label for e in implicit_edges(cfg)]
+    assert labels
+    assert all("candidate" in label and "possible AttributeError" not in label for label in labels)
+    assert handler_targets(cfg) == ["except KeyError"]
+    assert any("-> unhandled" in label for label in labels)
+
+
+def test_custom_protocols_keep_unknown_candidates_outside_builtin_table():
+    cases = [
+        ("value = left + right", "except KeyError:"),
+        ("value = data[0]", "except ValueError:"),
+        ("for item in data:\n            pass", "except KeyError:"),
+    ]
+    for statement, clause in cases:
+        cfg = build(_wrap(statement, clause))
+        labels = [e.label for e in implicit_edges(cfg)]
+        assert labels
+        assert all("candidate" in label and "possible" not in label for label in labels)
+        assert handler_targets(cfg) == [clause.rstrip(":")]
+        assert any(edge_type == "raise" and target == "EXIT" for _, edge_type, target, _ in implicit_targets(cfg))
+
+
+def test_proven_builtin_receivers_still_use_table_exception_classes():
+    _, _, sources = kinds("x = 'abc'.missing")
+    assert sources[0].exceptions == ("AttributeError",)
+    _, _, sources = kinds("x = [1][5]")
+    assert sources[0].exceptions == ("IndexError", "KeyError", "TypeError")
+    _, _, sources = kinds("x = 1 / 0")
+    assert "ZeroDivisionError" in sources[0].exceptions
+    _, _, sources = kinds("x = data.attr")
+    assert sources[0].exceptions is None
+    _, _, sources = kinds("x = left + right")
+    assert sources[0].exceptions is None
+    _, _, sources = kinds("x = data[0]")
+    assert sources[0].exceptions is None
+    _, _, sources = kinds("for item in data:\n    pass".replace("\\n", "\n"))
+    assert sources[0].exceptions is None
 
 
 def test_generator_and_async_sources_do_not_break_graph():

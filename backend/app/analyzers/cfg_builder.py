@@ -1452,6 +1452,19 @@ class CFGBuilder:
         if isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
             return
         sources, uncovered = self.implicit_analyzer.statement_sources(stmt)
+        if isinstance(stmt, (ast.With, ast.AsyncWith)):
+            suppress_items = [
+                self._resolve_with_item_suppression(item, isinstance(stmt, ast.AsyncWith))
+                for item in stmt.items
+            ]
+            if suppress_items and all(is_sup and clean_args for is_sup, _, _, clean_args in suppress_items):
+                # Verified contextlib.suppress(...) entry does not raise, and the
+                # constructor call is a trusted stdlib helper rather than a
+                # dynamic protocol.
+                sources = [
+                    source for source in sources
+                    if source.kind not in ("context_entry", "call", "builtin_call")
+                ]
         if isinstance(stmt, ast.Raise) and stmt.exc is not None and self._raised_type(stmt) is not None:
             # A statically resolved explicit raise already dispatches the
             # constructed exception; constructing it from literal arguments
@@ -1500,6 +1513,7 @@ class CFGBuilder:
         names = sorted({name for source in sources if source.exceptions for name in source.exceptions})
         detail = "candidate" if unknown else "possible " + "/".join(names)
         label = f"implicit {'/'.join(kinds)} ({detail})"
+        self._mark_implicit_cleanup_contexts(ancestors, unknown)
         self._route_implicit_exception(owner, ancestors, unknown, label)
 
     def _implicit_owner_block(self, stmt: ast.stmt, before: BasicBlock) -> Optional[BasicBlock]:
@@ -1538,6 +1552,22 @@ class CFGBuilder:
             if any(s is stmt for s in block.statements):
                 return block
         return before
+
+    def _mark_implicit_cleanup_contexts(self, ancestors: Optional[Set[type]], unknown: bool) -> None:
+        """Record that an implicit exception reached active with-cleanup contexts."""
+        ancestor_tuple = tuple(ancestors) if ancestors is not None else None
+        for cleanup_ctx in self.cleanup_stack:
+            if cleanup_ctx.edge_type != "with_cleanup":
+                continue
+            if not cleanup_ctx.is_known_suppress:
+                cleanup_ctx.saw_arbitrary_exception = True
+                continue
+            match = None if unknown else self._match_suppressed_types(ancestor_tuple, cleanup_ctx)
+            if match is True:
+                continue
+            cleanup_ctx.saw_arbitrary_exception = True
+            if match is None:
+                cleanup_ctx.saw_uncertain_suppression = True
 
     def _route_implicit_exception(
         self,

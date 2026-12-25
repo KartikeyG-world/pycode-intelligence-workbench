@@ -532,11 +532,11 @@ The analyzer distinguishes between **Confidence in the derived bound** and **Com
 2. **Deterministic Preorder Invariant**: Scopes are indexed strictly by their occurrence in the AST:
    - Downstream metrics engines (CFG, Halstead, Structural) preserve this exact canonical sequence.
 
-### Statement-Level Implicit Exception Sources (table v1.0)
+### Statement-Level Implicit Exception Sources (table v1.1)
 
-For statements evaluated inside an enclosing `try`, `finally` or `with`, the CFG builder records conservative exceptional edges that start at the basic block evaluating the statement (issue #199). The versioned table in `backend/app/analyzers/implicit_exceptions.py` defines the modeled operations:
+For statements evaluated inside an enclosing `try`, `finally` or `with`, the CFG builder records conservative exceptional edges that start at the basic block evaluating the statement (issue #199). The versioned table in `backend/app/analyzers/implicit_exceptions.py` defines the modeled operations. Built-in exception classes from the table are assigned only when the receiver, operands, and index/slice bounds are proven to use built-in semantics (literal values, displays, or unshadowed built-in constructors). Otherwise the source stays an unknown candidate so custom properties, descriptors, and dunder overrides can still raise types outside the table:
 
-| Operation | Conservative exception classes |
+| Operation | Conservative exception classes when built-in semantics are proven |
 |---|---|
 | Subscription `a[i]` (load/store/delete) | `IndexError`, `KeyError`, `TypeError` |
 | Slicing `a[i:j]` | `TypeError` (slice store/delete: candidate) |
@@ -549,7 +549,7 @@ For statements evaluated inside an enclosing `try`, `finally` or `with`, the CFG
 | `with` / `async with` context entry | candidate (unknown) |
 | `await` | candidate (unknown) |
 
-Operations are omitted only when literal syntax proves they cannot fail (for example `1 + 2`, `[1, 2][0]`, `len([1])`, `for i in range(3)`, or unpacking a same-length display). Built-in names bound anywhere in the module are not trusted.
+Operations are omitted only when literal syntax proves they cannot fail (for example `1 + 2`, `[1, 2][0]`, `len([1])`, `for i in range(3)`, or unpacking a same-length display). Built-in names bound anywhere in the module are not trusted. An unproven receiver such as `data.attr`, `left + right`, `data[0]`, or `for item in data` remains a candidate with unknown type.
 
 Routing reuses explicit-raise dispatch: a handler that catches every possible class stops propagation (labelled `matched`); a handler that catches only some possible classes, an unresolved handler, `except*`, or an unknown-type candidate keeps later handlers and the unhandled path reachable (labelled `candidate`). Edges pass through active `finally` and `with` cleanup contexts inside-out. Context-manager entry edges do not pass through that same `with`'s cleanup, because `__exit__` is not called when `__enter__` fails. Unknown calls and dynamic protocols stay candidates and are never given a fabricated exception type.
 

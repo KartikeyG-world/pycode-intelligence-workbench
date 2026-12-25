@@ -2,13 +2,15 @@
 
 IMPLICIT_EXCEPTION_TABLE lists the Python operations whose implicit failure
 modes the CFG builder models, with the conservative set of built-in exception
-classes each operation may raise. Nothing here executes analyzed code:
-exception classes are looked up in the trusted builtins module and every
-decision is based on syntax and literal values only.
+classes each operation may raise when the receiver and operands are proven to
+use built-in semantics. Nothing here executes analyzed code: exception classes
+are looked up in the trusted builtins module and every decision is based on
+syntax and literal values only.
 
 exceptions is None marks a candidate source whose type cannot be established
-statically (dynamic calls and protocols). Such sources are never assigned a
-fabricated exception type.
+statically (dynamic calls, unproven receivers, and custom protocols such as
+properties, descriptors, or dunder overrides). Such sources are never assigned
+a fabricated exception type.
 """
 
 import ast
@@ -17,7 +19,7 @@ import operator
 from dataclasses import dataclass
 from typing import List, Optional, Set, Tuple
 
-IMPLICIT_EXCEPTION_TABLE_VERSION = "1.0"
+IMPLICIT_EXCEPTION_TABLE_VERSION = "1.1"
 
 # kind -> conservative built-in exception class names, or None when unknown.
 IMPLICIT_EXCEPTION_TABLE = {
@@ -43,6 +45,35 @@ _LITERAL_SAFE_BUILTINS = {"int", "float", "str", "repr", "abs", "ord", "chr", "r
 _INERT_STATEMENTS = (ast.Pass, ast.Break, ast.Continue, ast.Global, ast.Nonlocal)
 _SAFE_LITERAL_TYPES = (int, float, complex, str, bytes, bool, type(None))
 _MAX_FOLD_SIZE = 4096
+_BUILTIN_VALUE_KINDS = {
+    list: "list",
+    tuple: "tuple",
+    set: "set",
+    dict: "dict",
+    str: "str",
+    bytes: "bytes",
+    int: "int",
+    float: "float",
+    complex: "complex",
+    bool: "bool",
+    type(None): "none",
+}
+_BUILTIN_CONSTRUCTOR_KINDS = {
+    "list": "list",
+    "tuple": "tuple",
+    "dict": "dict",
+    "set": "set",
+    "frozenset": "set",
+    "str": "str",
+    "bytes": "bytes",
+    "int": "int",
+    "float": "float",
+    "complex": "complex",
+    "bool": "bool",
+    "range": "range",
+}
+_SEQUENCE_KINDS = {"list", "tuple", "str", "bytes", "range"}
+_SUBSCRIPTABLE_KINDS = _SEQUENCE_KINDS | {"dict"}
 
 
 @dataclass(frozen=True)
@@ -111,6 +142,43 @@ class ImplicitExceptionAnalyzer:
                 return True
         return isinstance(node, ast.GeneratorExp)
 
+    def _proven_builtin_kind(self, node: ast.AST) -> Optional[str]:
+        """Return a built-in kind when syntax proves the value uses built-in semantics."""
+        ok, value = literal_value(node)
+        if ok:
+            return _BUILTIN_VALUE_KINDS.get(type(value))
+        if isinstance(node, ast.Constant):
+            return _BUILTIN_VALUE_KINDS.get(type(node.value))
+        if isinstance(node, (ast.List, ast.ListComp)):
+            return "list"
+        if isinstance(node, ast.Tuple):
+            return "tuple"
+        if isinstance(node, (ast.Set, ast.SetComp)):
+            return "set"
+        if isinstance(node, (ast.Dict, ast.DictComp)):
+            return "dict"
+        if isinstance(node, ast.JoinedStr):
+            return "str"
+        if isinstance(node, ast.Call):
+            return _BUILTIN_CONSTRUCTOR_KINDS.get(self._builtin_name(node.func) or "")
+        return None
+
+    def _proven_builtin(self, node: ast.AST) -> bool:
+        return self._proven_builtin_kind(node) is not None
+
+    def _proven_index(self, node: ast.AST) -> bool:
+        ok, value = literal_value(node)
+        return ok and type(value) is int
+
+    def _proven_slice_bound(self, node: Optional[ast.AST]) -> bool:
+        if node is None:
+            return True
+        ok, value = literal_value(node)
+        return ok and (value is None or type(value) is int)
+
+    def _table_or_unknown(self, kind: str, proven: bool):
+        return IMPLICIT_EXCEPTION_TABLE[kind] if proven else None
+
     def statement_sources(self, stmt: ast.stmt) -> Tuple[List[ImplicitSource], List[str]]:
         """Return (sources, uncovered operation descriptions) for one statement."""
         self.sources: List[ImplicitSource] = []
@@ -141,7 +209,7 @@ class ImplicitExceptionAnalyzer:
             self.visit(stmt.target)
             if isinstance(stmt.target, ast.Subscript):
                 self._subscription(stmt.target, store=True)
-            self._binary(stmt.op, None, None)
+            self._binary(stmt.op, stmt.target, stmt.value)
         elif isinstance(stmt, ast.Delete):
             for target in stmt.targets:
                 self._target(target, False, delete=True)
@@ -197,7 +265,11 @@ class ImplicitExceptionAnalyzer:
             return
         if isinstance(target, ast.Attribute):
             self.visit(target.value)
-            self._add("attribute", "attribute store/delete", ("AttributeError",))
+            self._add(
+                "attribute",
+                "attribute store/delete",
+                self._table_or_unknown("attribute", self._proven_builtin(target.value)),
+            )
             return
         if isinstance(target, ast.Subscript):
             self.visit(target.value)
@@ -213,7 +285,8 @@ class ImplicitExceptionAnalyzer:
                         isinstance(e, ast.Starred) for e in value.elts
                     )
                 if not safe:
-                    self._add("unpacking", "iterable unpacking")
+                    proven = value is not None and self._proven_builtin_kind(value) in _SEQUENCE_KINDS | {"set", "dict"}
+                    self._add("unpacking", "iterable unpacking", self._table_or_unknown("unpacking", proven))
             for elt in target.elts:
                 self._target(elt.value if isinstance(elt, ast.Starred) else elt, False, delete=delete)
             return
@@ -226,11 +299,14 @@ class ImplicitExceptionAnalyzer:
             if writing:
                 self._add("slice", "slice store/delete", None)
                 return
-            if isinstance(node.value, (ast.List, ast.Tuple)) or (
-                isinstance(node.value, ast.Constant) and isinstance(node.value.value, (str, bytes))
-            ):
+            proven_container = self._proven_builtin_kind(node.value) in _SEQUENCE_KINDS
+            proven_bounds = all(
+                self._proven_slice_bound(bound)
+                for bound in (node.slice.lower, node.slice.upper, node.slice.step)
+            )
+            if proven_container and proven_bounds:
                 return
-            self._add("slice", "slice")
+            self._add("slice", "slice", self._table_or_unknown("slice", proven_container and proven_bounds))
             return
         ok_container, container = literal_value(node.value)
         ok_index, index = literal_value(node.slice)
@@ -248,7 +324,15 @@ class ImplicitExceptionAnalyzer:
             and -len(node.value.elts) <= node.slice.value < len(node.value.elts)
         ):
             return
-        self._add("subscription", "subscript store/delete" if writing else "subscription")
+        proven = (
+            self._proven_builtin_kind(node.value) in _SUBSCRIPTABLE_KINDS
+            and (self._proven_index(node.slice) or self._proven_builtin(node.slice))
+        )
+        self._add(
+            "subscription",
+            "subscript store/delete" if writing else "subscription",
+            self._table_or_unknown("subscription", proven),
+        )
 
     def _binary(self, op, left, right):
         shift = isinstance(op, (ast.LShift, ast.RShift))
@@ -261,7 +345,9 @@ class ImplicitExceptionAnalyzer:
                     return
                 except Exception:
                     pass
-        self._add("binary_shift" if shift else "binary_arithmetic", "shift" if shift else "arithmetic")
+        proven = left is not None and self._proven_builtin(left) and self._proven_builtin(right)
+        kind = "binary_shift" if shift else "binary_arithmetic"
+        self._add(kind, "shift" if shift else "arithmetic", self._table_or_unknown(kind, proven))
 
     @staticmethod
     def _fold(op, lv, rv):
@@ -288,7 +374,11 @@ class ImplicitExceptionAnalyzer:
 
     def _iteration(self, iterable: ast.AST):
         if not self._proven_sized(iterable):
-            self._add("iteration", "iteration")
+            self._add(
+                "iteration",
+                "iteration",
+                self._table_or_unknown("iteration", self._proven_builtin_kind(iterable) in _SEQUENCE_KINDS | {"set", "dict"}),
+            )
 
     def _call(self, node: ast.Call):
         name = self._builtin_name(node.func)
@@ -362,7 +452,11 @@ class ImplicitExceptionAnalyzer:
 
         if isinstance(node, ast.Attribute):
             self.visit(node.value)
-            self._add("attribute", "attribute access")
+            self._add(
+                "attribute",
+                "attribute access",
+                self._table_or_unknown("attribute", self._proven_builtin(node.value)),
+            )
             return
 
         if isinstance(node, ast.BinOp):
@@ -374,7 +468,11 @@ class ImplicitExceptionAnalyzer:
         if isinstance(node, ast.UnaryOp):
             self.visit(node.operand)
             if not isinstance(node.op, ast.Not) and not literal_value(node)[0]:
-                self._add("unary", "unary operation")
+                self._add(
+                    "unary",
+                    "unary operation",
+                    self._table_or_unknown("unary", self._proven_builtin(node.operand)),
+                )
             return
 
         if isinstance(node, ast.Compare):
@@ -399,7 +497,8 @@ class ImplicitExceptionAnalyzer:
                 not isinstance(op, (ast.Eq, ast.NotEq, ast.Is, ast.IsNot, ast.In, ast.NotIn))
                 for op in node.ops
             ):
-                self._add("comparison", "ordering comparison")
+                proven = all(self._proven_builtin(operand) for operand in operands)
+                self._add("comparison", "ordering comparison", self._table_or_unknown("comparison", proven))
             return
 
         if isinstance(node, ast.Call):

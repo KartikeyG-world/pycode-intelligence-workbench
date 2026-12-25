@@ -10,6 +10,7 @@ from app.analyzers.function_index import (
     bound_names,
     iter_binding_nodes,
     iter_execution_nodes,
+    iter_scope_nodes,
 )
 
 Walker = Callable[..., Iterator[ast.AST]]
@@ -1242,6 +1243,86 @@ def _fixed_size_literal(node: Optional[ast.AST]) -> bool:
     return False
 
 
+# Methods that cannot increase a built-in container's size. Growth or any
+# other untracked use leaves a local's size unproven, matching CostComposer.
+_NON_GROWING_CONTAINER_METHODS = frozenset({
+    "clear", "pop", "popitem", "remove", "discard", "get", "copy",
+    "index", "count", "keys", "values", "items", "sort", "reverse",
+})
+
+
+def _binds_name_without_name_node(node: ast.AST, name: str) -> bool:
+    if isinstance(node, (getattr(ast, "MatchAs", ()), getattr(ast, "MatchStar", ()))):
+        return getattr(node, "name", None) == name
+    if isinstance(node, getattr(ast, "MatchMapping", ())):
+        return getattr(node, "rest", None) == name
+    if isinstance(node, ast.ExceptHandler):
+        return node.name == name
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        return any((alias.asname or alias.name.split(".")[0]) == name for alias in node.names)
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return node.name == name
+    return False
+
+
+def _name_is_fixed_size_local(scope: Optional[ast.AST], name: str) -> bool:
+    """True when ``name`` is a local bound only to fixed-size container literals.
+
+    Annotated and unannotated locals share the same safety rules: every
+    binding must be a plain or annotated assignment of a fixed-size list,
+    dict or set literal, and every other use must be ``len(name)`` or a
+    non-growing method such as ``copy()``. Parameters, later reassignment to
+    an unknown or non-fixed value, growth/mutation, aliasing, and other
+    binding forms leave the size unproven.
+    """
+    if scope is None or not name or _is_scope_parameter(scope, name):
+        return False
+
+    accepted: Set[int] = set()
+    bound = False
+    scope_nodes = list(iter_scope_nodes(_annotation_scope_statements(scope)))
+    for node in scope_nodes:
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+            return False
+        if _binds_name_without_name_node(node, name):
+            return False
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+            if len(node.targets) != 1 or not _fixed_size_literal(node.value):
+                return False
+            accepted.add(id(node.targets[0]))
+            bound = True
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
+            if node.value is None or not _fixed_size_literal(node.value):
+                return False
+            accepted.add(id(node.target))
+            bound = True
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == name
+            and node.func.attr in _NON_GROWING_CONTAINER_METHODS
+        ):
+            accepted.add(id(node.func.value))
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "len"
+            and len(node.args) == 1
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == name
+        ):
+            accepted.add(id(node.args[0]))
+
+    if not bound:
+        return False
+    return all(
+        id(node) in accepted
+        for node in scope_nodes
+        if isinstance(node, ast.Name) and node.id == name
+    )
+
+
 def builtin_container_evidence(
     receiver: Optional[ast.AST],
     env: Dict[str, str],
@@ -1295,7 +1376,7 @@ def builtin_container_evidence(
     if isinstance(receiver, ast.Name):
         declared = _annotated_container_type(scope, receiver.id, shadowed_names)
         if declared in COPYABLE_BUILTIN_CONTAINERS:
-            return declared, False
+            return declared, _name_is_fixed_size_local(scope, receiver.id)
         withdrawn = _declared_container_annotation(scope, receiver.id, shadowed_names)
         inferred = env.get(receiver.id, "unknown")
         if inferred in COPYABLE_BUILTIN_CONTAINERS:
@@ -1307,22 +1388,7 @@ def builtin_container_evidence(
                 scope, receiver.id, inferred, shadowed_names
             ):
                 return None, False
-            fixed = False
-            if scope is not None:
-                bindings = [
-                    n for n in ast.walk(scope)
-                    if isinstance(n, ast.Assign)
-                    and len(n.targets) == 1
-                    and isinstance(n.targets[0], ast.Name)
-                    and n.targets[0].id == receiver.id
-                ]
-                stored = [
-                    n for n in ast.walk(scope)
-                    if isinstance(n, ast.Name) and n.id == receiver.id and isinstance(n.ctx, (ast.Store, ast.Del))
-                ]
-                if bindings and len(stored) == len(bindings):
-                    fixed = all(_fixed_size_literal(b.value) for b in bindings)
-            return inferred, fixed
+            return inferred, _name_is_fixed_size_local(scope, receiver.id)
         return None, False
     return None, False
 

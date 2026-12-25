@@ -326,3 +326,101 @@ def test_annotated_parameter_reassigned_to_list_literal_stays_proven():
     assert fn["analysis_status"] == "COMPLETE"
     assert fn["time_complexity"] in ("O(n)", "O(n²)")
     assert _ops(source).has_copy_in_loop is True
+
+
+# --------------------------------------------------------------------------
+# Annotated fixed-size locals copy in O(1); later replacement withdraws that.
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("annotation, initializer", [
+    ("list", "[1, 2, 3]"),
+    ("dict", "{'a': 1, 'b': 2}"),
+    ("set", "{1, 2, 3}"),
+])
+def test_annotated_fixed_size_local_copy_in_loop_is_linear(annotation, initializer):
+    source = f"""
+        def repeated_copies(n):
+            items: {annotation} = {initializer}
+            for _ in range(n):
+                items.copy()
+    """
+    res = _analyze(source)
+    fn = _function(res, "repeated_copies")
+    assert fn["time_complexity"] == "O(n)"
+    assert fn["analysis_status"] == "COMPLETE"
+    assert "Container copy inside loop (O(n²))" not in res.detected_patterns
+    report = _ops(source)
+    assert report.has_copy_in_loop is False
+    assert any(op["name"] == "copy" and op["cost"] == "O(1)" for op in report.operations)
+
+
+def test_review_repeated_copies_annotated_list_stays_linear():
+    source = """
+        def repeated_copies(n):
+            items: list = [1, 2, 3]
+
+            for _ in range(n):
+                items.copy()
+    """
+    res = _analyze(source)
+    fn = _function(res, "repeated_copies")
+    assert fn["time_complexity"] == "O(n)"
+    assert fn["analysis_status"] == "COMPLETE"
+    assert _ops(source).has_copy_in_loop is False
+
+
+@pytest.mark.parametrize("source", [
+    """
+    def repeated_copies(n, other):
+        items: list = [1, 2, 3]
+        items = other
+        for _ in range(n):
+            items.copy()
+    """,
+    """
+    def repeated_copies(n, source):
+        items: list = list(source)
+        for _ in range(n):
+            items.copy()
+    """,
+    """
+    def repeated_copies(n, extra):
+        items: list = [1, *extra]
+        for _ in range(n):
+            items.copy()
+    """,
+    """
+    def repeated_copies(n):
+        items: list = [1, 2, 3]
+        items.append(4)
+        for _ in range(n):
+            items.copy()
+    """,
+    """
+    def repeated_copies(n, other):
+        items: dict = {'a': 1}
+        items = other
+        for _ in range(n):
+            items.copy()
+    """,
+    """
+    def repeated_copies(n, other):
+        items: set = {1, 2}
+        items = other
+        for _ in range(n):
+            items.copy()
+    """,
+])
+def test_annotated_fixed_size_evidence_is_invalidated(source):
+    res = _analyze(source)
+    fn = _function(res, "repeated_copies")
+    report = _ops(source)
+    if "items = other" in source:
+        assert fn["analysis_status"] == "PARTIAL"
+        assert report.has_copy_in_loop is False
+        assert any(op["name"] == "copy" and op["cost"] == "unknown" for op in report.operations)
+    else:
+        assert fn["time_complexity"] == "O(n²)"
+        assert fn["analysis_status"] == "COMPLETE"
+        assert report.has_copy_in_loop is True
+        assert not any(op["name"] == "copy" and op["cost"] == "O(1)" for op in report.operations)

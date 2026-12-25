@@ -50,7 +50,7 @@ def kinds(statement):
 # -- table ------------------------------------------------------------------
 
 def test_table_is_versioned_and_documents_unknown_candidates():
-    assert IMPLICIT_EXCEPTION_TABLE_VERSION == "1.1"
+    assert IMPLICIT_EXCEPTION_TABLE_VERSION == "1.2"
     for kind in ("subscription", "attribute", "iteration", "unpacking", "call", "context_entry"):
         assert kind in IMPLICIT_EXCEPTION_TABLE
     assert IMPLICIT_EXCEPTION_TABLE["call"] is None
@@ -447,7 +447,7 @@ def subject(data):
         pass
 """)
     assert cfg.cyclomatic_status == "PARTIAL"
-    assert any(l.startswith("Statement-level implicit exception edges (table v1.1)") for l in cfg.limitations)
+    assert any(l.startswith("Statement-level implicit exception edges (table v1.2)") for l in cfg.limitations)
     assert not any(l.startswith("Exception flow does not represent") for l in cfg.limitations)
 
 
@@ -526,6 +526,95 @@ def test_proven_builtin_receivers_still_use_table_exception_classes():
     assert sources[0].exceptions is None
     _, _, sources = kinds("for item in data:\n    pass".replace("\\n", "\n"))
     assert sources[0].exceptions is None
+
+
+def _reachable_handlers(cfg):
+    return sorted(
+        b.label for b in cfg.nodes.values()
+        if b.block_type == "except_handler" and not b.is_unreachable
+    )
+
+
+def test_len_of_generator_expression_keeps_typeerror_handler_reachable():
+    found, _, sources = kinds("x = len(item for item in data)")
+    assert "builtin_call" in found
+    assert any(s.exceptions == ("TypeError",) for s in sources)
+
+    cfg = build("""
+def subject(data):
+    try:
+        len(item for item in data)
+    except TypeError:
+        handled = True
+""")
+    assert "except TypeError" in _reachable_handlers(cfg)
+    assert cfg.cyclomatic_status == "PARTIAL"
+    assert cfg.is_provisional is True
+    labels = [e.label for e in implicit_edges(cfg)]
+    assert labels
+    assert any("TypeError" in (label or "") or "candidate" in (label or "") for label in labels)
+
+
+def test_consumed_generator_expression_models_deferred_division():
+    found, _, sources = kinds("for item in (1 / value for value in data):\n    pass")
+    assert "binary_arithmetic" in found
+    assert any(s.kind == "binary_arithmetic" for s in sources)
+
+    cfg = build("""
+def subject(data):
+    try:
+        for item in (1 / value for value in data):
+            pass
+    except ZeroDivisionError:
+        handled = True
+""")
+    assert "except ZeroDivisionError" in _reachable_handlers(cfg)
+    assert cfg.cyclomatic_status == "PARTIAL"
+    assert cfg.is_provisional is True
+    assert implicit_edges(cfg)
+
+
+def test_consumed_generator_expression_inspects_filters_and_nested_generators():
+    found, uncovered, sources = kinds(
+        "values = list(1 / y for x in data if x for y in (z for z in x))"
+    )
+    assert "binary_arithmetic" in found
+    assert any(s.kind == "binary_arithmetic" for s in sources)
+    assert "deferred generator expression execution" not in uncovered
+
+    cfg = build("""
+def subject(data):
+    try:
+        values = list(1 / y for x in data if x for y in (z for z in x))
+    except ZeroDivisionError:
+        handled = True
+""")
+    assert "except ZeroDivisionError" in _reachable_handlers(cfg)
+    assert cfg.cyclomatic_status == "PARTIAL"
+    assert cfg.is_provisional is True
+
+
+def test_assigned_generator_expression_reports_deferred_execution():
+    found, uncovered, sources = kinds("pending = (1 / value for value in data)")
+    assert "deferred generator expression execution" in uncovered
+    assert any(s.exceptions is None for s in sources)
+
+    cfg = build("""
+def subject(data):
+    try:
+        pending = (1 / value for value in data)
+    except ZeroDivisionError:
+        handled = True
+""")
+    assert "except ZeroDivisionError" in _reachable_handlers(cfg)
+    assert cfg.cyclomatic_status == "PARTIAL"
+    assert cfg.is_provisional is True
+    assert any(
+        "deferred generator expression execution" in limitation
+        or limitation.startswith("Exception flow does not represent all statement-level implicit exceptions")
+        or limitation.startswith("Statement-level implicit exception edges")
+        for limitation in cfg.limitations
+    )
 
 
 def test_generator_and_async_sources_do_not_break_graph():

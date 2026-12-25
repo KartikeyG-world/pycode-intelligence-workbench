@@ -19,7 +19,7 @@ import operator
 from dataclasses import dataclass
 from typing import List, Optional, Set, Tuple
 
-IMPLICIT_EXCEPTION_TABLE_VERSION = "1.1"
+IMPLICIT_EXCEPTION_TABLE_VERSION = "1.2"
 
 # kind -> conservative built-in exception class names, or None when unknown.
 IMPLICIT_EXCEPTION_TABLE = {
@@ -41,6 +41,11 @@ IMPLICIT_EXCEPTION_TABLE = {
 }
 
 _SEQUENCE_BUILDERS = {"list", "tuple", "set", "frozenset", "sorted", "reversed", "enumerate"}
+_GENEXP_CONSUMERS = {
+    "list", "tuple", "set", "frozenset", "sorted", "dict",
+    "sum", "any", "all", "min", "max", "next",
+}
+_GENEXP_NONCONSUMERS = {"len", "bool"}
 _LITERAL_SAFE_BUILTINS = {"int", "float", "str", "repr", "abs", "ord", "chr", "round"}
 _INERT_STATEMENTS = (ast.Pass, ast.Break, ast.Continue, ast.Global, ast.Nonlocal)
 _SAFE_LITERAL_TYPES = (int, float, complex, str, bytes, bool, type(None))
@@ -133,14 +138,24 @@ class ImplicitExceptionAnalyzer:
         return None
 
     def _proven_sized(self, node: ast.AST) -> bool:
-        """True when iterating or measuring node cannot fail on type."""
+        """True when measuring node cannot fail because it is a sized object."""
         if _is_sized_display(node):
             return True
         if isinstance(node, ast.Call):
             name = self._builtin_name(node.func)
-            if name in _SEQUENCE_BUILDERS | {"dict", "range", "zip", "map", "filter"}:
+            if name in _SEQUENCE_BUILDERS | {"dict", "range"}:
                 return True
-        return isinstance(node, ast.GeneratorExp)
+        return False
+
+    def _proven_iterable(self, node: ast.AST) -> bool:
+        """True when iterating node cannot fail on type."""
+        if self._proven_sized(node) or isinstance(node, ast.GeneratorExp):
+            return True
+        if isinstance(node, ast.Call):
+            name = self._builtin_name(node.func)
+            if name in {"zip", "map", "filter", "enumerate", "reversed"}:
+                return True
+        return False
 
     def _proven_builtin_kind(self, node: ast.AST) -> Optional[str]:
         """Return a built-in kind when syntax proves the value uses built-in semantics."""
@@ -216,7 +231,7 @@ class ImplicitExceptionAnalyzer:
         elif isinstance(stmt, (ast.If, ast.While)):
             self.visit(stmt.test)
         elif isinstance(stmt, (ast.For, ast.AsyncFor)):
-            self.visit(stmt.iter)
+            self.visit(stmt.iter, consume_genexp=isinstance(stmt.iter, ast.GeneratorExp))
             if isinstance(stmt, ast.AsyncFor):
                 self.uncovered.append("async iteration protocol")
             else:
@@ -373,12 +388,13 @@ class ImplicitExceptionAnalyzer:
         fn(lv, rv)
 
     def _iteration(self, iterable: ast.AST):
-        if not self._proven_sized(iterable):
-            self._add(
-                "iteration",
-                "iteration",
-                self._table_or_unknown("iteration", self._proven_builtin_kind(iterable) in _SEQUENCE_KINDS | {"set", "dict"}),
-            )
+        if isinstance(iterable, ast.GeneratorExp) or self._proven_iterable(iterable):
+            return
+        self._add(
+            "iteration",
+            "iteration",
+            self._table_or_unknown("iteration", self._proven_builtin_kind(iterable) in _SEQUENCE_KINDS | {"set", "dict"}),
+        )
 
     def _call(self, node: ast.Call):
         name = self._builtin_name(node.func)
@@ -386,8 +402,13 @@ class ImplicitExceptionAnalyzer:
             self._add("call", "dynamic call")
             return
         args_literal = not node.keywords and all(literal_value(a)[0] for a in node.args)
-        if name == "len" and len(node.args) == 1 and not node.keywords and self._proven_sized(node.args[0]):
-            return
+        if name == "len" and len(node.args) == 1 and not node.keywords:
+            if isinstance(node.args[0], ast.GeneratorExp):
+                # Generator expressions produce generator objects, which have no length.
+                self._add("builtin_call", "len() of generator expression", ("TypeError",))
+                return
+            if self._proven_sized(node.args[0]):
+                return
         if name == "bool" and len(node.args) <= 1 and not node.keywords and not any(
             isinstance(a, ast.Starred) for a in node.args
         ):
@@ -416,21 +437,19 @@ class ImplicitExceptionAnalyzer:
             return
         self._add("builtin_call", "built-in call")
 
-    def visit(self, node: ast.AST):
+    def visit(self, node: ast.AST, consume_genexp: bool = False):
         if node is None or isinstance(node, ast.Lambda):
             return
         if getattr(node, "is_synthetic", False) and isinstance(node, ast.Name):
             return
 
         if isinstance(node, ast.GeneratorExp):
-            if node.generators:
-                self.visit(node.generators[0].iter)
-                self._iteration(node.generators[0].iter)
+            self._visit_generator_exp(node, consumed=consume_genexp)
             return
 
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
             for gen in node.generators:
-                self.visit(gen.iter)
+                self.visit(gen.iter, consume_genexp=isinstance(gen.iter, ast.GeneratorExp))
                 self._iteration(gen.iter)
                 self._target(gen.target, False)
                 for cond in gen.ifs:
@@ -503,8 +522,18 @@ class ImplicitExceptionAnalyzer:
 
         if isinstance(node, ast.Call):
             self.visit(node.func)
+            consumer = self._consumes_generator_arguments(node)
+            nonconsumer = self._builtin_name(node.func) in _GENEXP_NONCONSUMERS
             for arg in node.args:
-                self.visit(arg.value if isinstance(arg, ast.Starred) else arg)
+                value = arg.value if isinstance(arg, ast.Starred) else arg
+                if isinstance(value, ast.GeneratorExp):
+                    self._visit_generator_exp(
+                        value,
+                        consumed=consumer and not isinstance(arg, ast.Starred),
+                        report_deferred=not consumer and not nonconsumer,
+                    )
+                else:
+                    self.visit(value)
             for kw in node.keywords:
                 self.visit(kw.value)
             self._call(node)
@@ -531,3 +560,41 @@ class ImplicitExceptionAnalyzer:
 
         for child in ast.iter_child_nodes(node):
             self.visit(child)
+
+    def _consumes_generator_arguments(self, node: ast.Call) -> bool:
+        return self._builtin_name(node.func) in _GENEXP_CONSUMERS and not node.keywords
+
+    def _visit_generator_exp(
+        self,
+        node: ast.GeneratorExp,
+        consumed: bool,
+        report_deferred: bool = True,
+    ):
+        """Model generator-expression creation and, when consumed, its deferred body."""
+        if not node.generators:
+            return
+        outer = node.generators[0]
+        # Creating a generator expression evaluates only the outermost iterable.
+        self.visit(outer.iter, consume_genexp=consumed and isinstance(outer.iter, ast.GeneratorExp))
+        self._iteration(outer.iter)
+        if outer.is_async:
+            self.uncovered.append("async generator expression")
+        if not consumed:
+            if report_deferred:
+                # The body may still run later; keep an unknown candidate so
+                # handlers remain reachable and report the deferred path.
+                self._add("call", "deferred generator expression execution")
+                self.uncovered.append("deferred generator expression execution")
+            return
+        self._target(outer.target, False)
+        for cond in outer.ifs:
+            self.visit(cond)
+        for gen in node.generators[1:]:
+            self.visit(gen.iter, consume_genexp=isinstance(gen.iter, ast.GeneratorExp))
+            self._iteration(gen.iter)
+            self._target(gen.target, False)
+            for cond in gen.ifs:
+                self.visit(cond)
+            if gen.is_async:
+                self.uncovered.append("async generator expression")
+        self.visit(node.elt)

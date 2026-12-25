@@ -8,6 +8,7 @@ Strictly implements the Stage 0.7 specification and Stage 1.0.2 architecture con
 
 from typing import Dict, List, Optional, Sequence, Tuple, Set, Iterator
 import ast
+from collections import deque
 
 from app.schemas.metrics import ScopeStructuralMetrics
 from app.analyzers.scope_discovery import ScopeDefinition
@@ -116,10 +117,10 @@ class StructuralMetricsAnalyzer:
         """
         count = 0
         max_depth = 1
-        queue: List[Tuple[ast.AST, int, bool]] = [(root, 1, True)]
+        queue: deque[Tuple[ast.AST, int, bool]] = deque([(root, 1, True)])
 
         while queue:
-            node, depth, is_root = queue.pop(0)
+            node, depth, is_root = queue.popleft()
             count += 1
             if depth > max_depth:
                 max_depth = depth
@@ -147,10 +148,10 @@ class StructuralMetricsAnalyzer:
         max_nesting = 0
 
         # Iterative suite queue: (suite_statements, current_nesting_depth)
-        queue: List[Tuple[List[ast.stmt], int]] = [(top_level_stmts, 0)]
+        queue: deque[Tuple[List[ast.stmt], int]] = deque([(top_level_stmts, 0)])
 
         while queue:
-            suite, current_nesting = queue.pop(0)
+            suite, current_nesting = queue.popleft()
             for stmt in suite:
                 statement_count += 1
                 if current_nesting > max_nesting:
@@ -254,9 +255,9 @@ class StructuralMetricsAnalyzer:
                     param_count += 1
 
         # Iterative traversal of owned nodes to compute specific constructs
-        queue: List[Tuple[ast.AST, bool]] = [(root, True)]
+        queue: deque[Tuple[ast.AST, bool]] = deque([(root, True)])
         while queue:
-            node, is_root = queue.pop(0)
+            node, is_root = queue.popleft()
             if not is_root:
                 if isinstance(node, ast.If):
                     if_stmt_count += 1

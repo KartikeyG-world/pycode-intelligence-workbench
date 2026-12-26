@@ -688,3 +688,35 @@ def process(x, y, /, z, *args, k, **kwargs):
         get_scope_by_id(discover_scopes(ast.parse(plain)), "process@2")
     )
     assert plain_metrics.parameter_count == 6
+
+
+def test_wide_ast_preserves_structural_metrics():
+    width = 1000
+    tree = ast.parse("if flag:\n    pass\n" * width)
+    scopes = discover_scopes(tree)
+    before = ast.dump(tree, include_attributes=True)
+    original_nodes = list(ast.walk(tree))
+
+    analyzer = StructuralMetricsAnalyzer()
+    metrics = analyzer.analyze(
+        get_scope_by_id(scopes, "<module>")
+    )
+
+    assert metrics.statement_count == 2 * width
+    assert metrics.top_level_statement_count == width
+    assert metrics.ast_node_count == 1 + 3 * width
+    assert metrics.ast_depth == 3
+    assert metrics.control_nesting_depth == 1
+    assert metrics.if_statement_count == width
+    assert metrics.conditional_count == width
+    assert metrics.if_expression_count == 0
+    assert metrics.boolean_operator_count == 0
+    assert metrics.assertion_count == 0
+    assert metrics.loop_count == 0
+    assert metrics.comprehension_count == 0
+    assert metrics.parameter_count is None
+    assert metrics.return_count is None
+    assert metrics.diagnostics == []
+
+    assert ast.dump(tree, include_attributes=True) == before
+    assert list(ast.walk(tree)) == original_nodes

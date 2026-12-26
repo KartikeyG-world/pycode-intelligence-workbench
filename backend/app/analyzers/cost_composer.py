@@ -4926,6 +4926,12 @@ class CostComposer:
             )
         )
 
+        if site.unresolved_reason == "builtin:getattr":
+            return include_arguments(
+                ComplexityClass.constant(),
+                "getattr() with a literal name and a statically proven lookup",
+            )
+
         if site.unresolved_reason == "builtin:deque_constructor":
             call = site.call_node
             iterable = bool(call.args or any(k.arg != "maxlen" for k in call.keywords))

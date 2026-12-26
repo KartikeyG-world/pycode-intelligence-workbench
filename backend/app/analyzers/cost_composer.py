@@ -1261,7 +1261,7 @@ class CostComposer:
             for site in self.call_graph.call_sites:
                 if site.caller_id == fid and site.callee_id in scc:
                     total_cycle_calls += 1
-                    if site.delegation is not None:
+                    if site.delegation is not None or site.property_access in ("setter", "deleter"):
                         has_unknown_transformation = True
                     if site.arg_classifications:
                         for ac in site.arg_classifications:
@@ -4904,17 +4904,27 @@ class CostComposer:
                     reason = f"Cost of resolved user function '{site.callee_name}' cannot be bounded statically"
                     return ComplexityClass.unknown(reason), False, reason
 
-                description = (f"Full delegated iteration of generator '{site.callee_name}'"
-                               if site.delegation is not None else f"Resolved to user function '{site.callee_name}'")
+                if site.delegation is not None:
+                    description = f"Full delegated iteration of generator '{site.callee_name}'"
+                elif site.property_access in ("setter", "deleter"):
+                    description = f"Resolved to property {site.property_access} '{site.callee_name}'"
+                else:
+                    description = f"Resolved to user function '{site.callee_name}'"
                 return include_arguments(resolved_cost, description)
 
+            if site.property_access:
+                # No call expression carries the arguments, so no recurrence
+                # can bound a cycle through a property accessor.
+                reason = f"Recursion through property {site.property_access} '{site.callee_name}' is unresolved"
+                return ComplexityClass.unknown(reason), False, reason
             return include_arguments(ComplexityClass.constant(), f"Self or mutual recursive call to '{site.callee_name}'")
 
         if (site.unresolved_reason or "").startswith(f"{UNRESOLVED_PREFIX}:"):
-            # A property getter may run here but which one is not established
+            # A property accessor may run here but which one is not established
             # (issue #118): report that instead of an external-call message.
+            action = {"setter": "assignment", "deleter": "deletion"}.get(site.property_access, "access")
             reason = (
-                f"unresolved property access '{site.callee_name}' on line {site.lineno}: "
+                f"unresolved property {action} '{site.callee_name}' on line {site.lineno}: "
                 f"{describe_unresolved_reason(site.unresolved_reason)}"
             )
             return ComplexityClass.unknown(reason), False, reason

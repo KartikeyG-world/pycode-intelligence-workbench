@@ -1,21 +1,22 @@
-"""Receiver-aware resolution of property getter reads (issue #118).
+"""Receiver-aware resolution of property accessors (issues #118 and #287).
 
 A non-call attribute read ``obj.value`` runs a getter only when ``obj`` is an
 instance of a class whose lookup order reaches a built-in ``@property`` named
 ``value``. Matching the attribute name alone connects unrelated classes'
 getters to one read, so this module resolves the receiver first and then looks
-the member up through that receiver's class hierarchy.
+the member up through that receiver's class hierarchy. ``obj.value = x`` and
+``del obj.value`` run the property's setter and deleter under the same proof.
 
 The contract is conservative and nothing here executes or imports the
 analysed source:
 
-* A getter is returned only when both the receiver class and the member are
+* An accessor is returned only when both the receiver class and the member are
   established statically.
-* When a same-named property exists in the source but the receiver or member
-  cannot be established, the read is reported as *unresolved* (one site, never
-  one per candidate).
-* Class-level access, writes, deletions and ordinary attributes do not run an
-  instance getter, so they yield nothing.
+* When the source defines a same-named accessor of the needed kind but the
+  receiver or member cannot be established, the access is reported as
+  *unresolved* (one site, never one per candidate).
+* Class-level access and ordinary attributes do not run an instance accessor,
+  so they yield nothing. Neither does ``super().value = x``, which raises.
 
 Receiver evidence is flow-insensitive per scope: a name has an established
 class only if *every* binding of it in the scope agrees on that class. Any
@@ -62,46 +63,53 @@ REASON_TEXT: Dict[str, str] = {
     "dynamic_attribute": "a class in the hierarchy overrides __getattribute__",
     "dynamic_class": "a class in the hierarchy has an unknown class decorator or custom metaclass",
     "class_patched": "the source replaces or deletes this member on a class after definition",
+    "custom_setattr": (
+        "a class in the hierarchy overrides attribute assignment or deletion "
+        "(__setattr__, __delattr__ or a frozen dataclass)"
+    ),
 }
+
+# The special method that intercepts each access before a property is consulted.
+_ACCESS_HOOKS = {"getter": "__getattribute__", "setter": "__setattr__", "deleter": "__delattr__"}
 
 
 @dataclass(frozen=True)
 class PropertyAccess:
-    """Outcome of resolving one attribute read.
+    """Outcome of resolving one attribute read, assignment or deletion.
 
-    ``getter`` set: the read runs that getter. ``reason`` set: a getter may run
-    but cannot be established. Neither: the read runs no instance getter.
+    ``accessor`` set: the access runs that getter, setter or deleter. ``reason``
+    set: one may run but cannot be established. Neither: none runs.
     """
 
-    getter: Optional[FunctionInfo] = None
+    accessor: Optional[FunctionInfo] = None
     reason: Optional[str] = None
 
     @property
     def is_resolved(self) -> bool:
-        return self.getter is not None
+        return self.accessor is not None
 
     @property
     def is_unresolved(self) -> bool:
         return self.reason is not None
 
 
-NO_GETTER = PropertyAccess()
+NO_ACCESSOR = PropertyAccess()
 
 
 def unresolved_reason_code(attr: str, code: str) -> str:
-    """The ``CallSite.unresolved_reason`` recorded for an unprovable property read."""
+    """The ``CallSite.unresolved_reason`` recorded for an unprovable property access."""
     return f"{UNRESOLVED_PREFIX}:{attr}:{code}"
 
 
 def describe_unresolved_reason(reason: str) -> str:
     """Human-readable explanation for a reason produced by ``unresolved_reason_code``."""
     code = reason.rsplit(":", 1)[-1]
-    return REASON_TEXT.get(code, "the getter cannot be established statically")
+    return REASON_TEXT.get(code, "the accessor cannot be established statically")
 
 
 @dataclass(frozen=True)
 class _Receiver:
-    """What is known about the object an attribute is read from."""
+    """What is known about the object whose attribute is accessed."""
 
     kind: str  # "instance", "class" or "unknown"
     cls: Optional[ClassInfo] = None
@@ -113,7 +121,7 @@ _UNKNOWN = _Receiver("unknown")
 
 
 class PropertyResolver:
-    """Resolves property getter reads against a ``FunctionIndex``."""
+    """Resolves property accessors against a ``FunctionIndex``."""
 
     def __init__(self, index: FunctionIndex):
         self.index = index
@@ -121,6 +129,20 @@ class PropertyResolver:
         self._property_names: Set[str] = {
             f.name for f in index.functions.values() if f.func_type == "property"
         }
+        # Names for which the source writes an accessor of each kind.
+        self._accessor_names: Dict[str, Set[str]] = {
+            "getter": self._property_names,
+            "setter": set(),
+            "deleter": set(),
+        }
+        for func in index.functions.values():
+            for decorator in getattr(func.node, "decorator_list", []):
+                if (
+                    isinstance(decorator, ast.Attribute)
+                    and decorator.attr in ("setter", "deleter")
+                    and func.name in self._property_names
+                ):
+                    self._accessor_names[decorator.attr].add(func.name)
         self._global_names: Set[str] = set()
         self._patched_names: Set[str] = set()
         self._patched_all = False
@@ -144,24 +166,33 @@ class PropertyResolver:
     ) -> PropertyAccess:
         """What the attribute expression ``node`` runs when evaluated in ``caller_id``.
 
-        ``as_read`` marks the read half of an augmented assignment, whose AST
-        context is ``Store`` although the current value is read first.
+        The node's context selects the accessor. ``as_read`` marks the read
+        half of an augmented assignment, whose context is ``Store`` although the
+        current value is read first.
         """
         attr = node.attr
-        if attr not in self._property_names:
-            return NO_GETTER
-        if not as_read and not isinstance(node.ctx, ast.Load):
-            return NO_GETTER  # a write or deletion runs a setter/deleter, never the getter
+        access = self.access_kind(node, as_read=as_read)
+        if attr not in self._accessor_names[access]:
+            return NO_ACCESSOR
 
         if self.index.is_canonical_builtin_super_receiver(caller_id, node.value):
+            if access != "getter":
+                return NO_ACCESSOR  # ``super`` objects reject assignment and deletion
             return self._resolve_super(caller_id, attr)
 
         receiver = self._receiver(caller_id, node.value, shadowed, frozenset())
         if receiver.kind == "class":
-            return NO_GETTER  # ``Class.prop`` is the property object, not a getter call
+            return NO_ACCESSOR  # ``Class.prop`` acts on the property object itself
         if receiver.kind == "unknown" or receiver.cls is None:
             return PropertyAccess(reason=receiver.reason)
-        return self._resolve_member(receiver.cls, attr, exact=receiver.exact)
+        return self._resolve_member(receiver.cls, attr, access, exact=receiver.exact)
+
+    @staticmethod
+    def access_kind(node: ast.Attribute, *, as_read: bool = False) -> str:
+        """The accessor an attribute expression needs: getter, setter or deleter."""
+        if as_read or isinstance(node.ctx, ast.Load):
+            return "getter"
+        return "deleter" if isinstance(node.ctx, ast.Del) else "setter"
 
     # ------------------------------------------------- module-wide pre-scans
     def _scan_module(self) -> None:
@@ -463,15 +494,35 @@ class PropertyResolver:
         return "object" not in self.index.name_origins and "object" not in self.index.name_to_classes
 
     # --------------------------------------------------------- member lookup
-    def _resolve_member(self, cls: ClassInfo, attr: str, *, exact: bool) -> PropertyAccess:
+    def _resolve_member(self, cls: ClassInfo, attr: str, access: str, *, exact: bool) -> PropertyAccess:
+        hook = _ACCESS_HOOKS[access]
         if self._patched_all or attr in self._patched_names:
             return PropertyAccess(reason="class_patched")
+        if access != "getter" and hook in self._patched_names:
+            return PropertyAccess(reason="class_patched")
         if not exact and self._may_be_overridden(cls, attr):
+            return PropertyAccess(reason="possible_override")
+        if not exact and access != "getter" and self._may_be_overridden(cls, hook):
             return PropertyAccess(reason="possible_override")
         hierarchy, complete = self._hierarchy(cls)
         if not exact and self._is_structural(hierarchy):
             return PropertyAccess(reason="incomplete_hierarchy")
-        return self._search(hierarchy, complete, attr, check_dynamic_attribute=True)
+        if access != "getter" and any(self._is_frozen_dataclass(k) for k in hierarchy):
+            return PropertyAccess(reason="custom_setattr")
+        return self._search(hierarchy, complete, attr, access, hook=hook)
+
+    def _is_frozen_dataclass(self, klass: ClassInfo) -> bool:
+        """True unless a ``dataclass`` decorator provably leaves ``frozen`` off."""
+        return any(
+            isinstance(decorator, ast.Call)
+            and self.index.resolve_origin(decorator.func) == "dataclasses.dataclass"
+            and any(
+                kw.arg is None
+                or (kw.arg == "frozen" and not (isinstance(kw.value, ast.Constant) and not kw.value.value))
+                for kw in decorator.keywords
+            )
+            for decorator in klass.node.decorator_list
+        )
 
     def _is_structural(self, hierarchy: List[ClassInfo]) -> bool:
         """True for a ``typing.Protocol`` class: any conforming class may be passed for it."""
@@ -491,25 +542,28 @@ class PropertyResolver:
         hierarchy: List[ClassInfo],
         complete: bool,
         attr: str,
+        access: str,
         *,
-        check_dynamic_attribute: bool,
+        hook: Optional[str],
     ) -> PropertyAccess:
         for klass in hierarchy:
             if self.index.has_dynamic_class_creation(klass):
                 return PropertyAccess(reason="dynamic_class")
             if klass.has_wildcard_import:
                 return PropertyAccess(reason="dynamic_member")
-            if check_dynamic_attribute and self._bindings_in_class(klass).get("__getattribute__"):
-                return PropertyAccess(reason="dynamic_attribute")
+            if hook and self._bindings_in_class(klass).get(hook):
+                return PropertyAccess(
+                    reason="dynamic_attribute" if access == "getter" else "custom_setattr"
+                )
         for klass in hierarchy:
-            found = self._member_in_class(klass, attr)
+            found = self._member_in_class(klass, attr, access)
             if found is not None:
                 return found
         if not complete:
             return PropertyAccess(reason="incomplete_hierarchy")
-        return NO_GETTER  # an ordinary instance attribute, or absent: no getter runs
+        return NO_ACCESSOR  # an ordinary instance attribute, or absent: no accessor runs
 
-    def _member_in_class(self, klass: ClassInfo, attr: str) -> Optional[PropertyAccess]:
+    def _member_in_class(self, klass: ClassInfo, attr: str, access: str) -> Optional[PropertyAccess]:
         """How ``klass``'s own body binds ``attr``; ``None`` when it does not bind it."""
         bindings = self._bindings_in_class(klass).get(attr)
         if not bindings:
@@ -521,12 +575,11 @@ class PropertyResolver:
         defs = [n for n in nodes if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
         if len(defs) != len(nodes):
             if len(nodes) == 1 and self._is_plain_class_attribute(nodes[0]):
-                return NO_GETTER
+                return NO_ACCESSOR
             return PropertyAccess(reason="dynamic_member")
 
         infos = {id(i.node): i for i in self.index.class_methods.get((klass.class_id, attr), [])}
-        getters: List[FunctionInfo] = []
-        accessors = 0
+        found: Dict[str, List[FunctionInfo]] = {"getter": [], "setter": [], "deleter": []}
         plains = 0
         for node in defs:
             info = infos.get(id(node))
@@ -534,13 +587,13 @@ class PropertyResolver:
                 return PropertyAccess(reason="dynamic_member")
             kind = self._classify_def(node, info, attr)
             if kind == "getter":
-                if accessors:
+                if found["setter"] or found["deleter"]:
                     return PropertyAccess(reason="redefined_member")
-                getters.append(info)
-            elif kind == "accessor":
-                if not getters:
+                found["getter"].append(info)
+            elif kind in ("setter", "deleter"):
+                if not found["getter"]:
                     return PropertyAccess(reason="redefined_member")
-                accessors += 1
+                found[kind].append(info)
             elif kind == "plain":
                 plains += 1
             elif kind == "replace":
@@ -549,10 +602,12 @@ class PropertyResolver:
                 return PropertyAccess(reason="custom_descriptor")
 
         if plains:
-            return NO_GETTER if len(defs) == 1 else PropertyAccess(reason="redefined_member")
-        if len(getters) == 1:
-            return PropertyAccess(getter=getters[0])
-        return PropertyAccess(reason="redefined_member")
+            return NO_ACCESSOR if len(defs) == 1 else PropertyAccess(reason="redefined_member")
+        if len(found["getter"]) != 1 or len(found[access]) > 1:
+            return PropertyAccess(reason="redefined_member")
+        if not found[access]:
+            return NO_ACCESSOR  # a property without this accessor raises AttributeError
+        return PropertyAccess(accessor=found[access][0])
 
     @staticmethod
     def _is_plain_class_attribute(node: ast.AST) -> bool:
@@ -574,7 +629,7 @@ class PropertyResolver:
             and decorators[0].value.id == attr
         ):
             if decorators[0].attr in ("setter", "deleter"):
-                return "accessor"
+                return decorators[0].attr
             if decorators[0].attr == "getter":
                 return "replace"
         if info.has_unknown_decorator:
@@ -700,7 +755,7 @@ class PropertyResolver:
         if caller is None or not caller.parent_scope_id or not caller.parent_scope_id.startswith("class:"):
             return PropertyAccess(reason="unproven_receiver")
         if caller.func_type == "class_method":
-            return NO_GETTER  # ``super().prop`` on a class does not run the instance getter
+            return NO_ACCESSOR  # ``super().prop`` on a class does not run the instance getter
         if caller.func_type == "static_method" or caller.has_unknown_decorator:
             return PropertyAccess(reason="unproven_receiver")
         current = self.index.classes.get(caller.parent_scope_id)
@@ -713,4 +768,4 @@ class PropertyResolver:
         if current.class_id in self.index._mi_affected_classes:
             return PropertyAccess(reason="incomplete_hierarchy")
         hierarchy, complete = self._hierarchy(current)
-        return self._search(hierarchy[1:], complete, attr, check_dynamic_attribute=False)
+        return self._search(hierarchy[1:], complete, attr, "getter", hook=None)

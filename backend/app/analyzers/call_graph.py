@@ -46,6 +46,7 @@ class CallSite:
         generator_consumption: str = "deferred",
         container_receiver: Optional[Receiver] = None,
         delegation: Optional[Delegation] = None,
+        property_access: Optional[str] = None,
     ):
         self.caller_id = caller_id
         self.callee_id = callee_id
@@ -64,6 +65,8 @@ class CallSite:
         self.is_consumed_generator = is_consumed_generator
         self.generator_consumption = generator_consumption
         self.delegation = delegation
+        # "getter", "setter" or "deleter" when attribute syntax runs a property.
+        self.property_access = property_access
         self.is_builtin = is_builtin
         self.container_receiver = container_receiver
         self.is_in_async_loop = is_in_async_loop
@@ -126,7 +129,7 @@ class CallGraph:
         # __init_subclass__) whose cost is not modelled, per executing scope:
         # {"caller_id", "line", "class_name", "reason"}.
         self.dynamic_class_definitions: List[Dict[str, Any]] = []
-        # Resolves non-call attribute reads to the property getter they run.
+        # Resolves non-call attribute accesses to the property accessor they run.
         self.property_resolver = PropertyResolver(self.index)
         self.sccs: List[List[str]] = []
         self.recursion_components: List[RecursionComponent] = []
@@ -185,8 +188,8 @@ class CallGraph:
 
             def visit_For(self, node: ast.For):
                 self.visit(node.iter)
-                self.visit(node.target)
                 loop_stack.append(node)
+                self.visit(node.target)  # assigned on every iteration
                 for stmt in node.body:
                     self.visit(stmt)
                 loop_stack.pop()
@@ -195,8 +198,8 @@ class CallGraph:
 
             def visit_AsyncFor(self, node: ast.AsyncFor):
                 self.visit(node.iter)
-                self.visit(node.target)
                 loop_stack.append(node)
+                self.visit(node.target)  # assigned on every iteration
                 for stmt in node.body:
                     self.visit(stmt)
                 loop_stack.pop()
@@ -333,7 +336,10 @@ class CallGraph:
                         shadow_frames.pop()
 
             def visit_AnnAssign(self, node: ast.AnnAssign):
-                self.visit(node.target)
+                if node.value is None and isinstance(node.target, ast.Attribute):
+                    self.visit(node.target.value)  # a bare annotation assigns nothing
+                else:
+                    self.visit(node.target)
                 # Local variable annotations never run; module- and class-level
                 # ones run unless annotations are postponed.
                 if (caller_id == "<module>" or class_depth[0]) and self.outer.index.eager_annotations:
@@ -343,30 +349,31 @@ class CallGraph:
 
             def visit_AugAssign(self, node: ast.AugAssign):
                 # ``obj.prop += 1`` reads the current value (the getter) and
-                # then writes it back; the receiver expression runs once.
+                # then writes it back (the setter); the receiver runs once.
                 if isinstance(node.target, ast.Attribute):
-                    self._record_property_read(node.target, as_read=True)
+                    self._record_property_access(node.target, as_read=True)
                     self.visit(node.target.value)
+                    self.visit(node.value)
+                    self._record_property_access(node.target)
                 else:
                     self.visit(node.target)
-                self.visit(node.value)
+                    self.visit(node.value)
 
             def visit_Attribute(self, node: ast.Attribute):
-                # A non-call attribute read may run a property getter. Writes and
-                # deletions run a setter/deleter instead and are not getter calls.
+                # A non-call attribute read, assignment or deletion may run a
+                # property getter, setter or deleter.
                 is_call_func = len(parent_stack) >= 2 and isinstance(parent_stack[-2], ast.Call) and parent_stack[-2].func is node
                 if not is_call_func:
-                    self._record_property_read(node)
+                    self._record_property_access(node)
                 if not is_call_func and self.outer.index.is_canonical_builtin_super_receiver(caller_id, node.value):
                     # Canonical `super()` has no arguments; skipping generic_visit avoids
                     # emitting a spurious `unresolved_external:super` site on `super().prop`.
                     return
                 self.generic_visit(node)
 
-            def _record_property_read(self, node: ast.Attribute, as_read: bool = False):
-                access = self.outer.property_resolver.resolve(
-                    caller_id, node, shadowed_now(), as_read=as_read
-                )
+            def _record_property_access(self, node: ast.Attribute, as_read: bool = False):
+                resolver = self.outer.property_resolver
+                access = resolver.resolve(caller_id, node, shadowed_now(), as_read=as_read)
                 if not (access.is_resolved or access.is_unresolved):
                     return
                 is_in_loop = len(loop_stack) > 0
@@ -374,12 +381,13 @@ class CallGraph:
                 enclosing_loop_id = (
                     f"loop@{getattr(loop_stack[-1], 'lineno', node.lineno)}" if loop_stack else None
                 )
-                if access.getter is not None:
-                    getter = access.getter
+                kind = resolver.access_kind(node, as_read=as_read)
+                if access.accessor is not None:
+                    accessor = access.accessor
                     site = CallSite(
                         caller_id=caller_id,
-                        callee_id=getter.func_id,
-                        callee_name=f"{getter.name}",
+                        callee_id=accessor.func_id,
+                        callee_name=accessor.name,
                         lineno=node.lineno,
                         col_offset=node.col_offset,
                         is_in_loop=is_in_loop,
@@ -390,10 +398,11 @@ class CallGraph:
                         is_resolved=True,
                         call_node=None,
                         is_builtin=False,
+                        property_access=kind,
                     )
                     self.outer.call_sites.append(site)
-                    self.outer.adj_list.setdefault(caller_id, set()).add(getter.func_id)
-                    self.outer.reverse_adj_list.setdefault(getter.func_id, set()).add(caller_id)
+                    self.outer.adj_list.setdefault(caller_id, set()).add(accessor.func_id)
+                    self.outer.reverse_adj_list.setdefault(accessor.func_id, set()).add(caller_id)
                     self.outer.index.functions[caller_id].call_sites.append(site)
                     return
                 # A property of this name exists but the receiver or member is not
@@ -420,6 +429,7 @@ class CallGraph:
                     unresolved_reason=unresolved_reason_code(node.attr, access.reason),
                     call_node=None,
                     is_builtin=False,
+                    property_access=kind,
                 )
                 self.outer.call_sites.append(site)
                 self.outer.unresolved_calls.append(site)

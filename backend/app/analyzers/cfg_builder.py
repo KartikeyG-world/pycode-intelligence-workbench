@@ -53,6 +53,32 @@ def _is_atomic(node: ast.AST) -> bool:
     return isinstance(node, (ast.Name, ast.Constant))
 
 
+def _contains_yield(node: ast.AST) -> bool:
+    """Whether evaluating this node can suspend the current scope."""
+    if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp,
+                         ast.DictComp, ast.GeneratorExp)):
+        return False
+    if isinstance(node, (ast.Yield, ast.YieldFrom)):
+        return True
+    return any(_contains_yield(child) for child in ast.iter_child_nodes(node))
+
+
+def _has_yielding_branch(node: ast.AST) -> bool:
+    """Whether a conditional-expression branch inside this node can suspend."""
+    return any(
+        isinstance(child, ast.IfExp)
+        and (_contains_yield(child.body) or _contains_yield(child.orelse))
+        for child in ast.walk(node)
+    )
+
+
+_IFEXP_YIELD_LIMITATION = (
+    "conditional-expression branches containing yield expressions "
+    "are conservatively lowered; suspension behavior is not fully "
+    "modeled, so the affected generator CFG is partial"
+)
+
+
 class InternalTempRef(ast.Name):
     """Internal AST reference representing an already-evaluated temporary operand."""
 
@@ -538,22 +564,11 @@ class CFGBuilder:
 
         # Short-circuit expressions containing yields need conditional
         # suspension paths, which embedded-branch lowering cannot model.
-        def contains_yield(node):
-            if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp,
-                                 ast.DictComp, ast.GeneratorExp)):
-                return False
-            if isinstance(node, (ast.Yield, ast.YieldFrom)):
-                return True
-            return any(
-                contains_yield(child)
-                for child in ast.iter_child_nodes(node)
-            )
-
         def has_yielding_boolop(node):
             if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp,
                                  ast.DictComp, ast.GeneratorExp)):
                 return False
-            if isinstance(node, ast.BoolOp) and contains_yield(node):
+            if isinstance(node, ast.BoolOp) and _contains_yield(node):
                 return True
             return any(
                 has_yielding_boolop(child)
@@ -665,32 +680,25 @@ class CFGBuilder:
                 curr.add_statement(stmt)
                 continue
 
-            # Model generator suspension points before lowering the statement.
-            # Only expressions evaluated by this statement are inspected; nested
-            # statement bodies and nested generator scopes are handled separately.
-            for yield_node in self._get_statement_yields(stmt):
-                if isinstance(yield_node, ast.YieldFrom):
-                    curr = self._handle_delegation(yield_node, curr)
-                    continue
-                suspension = self._create_block(
-                    block_type="yield_suspension", label="yield suspension",
-                    lineno=getattr(yield_node, "lineno", getattr(stmt, "lineno", None)),
-                )
-                continuation = self._create_block(
-                    block_type="basic_block", label="resume after yield",
-                    lineno=getattr(yield_node, "lineno", getattr(stmt, "lineno", None)),
-                )
-                self._add_edge(curr.block_id, suspension.block_id, "yield_suspend", "generator suspended")
-                self._add_edge(suspension.block_id, continuation.block_id, "yield_resume", "next generator advancement")
-                curr = continuation
-
             # Check if this statement has an embedded branching expression requiring lowering
             branch_info = self._extract_first_branch(stmt)
             if branch_info is not None:
                 pre_stmts, branch_node, branch_temp, post_stmt = branch_info
 
-                # 1. Execute pre-statements in curr
+                # Assert messages and later chained-comparison operands may be
+                # skipped, which lowering does not represent.
+                skippable = [stmt.msg] if isinstance(stmt, ast.Assert) and stmt.msg else []
+                skippable += [
+                    operand for node in ast.walk(stmt)
+                    if isinstance(node, ast.Compare) for operand in node.comparators[1:]
+                ]
+                if any(_has_yielding_branch(node) for node in skippable):
+                    self._add_limitation(_IFEXP_YIELD_LIMITATION)
+
+                # 1. Execute pre-statements in curr. Yields after the branch stay
+                # in post_stmt and are modeled when it is built.
                 for pre in pre_stmts:
+                    curr = self._model_yields(pre, curr)
                     self._inspect_statement_expressions(pre)
                     curr.add_statement(pre)
 
@@ -708,6 +716,7 @@ class CFGBuilder:
                     if_node = ast.If(test=copy.deepcopy(branch_node.test), body=[assign_true], orelse=[assign_false])
                     ast.copy_location(if_node, branch_node)
                     if_node._decision_kind = "if_exp"
+                    curr = self._model_yields(if_node, curr)
 
                 elif isinstance(branch_node, ast.BoolOp):
                     first = branch_node.values[0]
@@ -742,6 +751,8 @@ class CFGBuilder:
                 join_block = self._handle_if(if_node, curr)
                 # Continue building remaining statements from join_block
                 return self._build_statements([post_stmt] + stmts[i+1:], current_block=join_block)
+
+            curr = self._model_yields(stmt, curr)
 
             # Standard statement dispatch
             if isinstance(stmt, ast.Return):
@@ -1112,6 +1123,24 @@ class CFGBuilder:
             return None
         return join_block
 
+    def _model_yields(self, stmt: ast.stmt, curr: BasicBlock) -> BasicBlock:
+        """Add suspend/resume paths for the yields this statement evaluates itself."""
+        for yield_node in self._get_statement_yields(stmt):
+            if isinstance(yield_node, ast.YieldFrom):
+                curr = self._handle_delegation(yield_node, curr)
+                continue
+            lineno = getattr(yield_node, "lineno", getattr(stmt, "lineno", None))
+            suspension = self._create_block(
+                block_type="yield_suspension", label="yield suspension", lineno=lineno,
+            )
+            continuation = self._create_block(
+                block_type="basic_block", label="resume after yield", lineno=lineno,
+            )
+            self._add_edge(curr.block_id, suspension.block_id, "yield_suspend", "generator suspended")
+            self._add_edge(suspension.block_id, continuation.block_id, "yield_resume", "next generator advancement")
+            curr = continuation
+        return curr
+
     def _get_statement_yields(self, stmt: ast.stmt) -> List[ast.AST]:
         """Return yield expressions evaluated by this statement, in evaluation order.
 
@@ -1137,11 +1166,14 @@ class CFGBuilder:
         elif isinstance(stmt, ast.AugAssign):
             roots.extend((stmt.target, stmt.value))
         elif isinstance(stmt, ast.If):
-            roots.append(stmt.test)
+            # _handle_if splits a conditional-expression test into nested ifs,
+            # which model each branch's yields on their own path.
+            test = stmt.test
+            while isinstance(test, ast.IfExp):
+                test = test.test
+            roots.append(test)
         elif isinstance(stmt, (ast.For, ast.AsyncFor)):
             roots.append(stmt.iter)
-        elif isinstance(stmt, ast.While):
-            roots.append(stmt.test)
         elif isinstance(stmt, ast.Assert):
             roots.append(stmt.test)
             if stmt.msg is not None:
@@ -1152,19 +1184,6 @@ class CFGBuilder:
             roots.append(stmt.subject)
 
         found = []
-
-        def contains_yield(node: ast.AST) -> bool:
-            if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp,
-                                 ast.DictComp, ast.GeneratorExp)):
-                return False
-
-            if isinstance(node, (ast.Yield, ast.YieldFrom)):
-                return True
-
-            return any(
-                contains_yield(child)
-                for child in ast.iter_child_nodes(node)
-            )
 
         def visit(node: ast.AST):
             if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp,
@@ -1177,7 +1196,7 @@ class CFGBuilder:
                 found.append(node)
                 return
 
-            if isinstance(node, ast.BoolOp) and contains_yield(node):
+            if isinstance(node, ast.BoolOp) and _contains_yield(node):
                 self._add_limitation(
                     "Yield expressions inside short-circuit Boolean expressions "
                     "are not modeled with conditional suspension paths; "
@@ -1188,12 +1207,8 @@ class CFGBuilder:
             if isinstance(node, ast.IfExp):
                 visit(node.test)
 
-                if contains_yield(node.body) or contains_yield(node.orelse):
-                    self._add_limitation(
-                        "conditional-expression branches containing yield expressions "
-                        "are conservatively lowered; suspension behavior is not fully "
-                        "modeled, so the affected generator CFG is partial"
-                    )
+                if _contains_yield(node.body) or _contains_yield(node.orelse):
+                    self._add_limitation(_IFEXP_YIELD_LIMITATION)
                     return
 
                 visit(node.body)
@@ -1204,15 +1219,6 @@ class CFGBuilder:
                 visit(child)
 
         for root in roots:
-            # A while condition is evaluated again on every loop iteration.
-            # The pre-statement suspension model cannot represent that path.
-            if isinstance(stmt, ast.While) and root is stmt.test and contains_yield(root):
-                self._add_limitation(
-                    "Yield expressions in while conditions are not modeled on "
-                    "the repeated loop-test path; the affected generator CFG is partial"
-                )
-                continue
-
             visit(root)
 
         return found
@@ -2266,6 +2272,23 @@ class CFGBuilder:
             self._add_edge(sb.block_id, false_target_id, edge_type="branch_false", label="False")
             return sb
 
+    def _build_yielding_loop_test(self, stmt: ast.While, curr: BasicBlock) -> Tuple[BasicBlock, str]:
+        """Evaluate a suspending while test on a path that every iteration re-enters.
+
+        Returns the block where evaluation finishes and the id of the block
+        that back edges and continue must target.
+        """
+        entry = self._create_block(block_type="basic_block", label="Loop Test", lineno=stmt.lineno)
+        self._add_edge(curr.block_id, entry.block_id, edge_type="fallthrough")
+        evaluate = ast.Assign(
+            targets=[ast.Name(id=self._next_expr_temp(), ctx=ast.Store())],
+            value=copy.deepcopy(stmt.test),
+        )
+        evaluate.is_synthetic = True
+        ast.copy_location(evaluate, stmt.test)
+        ast.fix_missing_locations(evaluate)
+        return self._build_statements([evaluate], current_block=entry), entry.block_id
+
     def _handle_loop(self, stmt: ast.stmt, curr: BasicBlock) -> BasicBlock:
         is_while = isinstance(stmt, ast.While)
         is_chained_while = (
@@ -2278,6 +2301,22 @@ class CFGBuilder:
         )
         is_decomposed_while = is_chained_while or is_boolop_chained_while
         self._record_decision("while" if is_while else "for", 1)
+
+        test_entry_id: Optional[str] = None
+        if is_while and _contains_yield(stmt.test):
+            short_circuits_yield = any(
+                (isinstance(node, ast.BoolOp) or (isinstance(node, ast.Compare) and len(node.ops) > 1))
+                and _contains_yield(node)
+                for node in ast.walk(stmt.test)
+            )
+            if short_circuits_yield:
+                self._add_limitation(
+                    "Yield expressions in while conditions with Boolean operators or chained "
+                    "comparisons are not modeled on the repeated loop-test path; "
+                    "the affected generator CFG is partial"
+                )
+            else:
+                curr, test_entry_id = self._build_yielding_loop_test(stmt, curr)
 
         header_block: Optional[BasicBlock] = None
         if not is_decomposed_while:
@@ -2332,7 +2371,7 @@ class CFGBuilder:
                 )
             self._add_edge(header_block.block_id, body_start.block_id, edge_type="loop_body", label="Loop")
             self._add_edge(header_block.block_id, exit_target_id, edge_type="loop_exit", label="Exit")
-            loop_header_id = header_block.block_id
+            loop_header_id = test_entry_id or header_block.block_id
 
         self.loop_stack.append(
             _LoopContext(

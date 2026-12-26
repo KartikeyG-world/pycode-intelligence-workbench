@@ -877,3 +877,28 @@ def test_growth_point_keys_match_frontend_curve_configs(analyzer):
     assert backend_keys == frontend_keys
     assert graph.active_complexity == "O(n²)"
     assert graph.active_complexity in frontend_keys
+
+
+@pytest.mark.parametrize("condition, body, expected", [
+    ("ready", "check_status()", "Unknown"),
+    ("True", "pass", "Unknown"),
+    ("n > 0", "n += 1", "Unknown"),
+    ("n > 0", "n -= 0", "Unknown"),
+    ("n > 0", "if ready:\n            n -= 1", "Unknown"),
+    ("n > 0", "other //= 2", "Unknown"),
+    ("n > 0", "n -= 1", "O(n)"),
+    ("i < n", "i = i + 2", "O(n)"),
+    ("0 < n", "n -= 1", "O(n)"),
+    ("n > 1", "n //= 2", "O(log n)"),
+    ("False", "pass", "O(1)"),
+])
+def test_while_bound_requires_progress(condition, body, expected):
+    import ast
+    from app.analyzers.loop_analyzer import LoopAnalyzer
+
+    tree = ast.parse(f"def run(n, ready, other):\n    i = 0\n    while {condition}:\n        {body}")
+    loop = LoopAnalyzer().analyze(tree)[0]
+    assert loop.complexity_class == expected
+    if expected == "Unknown":
+        assert loop.bound_symbol == "unknown"
+        assert "no proven finite iteration bound" in loop.reasoning

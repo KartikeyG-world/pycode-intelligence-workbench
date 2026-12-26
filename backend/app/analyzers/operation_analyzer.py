@@ -93,6 +93,7 @@ class OperationReport:
         self.has_quadratic_insert: bool = False
         self.has_repeated_sort_in_loop: bool = False
         self.has_string_concat_in_loop: bool = False
+        self.loop_additions: List[Tuple[ast.AugAssign, str]] = []
         self.has_list_copy: bool = False
         self.has_slice_in_loop: bool = False
         self.has_copy_in_loop: bool = False
@@ -1964,6 +1965,12 @@ class OperationAnalyzer:
                     target_type = current_env.get(target_name, "unknown") if target_name else "unknown"
                     val_type = LocalTypeInference.infer_expr_type(stmt.value, current_env, shadowed_names)
 
+                    # Numeric fragments do not establish string copying.
+                    if target_type == "str" or (
+                        target_type == "unknown" and val_type in ("str", "unknown")
+                    ):
+                        report.loop_additions.append((stmt, target_type))
+
                     # Only flag string concatenation if variable or value is confirmed str
                     if target_type == "str" or val_type == "str":
                         report.has_string_concat_in_loop = True
@@ -2030,7 +2037,13 @@ class OperationAnalyzer:
                     body_entry = pre_env.copy()
                     # Assigning the loop target overwrites the previous local type.
                     if isinstance(stmt.target, ast.Name):
-                        body_entry[stmt.target.id] = "unknown"
+                        body_entry[stmt.target.id] = (
+                            "int" if isinstance(stmt.iter, ast.Call)
+                            and isinstance(stmt.iter.func, ast.Name)
+                            and stmt.iter.func.id == "range"
+                            and "range" not in shadowed_names
+                            else "unknown"
+                        )
                     elif isinstance(stmt.target, (ast.Tuple, ast.List)):
                         for target in ast.walk(stmt.target):
                             if isinstance(target, ast.Name):

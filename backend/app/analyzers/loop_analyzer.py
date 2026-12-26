@@ -786,6 +786,11 @@ class LoopAnalyzer:
                     " " + "; ".join(deferred) + ". Interprocedural loop-bound effects are not modelled, "
                     "so no logarithmic bound is assumed (conservative fallback)."
                 )
+            elif var_modified:
+                reasoning += (
+                    f" Logarithmic update on '{var_modified}' does not control loop condition '{cond_str}', "
+                    "so conservative fallback is used."
+                )
 
         return LoopInfo(
             loop_id=loop_id,
@@ -794,9 +799,9 @@ class LoopAnalyzer:
             depth=depth,
             column=getattr(node, "col_offset", 0) + 1,
             parent_id=parent.loop_id if parent else None,
-            variable=var_modified,
+            variable=None if complexity_class != "O(log n)" else var_modified,
             iterable_str=cond_str,
-            bound_symbol=bound_symbol,
+            bound_symbol="n" if complexity_class != "O(log n)" else bound_symbol,
             complexity_class=complexity_class,
             reasoning=reasoning,
             is_halving=is_halving,
@@ -810,13 +815,16 @@ class LoopAnalyzer:
         is_doubling = False
         is_binary_search = False
         target_var = None
+        unrelated_target_var = None
 
         has_mid_calc = False
-        updates_low_or_high = False
+        updated_pointer_vars = set()
+        cond_vars = {n.id for n in ast.walk(while_node.test) if isinstance(n, ast.Name)}
 
-        # Only updates that run in this loop's own scope can bound it. Bodies of
-        # nested functions and lambdas are deferred, and assignments in a class
-        # body bind class attributes, so none of them update the loop variable.
+        # Only updates that run in this loop's own scope and directly affect a
+        # variable in the loop condition can justify a logarithmic bound. Bodies
+        # of nested functions and lambdas are deferred, and assignments in a
+        # class body bind class attributes, so none of them update loop state.
         for body_node in iter_scope_nodes([while_node]):
             if isinstance(body_node, ast.Assign):
                 for t in body_node.targets:
@@ -825,34 +833,49 @@ class LoopAnalyzer:
                         if name == "mid":
                             has_mid_calc = True
                         if name in ("low", "high", "left", "right"):
-                            updates_low_or_high = True
+                            updated_pointer_vars.add(name)
 
                         if isinstance(body_node.value, ast.BinOp):
                             if isinstance(body_node.value.op, (ast.FloorDiv, ast.Div, ast.RShift)):
                                 if isinstance(body_node.value.left, ast.Name) and body_node.value.left.id == name:
-                                    is_halving = True
-                                    target_var = name
+                                    if name in cond_vars:
+                                        is_halving = True
+                                        target_var = name
+                                    elif unrelated_target_var is None:
+                                        unrelated_target_var = name
                             elif isinstance(body_node.value.op, (ast.Mult, ast.LShift)):
                                 if isinstance(body_node.value.left, ast.Name) and body_node.value.left.id == name:
-                                    is_doubling = True
-                                    target_var = name
+                                    if name in cond_vars:
+                                        is_doubling = True
+                                        target_var = name
+                                    elif unrelated_target_var is None:
+                                        unrelated_target_var = name
 
             elif isinstance(body_node, ast.AugAssign):
                 if isinstance(body_node.target, ast.Name):
                     name = body_node.target.id
                     if isinstance(body_node.op, (ast.FloorDiv, ast.Div, ast.RShift)):
-                        is_halving = True
-                        target_var = name
+                        if name in cond_vars:
+                            is_halving = True
+                            target_var = name
+                        elif unrelated_target_var is None:
+                            unrelated_target_var = name
                     elif isinstance(body_node.op, (ast.Mult, ast.LShift)):
-                        is_doubling = True
-                        target_var = name
+                        if name in cond_vars:
+                            is_doubling = True
+                            target_var = name
+                        elif unrelated_target_var is None:
+                            unrelated_target_var = name
                     elif name in ("low", "high", "left", "right"):
-                        updates_low_or_high = True
+                        updated_pointer_vars.add(name)
 
-        if has_mid_calc and updates_low_or_high:
+        if has_mid_calc and (updated_pointer_vars & cond_vars):
             is_binary_search = True
             is_halving = True
             target_var = "search_interval"
+
+        if not (is_halving or is_doubling or is_binary_search):
+            return False, False, False, unrelated_target_var
 
         return is_halving, is_doubling, is_binary_search, target_var
 

@@ -2753,3 +2753,18 @@ class Checker:
         h_m = next(b for b in m_cfg.nodes.values() if b.label == "except AssertionError")
         assert any(e.source == rb_m.block_id and e.target == h_m.block_id and e.edge_type == "except_dispatch" for e in m_cfg.edges)
         assert not any(e.source == rb_m.block_id and e.target == m_cfg.exit_id for e in m_cfg.edges)
+
+
+def test_if_with_conditional_expression_test_builds():
+    tree = ast.parse("""
+def func(a, b, c):
+    if a if b else c:
+        work()
+""")
+
+    cfg = CFGBuilder.build_all(tree)["func@2"]
+
+    assert cfg.cyclomatic_status == "COMPLETE"
+    assert cfg.decision_points == {"if_exp": 1, "if": 2}
+    assert cfg.graph_cyclomatic == cfg.decision_cyclomatic == 4
+    assert cfg.unreachable_basic_blocks == 0

@@ -1493,7 +1493,7 @@ def while_else(n):
     assert len(else_rels) == 1
     assert else_rels[0].reduction_type == "linear_decrement"
     assert else_rels[0].branching_factor == 1
-    assert else_rels[0].solved_complexity.big_o == "O(n²)"
+    assert else_rels[0].solved_complexity.big_o == "O(n)"
     # The constant-false loop contributes no repeated body work; the else
     # suite makes one recursive call per invocation.
     assert analyzer.analyze(ast.parse(while_else)).time_complexity == "O(n)"

@@ -1275,6 +1275,43 @@ class FunctionIndex:
         target = dec.func if isinstance(dec, ast.Call) else dec
         return self.resolve_origin(target) in trusted
 
+    def _is_property_accessor(self, body: List[ast.stmt], accessor: ast.stmt) -> bool:
+        """Whether ``accessor`` is ``@name.setter``/``@name.deleter`` on a built-in property.
+
+        Proven only when the class body's latest binding of ``name`` before it
+        is a ``@property def name`` or another proven accessor of it.
+        """
+        name = accessor.name
+
+        def is_accessor(node: ast.AST) -> bool:
+            if len(node.decorator_list) != 1:
+                return False
+            dec = node.decorator_list[0]
+            return (
+                isinstance(dec, ast.Attribute)
+                and dec.attr in ("setter", "deleter")
+                and isinstance(dec.value, ast.Name)
+                and dec.value.id == name
+            )
+
+        if not is_accessor(accessor):
+            return False
+        is_property = False
+        for stmt in body:
+            if stmt is accessor:
+                break
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name == name:
+                is_property = (is_property and is_accessor(stmt)) or (
+                    len(stmt.decorator_list) == 1
+                    and self.is_trusted_decorator(stmt.decorator_list[0], frozenset({"builtins.property"}))
+                )
+            elif any(
+                getattr(node, "name", None) == name or name in bound_names(node)
+                for node in iter_binding_nodes([stmt], eager_annotations=self.eager_annotations)
+            ):
+                is_property = False
+        return is_property
+
     def decorator_executable_parts(self, dec: ast.AST, trusted: frozenset) -> List[ast.AST]:
         """Expressions of ``dec`` whose evaluation must be analysed.
 
@@ -1424,6 +1461,8 @@ class FunctionIndex:
                 )
 
                 if parent_scope_type == "class":
+                    if has_unknown_dec and self._is_property_accessor(body, stmt):
+                        has_unknown_dec = False
                     if "staticmethod" in decorators:
                         func_type = "static_method"
                     elif "classmethod" in decorators:

@@ -2003,6 +2003,18 @@ class CFGBuilder:
         return curr
 
     def _handle_if(self, stmt: ast.If, curr: BasicBlock) -> BasicBlock:
+        # Split a conditional-expression test first: the nested ifs own the
+        # blocks and decisions, so this statement adds none of its own.
+        if isinstance(stmt.test, ast.IfExp):
+            if_exp = stmt.test
+            s_true = ast.If(test=if_exp.body, body=stmt.body, orelse=stmt.orelse)
+            s_false = ast.If(test=if_exp.orelse, body=stmt.body, orelse=stmt.orelse)
+            lowered = ast.If(test=if_exp.test, body=[s_true], orelse=[s_false])
+            for node in (s_true, s_false, lowered):
+                ast.copy_location(node, stmt)
+            lowered._decision_kind = "if_exp"
+            return self._handle_if(lowered, curr)
+
         decision_kind = getattr(stmt, "_decision_kind", "if")
         self._record_decision(decision_kind, 1)
 
@@ -2028,14 +2040,6 @@ class CFGBuilder:
                 false_target_id=else_start.block_id,
             )
             self._add_edge(curr.block_id, entry_test.block_id, edge_type="fallthrough")
-        elif isinstance(stmt.test, ast.IfExp):
-            if_exp = stmt.test
-            s_true = ast.If(test=if_exp.body, body=stmt.body, orelse=stmt.orelse)
-            s_false = ast.If(test=if_exp.orelse, body=stmt.body, orelse=stmt.orelse)
-            lowered = ast.If(test=if_exp.test, body=[s_true], orelse=[s_false])
-            ast.copy_location(lowered, stmt)
-            lowered._decision_kind = "if_exp"
-            return self._handle_if(lowered, curr)
         else:
             self._inspect_statement_expressions(stmt)
             label_prefix = "if_exp" if decision_kind == "if_exp" else ("test" if decision_kind in ("and", "or") else "if")

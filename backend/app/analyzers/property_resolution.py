@@ -6,8 +6,8 @@ instance of a class whose lookup order reaches a built-in ``@property`` named
 getters to one read, so this module resolves the receiver first and then looks
 the member up through that receiver's class hierarchy.
 
-The same evidence covers a source class's custom descriptor (``__get__``) and
-its ``__getattr__`` fallback.
+The same evidence covers a source class's custom descriptor (``__get__``), its
+``__getattr__`` fallback and ``getattr(obj, "literal")``.
 
 The contract is conservative and nothing here executes or imports the
 analysed source:
@@ -197,6 +197,77 @@ class PropertyResolver:
         if receiver.kind == "unknown" or receiver.cls is None:
             return PropertyAccess(reason=receiver.reason)
         return self._resolve_member(receiver.cls, attr, exact=receiver.exact, strict=named)
+
+    def literal_getattr(
+        self, caller_id: str, call: ast.AST, shadowed: FrozenSet[str] = frozenset()
+    ) -> Optional[Tuple[ast.expr, str]]:
+        """``(receiver, name)`` when ``call`` is the built-in ``getattr`` with a literal name."""
+        if not (
+            isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.func.id == "getattr"
+            and len(call.args) in (2, 3)
+            and not call.keywords
+            and not any(isinstance(a, ast.Starred) for a in call.args)
+        ):
+            return None
+        name = call.args[1]
+        if not (isinstance(name, ast.Constant) and isinstance(name.value, str)):
+            return None
+        caller = self.index.functions.get(caller_id)
+        module = self.index.module_func
+        if (
+            "getattr" in shadowed
+            or "getattr" in self.index.name_origins
+            or "builtins.getattr" in self.index.reassigned_origins
+            or (caller is not None and caller.has_wildcard_import)
+            or (module is not None and module.has_wildcard_import)
+        ):
+            return None
+        return call.args[0], name.value
+
+    def resolve_getattr(
+        self, caller_id: str, expr: ast.expr, attr: str, shadowed: FrozenSet[str] = frozenset()
+    ) -> Optional[PropertyAccess]:
+        """What ``getattr(expr, attr)`` runs; ``None`` when that is not established."""
+        receiver = self._receiver(caller_id, expr, shadowed, frozenset())
+        if receiver.cls is None:
+            return None
+        if receiver.kind == "class":
+            hierarchy, complete = self._hierarchy(receiver.cls)
+            # An absent name would be looked up on the metaclass.
+            if not complete or not any(self._bindings_in_class(k).get(attr) for k in hierarchy):
+                return None
+        access = self._resolve_member(receiver.cls, attr, exact=receiver.exact)
+        if receiver.kind == "class" and access.getter is not None and access.getter.name != "__get__":
+            access = NO_GETTER
+        return None if access.is_unresolved else access
+
+    def resolve_getattr_method(
+        self, caller_id: str, expr: ast.expr, attr: str, shadowed: FrozenSet[str] = frozenset()
+    ) -> Optional[FunctionInfo]:
+        """The method ``getattr(expr, attr)(...)`` calls, when exactly one is proven."""
+        access = self.resolve_getattr(caller_id, expr, attr, shadowed)
+        if access is None or access.getter is not None:
+            return None
+        if self._dynamic_state or attr in self._stored_names:
+            return None
+        receiver = self._receiver(caller_id, expr, shadowed, frozenset())
+        hierarchy, _ = self._hierarchy(receiver.cls)
+        for klass in hierarchy:
+            bindings = self._bindings_in_class(klass).get(attr)
+            if not bindings:
+                continue
+            infos = self.index.class_methods.get((klass.class_id, attr), [])
+            if len(bindings) != 1 or not bindings[0][1] or len(infos) != 1:
+                return None
+            target = infos[0]
+            if target.node is not bindings[0][0] or target.has_unknown_decorator:
+                return None
+            if receiver.kind == "class" and target.func_type not in ("static_method", "class_method"):
+                return None
+            return target
+        return None
 
     # ------------------------------------------------- module-wide pre-scans
     def _scan_module(self) -> None:

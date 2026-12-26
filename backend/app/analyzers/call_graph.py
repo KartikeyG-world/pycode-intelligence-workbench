@@ -509,6 +509,22 @@ class CallGraph:
             def visit_Call(self, node: ast.Call):
                 immediate_lambdas.update(id(lam) for lam in _immediately_invoked_lambdas(node))
                 callee_info, unresolved_reason = self.outer.index.resolve_call(caller_id, node)
+                lookups = self.outer.property_resolver
+                # ``getattr(obj, "name")(...)`` calls the proven method.
+                lookup = lookups.literal_getattr(caller_id, node.func, shadowed_now())
+                if lookup is not None:
+                    target = lookups.resolve_getattr_method(caller_id, *lookup, shadowed_now())
+                    if target is not None:
+                        callee_info, unresolved_reason = target, None
+                # ``getattr(obj, "name")`` itself is constant work once it is
+                # proven what the lookup runs.
+                lookup = lookups.literal_getattr(caller_id, node, shadowed_now())
+                if lookup is not None:
+                    access = lookups.resolve_getattr(caller_id, *lookup, shadowed_now())
+                    if access is not None:
+                        unresolved_reason = "builtin:getattr"
+                        if access.getter is not None:
+                            self._record_getter(node, access.getter)
                 callee_name = self.outer._extract_callee_name(node.func)
                 delegation = None
                 if len(parent_stack) >= 2 and isinstance(parent_stack[-2], ast.YieldFrom):

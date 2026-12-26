@@ -1,6 +1,6 @@
 """Statically proven dynamic attribute lookups in the call graph (issue #288).
 
-Covers ``__getattr__`` and custom descriptors. An
+Covers ``__getattr__``, custom descriptors and ``getattr(obj, "literal")``. An
 edge exists only when both the receiver and what the lookup runs are proven;
 every near miss stays unresolved or silent. Nothing executes the analysed source.
 """
@@ -57,6 +57,14 @@ class Lazy:
 class Box:
     value = Lazy()
 """
+
+RUNNER = """
+class Runner:
+    def run(self, xs):
+        for x in xs:
+            pass
+"""
+
 
 # ------------------------------------------------------------------ __getattr__
 def test_missing_attribute_runs_getattr():
@@ -234,6 +242,48 @@ def probe(b: Box):
     return b.value
 """
     assert sites(code) == []
+
+
+# ---------------------------------------------------------------------- getattr
+def test_literal_getattr_call_reaches_the_method():
+    code = RUNNER + 'def probe(r: Runner, xs):\n    getattr(r, "run")(xs)\n'
+    assert sites(code) == ["Runner.run", "builtin:getattr"]
+    assert time_of(code) == "O(n)"
+
+
+def test_literal_getattr_of_a_property_runs_the_getter():
+    code = """
+class Box:
+    @property
+    def value(self):
+        return 1
+
+def probe(b: Box):
+    return getattr(b, "value")
+"""
+    assert sites(code) == ["Box.value", "builtin:getattr"]
+
+
+def test_literal_getattr_with_a_default_is_constant():
+    code = RUNNER + 'def probe(r: Runner):\n    return getattr(r, "missing", None)\n'
+    assert sites(code) == ["builtin:getattr"]
+    assert time_of(code) == "O(1)"
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [
+        "def probe(r: Runner, name, xs):\n    getattr(r, name)(xs)\n",
+        'def probe(r, xs):\n    getattr(r, "run")(xs)\n',
+        'def probe(r: Runner, getattr, xs):\n    getattr(r, "run")(xs)\n',
+        'def touch(o):\n    o.run = None\ndef probe(r: Runner, xs):\n    getattr(r, "run")(xs)\n',
+        "class Child(Runner):\n    def run(self, xs):\n        pass\n"
+        'def probe(r: Runner, xs):\n    getattr(r, "run")(xs)\n',
+    ],
+    ids=["dynamic-name", "unproven-receiver", "shadowed-getattr", "rebound", "overridden"],
+)
+def test_near_miss_getattr_calls_get_no_edge(probe):
+    assert "Runner.run" not in sites(RUNNER + probe)
 
 
 # -------------------------------------------------------------- cost and safety

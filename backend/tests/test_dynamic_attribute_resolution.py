@@ -244,6 +244,37 @@ def probe(b: Box):
     assert sites(code) == []
 
 
+# ------------------------------------------------------- aliases and rebinding
+def test_receiver_alias_keeps_the_evidence():
+    code = LAZY + "def probe(b: Box):\n    c = b\n    return c.value\n"
+    assert sites(code) == ["Lazy.__get__"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["Alias = Lazy\nclass Box:\n    value = Alias()\n", "shared = Lazy()\nclass Box:\n    value = shared\n"],
+    ids=["class-alias", "shared-instance"],
+)
+def test_aliased_descriptor_gets_no_edge(body):
+    code = "class Lazy:\n    def __get__(self, obj, owner):\n        return 1\n" + body
+    assert sites(code + "def probe(b: Box):\n    return b.value\n") == []
+
+
+@pytest.mark.parametrize(
+    ("rebinding", "reason"),
+    [
+        ("A = Lazy\nA.__get__ = None\n", "class_patched"),
+        ("setattr(Box, 'value', 3)\n", "class_patched"),
+        ("A = Box\nA.value = 3\n", "instance_attribute"),
+        ("class Box:\n    value = 1\n", "unproven_receiver"),
+    ],
+    ids=["get-patched-through-alias", "setattr", "written-through-alias", "class-redefined"],
+)
+def test_rebound_members_and_classes_are_unresolved(rebinding, reason):
+    code = LAZY + rebinding + "def probe(b: Box):\n    return b.value\n"
+    assert sites(code) == [f"unresolved_property:value:{reason}"]
+
+
 # ---------------------------------------------------------------------- getattr
 def test_literal_getattr_call_reaches_the_method():
     code = RUNNER + 'def probe(r: Runner, xs):\n    getattr(r, "run")(xs)\n'

@@ -190,7 +190,8 @@ def merge_sort(arr):
     # Linear merge work
     merged = []
     i = 0
-    while i < len(left):
+    limit = len(left)
+    while i < limit:
         merged.append(left[i])
         i += 1
     return merged
@@ -1493,7 +1494,9 @@ def while_else(n):
     assert else_rels[0].reduction_type == "linear_decrement"
     assert else_rels[0].branching_factor == 1
     assert else_rels[0].solved_complexity.big_o == "O(n²)"
-    assert analyzer.analyze(ast.parse(while_else)).time_complexity == "O(n²)"
+    # The constant-false loop contributes no repeated body work; the else
+    # suite makes one recursive call per invocation.
+    assert analyzer.analyze(ast.parse(while_else)).time_complexity == "O(n)"
 
     while_nested = """
 def while_nested(n):

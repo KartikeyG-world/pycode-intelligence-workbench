@@ -1,0 +1,280 @@
+"""Statically proven dynamic attribute lookups in the call graph (issue #288).
+
+Covers ``__getattr__`` and custom descriptors. An
+edge exists only when both the receiver and what the lookup runs are proven;
+every near miss stays unresolved or silent. Nothing executes the analysed source.
+"""
+import textwrap
+
+import pytest
+
+from app.analyzers.ast_parser import SafeASTParser
+from app.analyzers.call_graph import CallGraph
+from app.analyzers.complexity_analyzer import ComplexityAnalyzer
+from app.analyzers.function_index import FunctionIndex
+
+
+def _tree(code: str):
+    tree, err = SafeASTParser().parse_code(textwrap.dedent(code))
+    assert err is None
+    return tree
+
+
+def sites(code: str, caller: str = "probe"):
+    """One entry per call site of ``caller``: the callee's qualified name, or the reason."""
+    index = FunctionIndex.from_ast(_tree(code))
+    graph = CallGraph(index)
+    (cid,) = [f.func_id for f in index.functions.values() if f.qualified_name == caller]
+    return sorted(
+        index.functions[s.callee_id].qualified_name if s.is_resolved else s.unresolved_reason
+        for s in graph.call_sites
+        if s.caller_id == cid
+    )
+
+
+def time_of(code: str, name: str = "probe") -> str:
+    analyses = ComplexityAnalyzer().analyze(_tree(code)).function_analyses
+    return {f["name"]: f for f in analyses}[name]["time_complexity"]
+
+
+PROXY = """
+class Proxy:
+    def __init__(self, target):
+        self.target = target
+
+    def __getattr__(self, name):
+        return name
+
+    def known(self):
+        return 1
+"""
+
+LAZY = """
+class Lazy:
+    def __get__(self, obj, owner):
+        return 1
+
+class Box:
+    value = Lazy()
+"""
+
+# ------------------------------------------------------------------ __getattr__
+def test_missing_attribute_runs_getattr():
+    assert sites(PROXY + "def probe(p: Proxy):\n    return p.missing\n") == ["Proxy.__getattr__"]
+
+
+def test_inherited_getattr_is_found_through_the_mro():
+    code = PROXY + "class Child(Proxy):\n    pass\ndef probe():\n    return Child(1).missing\n"
+    assert sites(code).count("Proxy.__getattr__") == 1
+
+
+def test_calling_a_missing_attribute_keeps_the_call_unresolved():
+    got = sites(PROXY + "def probe(p: Proxy):\n    return p.missing()\n")
+    assert "Proxy.__getattr__" in got
+    assert len(got) == 2 and any(entry.startswith("dynamic_dispatch") for entry in got)
+
+
+@pytest.mark.parametrize("read", ["p.target", "p.known", "p.__class__"])
+def test_attributes_that_normal_lookup_finds_do_not_run_getattr(read):
+    assert sites(PROXY + f"def probe(p: Proxy):\n    return {read}\n") == []
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [
+        "def probe(p):\n    return p.missing\n",
+        "class Other:\n    pass\ndef probe(o: Other):\n    return o.missing\n",
+    ],
+    ids=["unproven", "unrelated"],
+)
+def test_receivers_that_cannot_reach_getattr_stay_silent(probe):
+    assert sites(PROXY + probe) == []
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "def touch(o):\n    o.missing = 1\n",
+        "def touch(o, name):\n    setattr(o, name, 1)\n",
+        "def touch(o, data):\n    o.__dict__.update(data)\n",
+    ],
+)
+def test_possible_instance_attribute_is_not_guessed(extra):
+    code = PROXY + extra + "def probe(p: Proxy):\n    return p.missing\n"
+    assert sites(code) == ["unresolved_property:missing:instance_attribute"]
+
+
+def test_subclass_that_may_override_getattr_is_unresolved():
+    code = PROXY + """
+class Child(Proxy):
+    def __getattr__(self, name):
+        return 2
+
+def probe(p: Proxy):
+    return p.missing
+"""
+    assert sites(code) == ["unresolved_property:missing:possible_override"]
+
+
+def test_ambiguous_receiver_is_unresolved():
+    code = PROXY + """
+class Other:
+    pass
+
+def probe(flag):
+    if flag:
+        obj = Proxy(1)
+    else:
+        obj = Other()
+    return obj.missing
+"""
+    got = sites(code)
+    assert "unresolved_property:missing:ambiguous_receiver" in got
+    assert "Proxy.__getattr__" not in got
+
+
+def test_getattribute_override_blocks_the_fallback():
+    code = PROXY + """
+class Child(Proxy):
+    def __getattribute__(self, name):
+        return 0
+
+def probe():
+    return Child(1).missing
+"""
+    assert "unresolved_property:missing:dynamic_attribute" in sites(code)
+
+
+def test_decorated_getattr_is_not_trusted():
+    code = """
+class Proxy:
+    @some_decorator
+    def __getattr__(self, name):
+        return name
+
+def probe(p: Proxy):
+    return p.missing
+"""
+    assert sites(code) == ["unresolved_property:missing:dynamic_member"]
+
+
+# ------------------------------------------------------------------ descriptors
+def test_non_data_descriptor_read_runs_get():
+    assert sites(LAZY + "def probe(b: Box):\n    return b.value\n") == ["Lazy.__get__"]
+
+
+def test_class_level_read_runs_get():
+    assert sites(LAZY + "def probe():\n    return Box.value\n") == ["Lazy.__get__"]
+
+
+def test_inherited_get_is_resolved():
+    code = """
+class Base:
+    def __get__(self, obj, owner):
+        return 1
+
+class Lazy(Base):
+    pass
+
+class Box:
+    value = Lazy()
+
+def probe(b: Box):
+    return b.value
+"""
+    assert sites(code) == ["Base.__get__"]
+
+
+def test_instance_write_shadows_a_non_data_descriptor():
+    code = LAZY + "def touch(b: Box):\n    b.value = 2\ndef probe(b: Box):\n    return b.value\n"
+    assert sites(code) == ["unresolved_property:value:instance_attribute"]
+
+
+def test_data_descriptor_wins_over_the_owners_own_writes():
+    code = """
+class Field:
+    def __get__(self, obj, owner):
+        return 1
+
+    def __set__(self, obj, value):
+        pass
+
+class Box:
+    value = Field()
+
+    def __init__(self):
+        self.value = 2
+
+def probe(b: Box):
+    return b.value
+"""
+    assert sites(code) == ["Field.__get__"]
+
+
+def test_patched_descriptor_is_unresolved():
+    code = LAZY + "Box.value = 3\ndef probe(b: Box):\n    return b.value\n"
+    assert sites(code) == ["unresolved_property:value:class_patched"]
+
+
+def test_unproven_receiver_of_a_descriptor_name_is_unresolved():
+    assert sites(LAZY + "def probe(b):\n    return b.value\n") == [
+        "unresolved_property:value:unproven_receiver"
+    ]
+
+
+def test_class_value_without_get_is_an_ordinary_attribute():
+    code = """
+class Plain:
+    pass
+
+class Box:
+    value = Plain()
+
+def probe(b: Box):
+    return b.value
+"""
+    assert sites(code) == []
+
+
+# -------------------------------------------------------------- cost and safety
+@pytest.mark.parametrize("hook", ["__getattr__", "__get__"])
+def test_cost_of_the_hook_reaches_the_reading_loop(hook):
+    params = "self, name" if hook == "__getattr__" else "self, obj, owner"
+    owner, read = ("Hook", "missing") if hook == "__getattr__" else ("Box", "value")
+    code = f"""
+class Hook:
+    def {hook}({params}):
+        for row in self.rows:
+            pass
+
+class Box:
+    value = Hook()
+
+def probe(o: {owner}, items):
+    for item in items:
+        o.{read}
+"""
+    assert time_of(code) not in ("O(1)", "O(n)")
+
+
+def test_analysed_hooks_are_never_executed(tmp_path):
+    marker = tmp_path / "executed"
+    code = f"""
+open({str(marker)!r}, "w")
+
+class Lazy:
+    def __get__(self, obj, owner):
+        open({str(marker)!r}, "w")
+
+class Box:
+    value = Lazy()
+
+    def __getattr__(self, name):
+        open({str(marker)!r}, "w")
+
+def probe(b: Box):
+    getattr(b, "value")
+    return b.missing
+"""
+    ComplexityAnalyzer().analyze(_tree(code))
+    assert not marker.exists()

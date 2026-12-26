@@ -31,6 +31,11 @@ from app.analyzers.stdlib_cost_model import (
     sequence_argument,
     sequence_time_bound,
 )
+from app.analyzers.itertools_cost_model import (
+    ItertoolsCostEstimate,
+    ItertoolsOrigins,
+    estimate_itertools_call,
+)
 from app.analyzers.string_method_costs import (
     STRING_METHODS,
     StringMethodCost,
@@ -518,6 +523,8 @@ class CostComposer:
         self.operation_reports: Dict[str, OperationReport] = {}
         self._sequence_operation_origins = SequenceOperationOrigins(index)
         self._sequence_operation_cache: Dict[int, Tuple[Optional[str], Optional[ast.expr], Optional[ComplexityClass], str]] = {}
+        self._itertools_origins = ItertoolsOrigins(index)
+        self._itertools_operation_cache: Dict[int, Tuple[Optional[str], Optional[ItertoolsCostEstimate]]] = {}
         # Lazily built indexes supporting len() receiver resolution. They are
         # derived from the immutable AST and the function index, so building
         # them never mutates analysis state.
@@ -1034,7 +1041,7 @@ class CostComposer:
                 c_cost, is_complete, explanation = self._resolve_call_site_cost(site)
                 if is_complete and c_cost.category not in ("unknown", "unsupported"):
                     known_classes.append(c_cost)
-                    if self._sequence_operation(site)[0] is not None:
+                    if self._sequence_operation(site)[0] is not None or self._itertools_operation(site)[0] is not None:
                         cost.detected_patterns.append(f"Line {site.lineno}: {explanation}")
         if recurrence_rel is not None and recurrence_rel.is_solved:
             rec_class = recurrence_rel.solved_complexity
@@ -4638,6 +4645,23 @@ class CostComposer:
             and (first.value.value is None or isinstance(first.value.value, (ast.Name, ast.Constant)))
         )
 
+    def _itertools_operation(
+        self, site: CallSite
+    ) -> Tuple[Optional[str], Optional[ItertoolsCostEstimate]]:
+        call = site.call_node
+        if call is None:
+            return None, None
+        if id(call) in self._itertools_operation_cache:
+            return self._itertools_operation_cache[id(call)]
+        origin = self._itertools_origins.resolve(site.caller_id, call)
+        if origin is None:
+            result: Tuple[Optional[str], Optional[ItertoolsCostEstimate]] = (None, None)
+        else:
+            is_mat = self._itertools_origins.is_immediately_materialized(call)
+            result = (origin, estimate_itertools_call(origin, call, is_materialized=is_mat))
+        self._itertools_operation_cache[id(call)] = result
+        return result
+
     def _sequence_operation(
         self, site: CallSite
     ) -> Tuple[Optional[str], Optional[ast.expr], Optional[ComplexityClass], str]:
@@ -4810,6 +4834,18 @@ class CostComposer:
             if sequence_cost is None:
                 return ComplexityClass.unknown(description), False, description
             return include_arguments(sequence_cost, description)
+
+        it_origin, it_estimate = self._itertools_operation(site)
+        if it_origin is not None:
+            if it_estimate is None:
+                description = f"Standard-library {it_origin}: unsupported argument shape or callback"
+                return ComplexityClass.unknown(description), False, description
+            description = f"Standard-library {it_estimate.detail}"
+            if it_estimate.is_materialized:
+                if it_estimate.materialization_time is None:
+                    return ComplexityClass.unknown(description), False, description
+                return include_arguments(it_estimate.materialization_time, description)
+            return include_arguments(it_estimate.construction_time, description)
 
         if site.is_resolved and site.callee_id:
             callee_info = self.index.functions.get(site.callee_id)

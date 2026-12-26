@@ -211,7 +211,7 @@ The same `PropertyResolver` uses the receiver and hierarchy evidence of §4.1.1.
 - **Custom descriptors**: a class-body assignment `name = SourceClass(...)`, where `SourceClass` has `__get__`, runs that `__get__` on instance and class reads. A non-data descriptor stays unresolved (`instance_attribute`) if an instance attribute could shadow it. A data descriptor (`__set__` or `__delete__`) stays unresolved (`class_patched`) if something other than `self` writes the name.
 - **`getattr(obj, "literal")`**: when the lookup is proven, `getattr` costs O(1) and adds an edge to the getter, `__get__` or `__getattr__` it runs. `getattr(obj, "name")(...)` resolves to the method only when the name is one direct definition and is never written as an attribute.
 - **Stays unresolved**: non-literal names, a shadowed `getattr`, unproven or ambiguous receivers, a subclass override, decorated hooks, `__getattribute__`, and patched classes. Writing through `__dict__`, `__setattr__`, `vars(obj)` or `setattr` with a computed name anywhere in the module blocks the cases that instance attributes could shadow.
-- **Limitations**: decorator-style descriptors (`@MyDescriptor def name`), `__set__`/`__delete__` cost, and attributes written by code outside the submitted source are not modelled.
+- **Limitations**: decorator-style descriptors (`@MyDescriptor def name`), descriptors assigned through an alias (`value = shared`, `value = Alias()`), `__set__`/`__delete__` cost, and attributes written by code outside the submitted source are not modelled.
 
 ### 4.2 Built-in and Container Operation Sets
 

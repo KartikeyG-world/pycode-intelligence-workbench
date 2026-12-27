@@ -8,7 +8,7 @@ from app.analyzers.ast_parser import SafeASTParser
 from app.analyzers.call_graph import CallGraph, CallSite
 from app.analyzers.complexity_analyzer import ComplexityAnalyzer
 from app.analyzers.complexity_classes import ComplexityClass
-from app.analyzers.function_index import FunctionIndex
+from app.analyzers.function_index import FunctionIndex, iter_scope_nodes
 from app.analyzers.provenance import collect_analysis_provenance
 from app.core.config import settings
 from app.core.python_version import format_target_python_version, validate_target_python_version
@@ -323,7 +323,11 @@ class ProjectAnalyzer:
                 mod.symbol_bindings.pop(stmt.target.id, None)
                 mod.raw_from_exports.pop(stmt.target.id, None)
             elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.Match)):
-                for sub in ast.walk(stmt):
+                # Compound suites bind names in the module scope, but nested
+                # def/class/lambda bodies belong to their own lexical scopes.
+                # Use the same scope-aware traversal as FunctionIndex so local
+                # imports in nested functions/classes cannot erase module imports.
+                for sub in iter_scope_nodes([stmt]):
                     if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                         mod.symbol_bindings.pop(sub.name, None)
                         mod.raw_from_exports.pop(sub.name, None)
@@ -338,6 +342,15 @@ class ProjectAnalyzer:
                                 bound = alias.asname or alias.name
                                 mod.symbol_bindings.pop(bound, None)
                                 mod.raw_from_exports.pop(bound, None)
+                    elif isinstance(sub, ast.Assign):
+                        for t in sub.targets:
+                            for n in ast.walk(t):
+                                if isinstance(n, ast.Name):
+                                    mod.symbol_bindings.pop(n.id, None)
+                                    mod.raw_from_exports.pop(n.id, None)
+                    elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name):
+                        mod.symbol_bindings.pop(sub.target.id, None)
+                        mod.raw_from_exports.pop(sub.target.id, None)
 
     def _resolve_reexports(
         self,

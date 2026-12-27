@@ -450,3 +450,125 @@ def test_entrypoint_aggregation_ignores_other_modules_module_scope():
     )
     assert "O(1)" in res.time_complexity
     assert "O(n)" not in res.time_complexity
+
+
+def _nested_scope_project(main_code):
+    return ProjectAnalyzeRequest(
+        title="Nested scope module bindings",
+        entrypoint="main.py",
+        files=[
+            ProjectFileInput(path="support.py", code="def process(value):\n    return value\n"),
+            ProjectFileInput(path="alternate.py", code="def process(value):\n    return value + 1\n"),
+            ProjectFileInput(path="main.py", code=main_code),
+        ],
+    )
+
+
+def _entry_process_edges(res):
+    return [
+        edge
+        for edge in res.cross_module_edges
+        if edge.caller_qualified_name == "entry" and edge.callee_name == "process"
+    ]
+
+
+def test_nested_function_import_does_not_erase_module_level_import():
+    # Exact reproduction from issue #275: wrapper's local import must not
+    # invalidate the module-level `from support import process` binding.
+    res = ProjectAnalyzer().analyze_project(
+        _nested_scope_project(
+            "from support import process\n"
+            "\n"
+            "if True:\n"
+            "    def wrapper():\n"
+            "        from alternate import process\n"
+            "        return process(1)\n"
+            "\n"
+            "def entry(value):\n"
+            "    return process(value)\n"
+        )
+    )
+    assert res.success is True
+    edges = _entry_process_edges(res)
+    assert len(edges) == 1
+    assert edges[0].is_resolved is True
+    assert edges[0].resolution_kind == "cross_module"
+    assert edges[0].callee_module == "support"
+
+
+def test_nested_async_function_import_and_definition_preserve_module_level_import():
+    res = ProjectAnalyzer().analyze_project(
+        _nested_scope_project(
+            "from support import process\n"
+            "\n"
+            "try:\n"
+            "    async def wrapper():\n"
+            "        from alternate import process\n"
+            "        def nested(value):\n"
+            "            return value + 1\n"
+            "        return await process(nested(1))\n"
+            "except ImportError:\n"
+            "    pass\n"
+            "\n"
+            "def entry(value):\n"
+            "    return process(value)\n"
+        )
+    )
+    assert res.success is True
+    edges = _entry_process_edges(res)
+    assert len(edges) == 1
+    assert edges[0].is_resolved is True
+    assert edges[0].callee_module == "support"
+
+
+def test_nested_class_body_import_preserves_module_level_import():
+    res = ProjectAnalyzer().analyze_project(
+        _nested_scope_project(
+            "from support import process\n"
+            "\n"
+            "if True:\n"
+            "    class Holder:\n"
+            "        from alternate import process\n"
+            "        wrapped = process\n"
+            "\n"
+            "def entry(value):\n"
+            "    return process(value)\n"
+        )
+    )
+    assert res.success is True
+    edges = _entry_process_edges(res)
+    assert len(edges) == 1
+    assert edges[0].is_resolved is True
+    assert edges[0].callee_module == "support"
+
+
+@pytest.mark.parametrize(
+    "rebinding",
+    [
+        "from alternate import process",
+        "def process(value):\n        return value + 1",
+        "class process:\n        pass",
+        "process = lambda value: value + 1",
+        "process: object = None",
+    ],
+    ids=["import", "function_def", "class_def", "assign", "ann_assign"],
+)
+def test_module_scope_rebinding_in_compound_suite_invalidates_import(rebinding):
+    res = ProjectAnalyzer().analyze_project(
+        _nested_scope_project(
+            "from support import process\n"
+            "\n"
+            "if True:\n"
+            f"    {rebinding}\n"
+            "\n"
+            "def entry(value):\n"
+            "    return process(value)\n"
+        )
+    )
+    assert res.success is True
+    # A genuine module-scope rebinding must invalidate the import binding so
+    # entry() can no longer be resolved to support.process.
+    assert not any(
+        edge.is_resolved and edge.callee_module == "support"
+        for edge in _entry_process_edges(res)
+    )

@@ -101,4 +101,67 @@ def test_from_import_alias_and_lazy_vs_materialized_product():
 ])
 def test_unsupported_or_opaque_itertools_calls_stay_unresolved(source):
     row = analyze(source)
-    assert row["time_complexity"] == "Unknown" or row["unresolved_costs"] or row["unresolved_calls"]
+    assert row["time_complexity"].startswith("Unknown") or row["unresolved_costs"] or row["unresolved_calls"]
+
+
+def test_for_loop_over_product_composes_quadratic_complexity():
+    row = analyze("""
+    import itertools
+    def run(a, b):
+        total = 0
+        for x, y in itertools.product(a, b):
+            total += 1
+        return total
+    """)
+    assert row["time_complexity"] in ("O(n^2)", "O(n²)")
+    assert any("for-loop consumes itertools.product" in p for p in row["patterns"])
+
+
+def test_for_loop_over_chain_composes_linear_complexity():
+    row = analyze("""
+    import itertools
+    def run(a, b):
+        total = 0
+        for item in itertools.chain(a, b):
+            total += 1
+        return total
+    """)
+    assert row["time_complexity"] == "O(n)"
+    assert any("for-loop consumes itertools.chain" in p for p in row["patterns"])
+
+
+def test_for_loop_over_finite_repeat_composes_constant_complexity():
+    row = analyze("""
+    import itertools
+    def run(x):
+        total = 0
+        for item in itertools.repeat(x, 5):
+            total += 1
+        return total
+    """)
+    assert row["time_complexity"] == "O(1)"
+    assert any("for-loop consumes itertools.repeat" in p for p in row["patterns"])
+
+
+def test_for_loop_over_unbounded_repeat_stays_unresolved():
+    row = analyze("""
+    import itertools
+    def run(x):
+        total = 0
+        for item in itertools.repeat(x):
+            total += 1
+        return total
+    """)
+    assert row["time_complexity"].startswith("Unknown")
+    assert row["unresolved_costs"]
+
+
+def test_shadowed_materializer_is_not_treated_as_builtin_list():
+    row = analyze("""
+    import itertools
+    def list(seq):
+        return seq
+    def run(a, b):
+        return list(itertools.product(a, b))
+    """)
+    assert not any("itertools.product: materialized" in p for p in row["patterns"])

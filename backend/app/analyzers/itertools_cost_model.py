@@ -323,17 +323,34 @@ class ItertoolsOrigins:
                         self._escaped_module = True
         return self._bindings
 
-    def is_immediately_materialized(self, call: ast.Call) -> bool:
+    def is_immediately_materialized(
+        self,
+        call: ast.Call,
+        shadowed_names: Optional[set[str]] = None,
+    ) -> bool:
         self._collect_bindings()
         parent = self._parents.get(id(call))
-        return (
+        if not (
             isinstance(parent, ast.Call)
             and isinstance(parent.func, ast.Name)
             and parent.func.id in _MATERIALIZERS
             and len(parent.args) == 1
             and parent.args[0] is call
             and not parent.keywords
-        )
+        ):
+            return False
+        name = parent.func.id
+        if shadowed_names is not None and name in shadowed_names:
+            return False
+        # Also guard against module-level/local rebinding even when shadowed_names isn't passed.
+        if self._bindings and name in self._bindings:
+            return False
+        return True
+
+    def is_consumed_by_for_loop(self, call: ast.Call) -> bool:
+        self._collect_bindings()
+        parent = self._parents.get(id(call))
+        return isinstance(parent, ast.For) and parent.iter is call
 
     def resolve(self, caller_id: str, call: ast.Call) -> Optional[str]:
         target = call.func.value if isinstance(call.func, ast.Attribute) else call.func

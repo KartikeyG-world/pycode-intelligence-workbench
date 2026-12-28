@@ -1371,6 +1371,59 @@ class CostComposer:
                 cost.confidence = base_conf
 
             max_combined = base_class
+            reasoning_additions: List[str] = []
+
+            # Integrate proven itertools yielded cardinality for direct `for x in itertools.<fn>(...):` loops.
+            itertools_loop_bounds: Dict[int, ComplexityClass] = {}
+            caller_info = self.index.functions.get(func_id)
+            if caller_info is not None and isinstance(caller_info.node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
+                loop_by_line = {l.lineno: l for l in loops if l.loop_type == "for"}
+                for node in ast.walk(caller_info.node):
+                    if not isinstance(node, ast.For) or not isinstance(node.iter, ast.Call):
+                        continue
+                    it_origin = self._itertools_origins.resolve(func_id, node.iter)
+                    if it_origin is None:
+                        continue
+                    estimate = estimate_itertools_call(it_origin, node.iter, is_materialized=False)
+                    loop_info = loop_by_line.get(node.lineno)
+                    depth = max(1, loop_info.depth if loop_info is not None else 1)
+                    if estimate is None or estimate.yielded_bound is None:
+                        reason = (
+                            f"{it_origin} consumed by for-loop on line {node.lineno} has unbounded or unresolved cardinality"
+                        )
+                        cost.unresolved_costs.append({
+                            "operation": it_origin,
+                            "line": node.lineno,
+                            "context": "loop",
+                            "loop_depth": depth,
+                            "reason": reason,
+                        })
+                        cost.confidence = "LOW"
+                        cost.cost_model_complete = False
+                        cost.analysis_complete = False
+                        cost.analysis_status = "PARTIAL"
+                        cost.limitations.append(reason)
+                        reasoning_additions.append(reason + ".")
+                    else:
+                        yield_class = ComplexityClass.from_big_o(estimate.yielded_bound)
+                        outer_depth = max(0, depth - 1)
+                        total_iter_class = (
+                            ComplexityClass.multiply(ComplexityClass.polynomial(float(outer_depth)), yield_class)
+                            if outer_depth > 0
+                            else yield_class
+                        )
+                        itertools_loop_bounds[node.lineno] = total_iter_class
+                        if len(loops) == 1 and loop_info is not None and loop_info.depth == 1:
+                            # Replace the generic iterable fallback O(n) with the proven yielded cardinality.
+                            max_combined = total_iter_class
+                        else:
+                            max_combined = ComplexityClass.dominant_of(max_combined, total_iter_class)
+                        cost.detected_patterns.append(
+                            f"Line {node.lineno}: for-loop consumes {it_origin} yielding {estimate.yielded_bound} item(s)"
+                        )
+                        reasoning_additions.append(
+                            f"For-loop on line {node.lineno} iterates over {it_origin} ({estimate.yielded_bound} yielded items)."
+                        )
 
             has_sync_loop = any(l.loop_type in ("for", "while") for l in loops)
 
@@ -1392,7 +1445,7 @@ class CostComposer:
                     if has_sync_loop:
                         max_combined = ComplexityClass.dominant_of(max_combined, ComplexityClass.polynomial(2.0))
                     cost.detected_patterns.append("List insert(0, ...) inside loop (O(n²))" if has_sync_loop else "List insert(0, ...) inside loop")
-            reasoning_additions: List[str] = []
+            # Note: reasoning_additions is initialized above the itertools loop-cardinality block.
             string_loop_bounds: Optional[Dict[Tuple[str, int], ComplexityClass]] = None
             for site in self.call_graph.call_sites:
                 if site.caller_id == func_id and site.is_in_loop:
@@ -4657,7 +4710,13 @@ class CostComposer:
         if origin is None:
             result: Tuple[Optional[str], Optional[ItertoolsCostEstimate]] = (None, None)
         else:
-            is_mat = self._itertools_origins.is_immediately_materialized(call)
+            parent_node = self._itertools_origins._parents.get(id(call))
+            shadowed = (
+                self._shadowed_names_for_caller(site.caller_id, parent_node)
+                if isinstance(parent_node, ast.Call)
+                else set()
+            )
+            is_mat = self._itertools_origins.is_immediately_materialized(call, shadowed_names=shadowed)
             result = (origin, estimate_itertools_call(origin, call, is_materialized=is_mat))
         self._itertools_operation_cache[id(call)] = result
         return result

@@ -1138,3 +1138,107 @@ def test_deep_local_call_chain_does_not_exhaust_recursion_limit():
     )
     assert res.success is True
     assert _cycle_lims(res.limitations) == []
+
+def test_imported_class_dispatch_composes_inherited_method_cost():
+    result = ProjectAnalyzer().analyze_project(_project([
+        ("pkg/__init__.py", "from .workers import Worker as Public\n"),
+        ("pkg/workers.py", """
+class Base:
+    def scan(self, items):
+        for item in items:
+            pass
+
+class Worker(Base):
+    @classmethod
+    def build(cls):
+        pass
+
+    @staticmethod
+    def ready():
+        return True
+
+class Other:
+    def scan(self, items):
+        pass
+"""),
+        ("main.py", """
+from pkg import Public as W
+import pkg.workers as workers
+import pkg
+
+def run(items):
+    worker = W()
+    W.build()
+    pkg.Public.build()
+    workers.Worker.ready()
+    workers.Other().scan(items)
+    for item in items:
+        worker.scan(items)
+"""),
+    ]))
+    assert result.success
+    assert not result.unresolved_calls
+    assert result.time_complexity == "O(n²)"
+    assert len(result.cross_module_edges) == 5
+    assert {(e.callee_module, e.callee_name) for e in result.cross_module_edges} == {
+        ("pkg.workers", "Base.scan"), ("pkg.workers", "Worker.build"),
+        ("pkg.workers", "Worker.ready"), ("pkg.workers", "Other.scan"),
+    }
+
+
+def test_imported_class_constructor_and_override_are_never_executed():
+    result = ProjectAnalyzer().analyze_project(_project([
+        ("workers.py", """
+raise RuntimeError("never import submitted code")
+class Base:
+    def run(self): pass
+class Worker(Base):
+    def __init__(self, value): self.value = value
+    def run(self): return self.value
+"""),
+        ("main.py", "import workers\nw = workers.Worker(1)\nw.run()\n"),
+    ]))
+    assert result.success
+    assert {e.callee_name for e in result.cross_module_edges if e.is_resolved} == {
+        "Worker.__init__", "Worker.run",
+    }
+
+
+@pytest.mark.parametrize("body", [
+    "def f(w): return w.run()",
+    "def f(W): return W().run()",
+    "def f(): return W.run()",
+    "def f(items): return [W().run() for W in items]",
+    "def f():\n    w = W()\n    setattr(w, 'run', other)\n    w.run()",
+    "def f():\n    w = W()\n    w = other\n    w.run()",
+    "def f(flag):\n    if flag: w = W()\n    w.run()",
+    "def f():\n    w.run()\n    w = W()",
+    "def f():\n    w = W()\n    w.run = other\n    w.run()",
+    "from other import Worker as W\nW().run()",
+    "from other import *\nW().run()",
+    "def f(): return getattr(W(), 'run')()",
+])
+def test_imported_method_requires_proven_receiver(body):
+    code = "class Worker:\n    def run(self): pass\n"
+    result = ProjectAnalyzer().analyze_project(_project([
+        ("workers.py", code), ("other.py", code),
+        ("main.py", "from workers import Worker as W\n" + body + "\n"),
+    ]))
+    assert result.success and result.unresolved_calls
+    assert not any(e.is_resolved and e.callee_name.endswith(".run") for e in result.cross_module_edges)
+
+
+@pytest.mark.parametrize("declaration", [
+    "class Worker(Unknown):\n    def run(self): pass",
+    "class Worker:\n    @property\n    def run(self): pass",
+    "class Worker:\n    def __new__(cls): return other\n    def run(self): pass",
+    "class Worker:\n    def __getattribute__(self, key): pass\n    def run(self): pass",
+    "class Worker:\n    def run(self): pass\n    def run(self): pass",
+])
+def test_imported_method_rejects_dynamic_dispatch(declaration):
+    result = ProjectAnalyzer().analyze_project(_project([
+        ("workers.py", declaration + "\n"),
+        ("main.py", "from workers import Worker\nWorker().run()\n"),
+    ]))
+    assert result.success and result.unresolved_calls
+    assert not any(e.is_resolved and e.callee_name.endswith(".run") for e in result.cross_module_edges)

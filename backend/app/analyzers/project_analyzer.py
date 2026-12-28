@@ -9,7 +9,7 @@ from app.analyzers.ast_parser import SafeASTParser
 from app.analyzers.call_graph import CallGraph, CallSite
 from app.analyzers.complexity_analyzer import ComplexityAnalyzer
 from app.analyzers.complexity_classes import ComplexityClass
-from app.analyzers.function_index import FunctionIndex
+from app.analyzers.function_index import FunctionIndex, bound_names, iter_binding_nodes
 from app.analyzers.provenance import collect_analysis_provenance
 from app.core.config import settings
 from app.core.python_version import format_target_python_version, validate_target_python_version
@@ -27,10 +27,29 @@ from app.schemas.multi_module import (
 
 @dataclass(frozen=True)
 class _SymbolBinding:
-    kind: str  # "function" | "module" | "external"
+    kind: str  # class, function, module, implicit_constructor or external
     module_name: Optional[str] = None
     func_id: Optional[str] = None
     qualified_name: Optional[str] = None
+
+
+def _unique_bindings(body: List[ast.stmt]) -> Dict[str, Optional[ast.AST]]:
+    """Only a single unconditional binding can prove a receiver or import."""
+    direct = set(body)
+    bindings: Dict[str, Optional[ast.AST]] = {}
+    for node in iter_binding_nodes(body):
+        if isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names):
+            return {}
+        names = bound_names(node)
+        if isinstance(node, ast.comprehension):
+            names = [item.id for item in ast.walk(node.target) if isinstance(item, ast.Name)]
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names = [node.name]
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            names = node.names
+        for name in names:
+            bindings[name] = node if node in direct and name not in bindings else None
+    return bindings
 
 
 @dataclass
@@ -48,6 +67,10 @@ class _ModuleRecord:
     unresolved_imports: List[Dict[str, Any]] = field(default_factory=list)
     resolved_import_lines: Set[int] = field(default_factory=set)
     symbol_bindings: Dict[str, _SymbolBinding] = field(default_factory=dict)
+    bindings_by_scope: Dict[str, Dict[str, Optional[ast.AST]]] = field(default_factory=dict)
+    proven_classes: Set[ast.ClassDef] = field(default_factory=set)
+    implicit_constructors: List[CallSite] = field(default_factory=list)
+    changed_attributes: Set[str] = field(default_factory=set)
     raw_from_exports: Dict[str, Tuple[str, str, int]] = field(default_factory=dict)
 
 
@@ -231,6 +254,14 @@ class ProjectAnalyzer:
         if not isinstance(mod.tree, ast.Module):
             return
 
+        mod.bindings_by_scope["<module>"] = _unique_bindings(mod.tree.body)
+        for node in ast.walk(mod.tree):
+            if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                mod.changed_attributes.add(node.attr)
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"setattr", "delattr"}:
+                attr = node.args[1] if len(node.args) > 1 else None
+                mod.changed_attributes.add(attr.value if isinstance(attr, ast.Constant) and isinstance(attr.value, str) else "*")
+
         for stmt in mod.tree.body:
             lineno = getattr(stmt, "lineno", 1)
             if isinstance(stmt, ast.Import):
@@ -355,6 +386,15 @@ class ProjectAnalyzer:
                                 mod.symbol_bindings.pop(bound, None)
                                 mod.raw_from_exports.pop(bound, None)
 
+    def _class_binding(self, mod: _ModuleRecord, name: str) -> Optional[_SymbolBinding]:
+        declaration = mod.bindings_by_scope["<module>"].get(name)
+        if not isinstance(declaration, ast.ClassDef):
+            return None
+        cls = mod.index.resolve_visible_class("<module>", name)
+        if cls and cls.node is declaration:
+            return _SymbolBinding("class", mod.module_name, qualified_name=name)
+        return None
+
     def _resolve_reexports(
         self,
         local_modules: Dict[str, _ModuleRecord],
@@ -381,12 +421,19 @@ class ProjectAnalyzer:
                             qualified_name=fn_match[1],
                         )
                         break
+                    resolved = self._class_binding(curr_mod, curr_sym)
+                    if resolved:
+                        break
                     if curr_sym in curr_mod.symbol_bindings:
                         b = curr_mod.symbol_bindings[curr_sym]
-                        if b.kind == "function":
+                        if b.kind == "function" or (
+                            b.kind == "class" and isinstance(curr_mod.bindings_by_scope["<module>"].get(curr_sym), ast.ImportFrom)
+                        ):
                             resolved = b
                         break
                     if curr_sym in curr_mod.raw_from_exports:
+                        if not isinstance(curr_mod.bindings_by_scope["<module>"].get(curr_sym), ast.ImportFrom):
+                            break
                         next_mod, next_sym, _ = curr_mod.raw_from_exports[curr_sym]
                         curr_mod_name, curr_sym = next_mod, next_sym
                         continue
@@ -404,6 +451,111 @@ class ProjectAnalyzer:
                         }
                     )
 
+    def _imported_class(
+        self, mod: _ModuleRecord, expr: ast.expr, modules: Dict[str, _ModuleRecord],
+        scope_id: str,
+    ) -> Optional[_SymbolBinding]:
+        parts = _dotted_call_parts(expr)
+        if not parts:
+            return None
+        root = parts[0]
+        caller = mod.index.functions[scope_id]
+        if scope_id != "<module>" and (root in mod.bindings_by_scope[scope_id] or root in caller.parameters):
+            return None
+        source = mod.bindings_by_scope["<module>"].get(root)
+        if not isinstance(source, (ast.Import, ast.ImportFrom)):
+            return None
+        if scope_id == "<module>" and source.lineno >= expr.lineno:
+            return None
+        binding = mod.symbol_bindings.get(root)
+        if not binding or not binding.module_name:
+            return None
+        if binding.kind == "class" and len(parts) == 1:
+            return binding
+        if binding.kind == "module" and len(parts) >= 2:
+            owner = modules.get(".".join([binding.module_name, *parts[1:-1]]))
+            if owner and parts[-1] not in mod.changed_attributes:
+                name = parts[-1]
+                exported = owner.symbol_bindings.get(name)
+                if (exported and exported.kind == "class"
+                        and isinstance(owner.bindings_by_scope["<module>"].get(name), ast.ImportFrom)):
+                    return exported
+                return self._class_binding(owner, name)
+        return None
+
+    def _project_method(
+        self, mod: _ModuleRecord, site: CallSite, modules: Dict[str, _ModuleRecord]
+    ) -> Optional[_SymbolBinding]:
+        """Follow a direct class reference or a single dominating construction."""
+        caller = mod.index.functions.get(site.caller_id)
+        if not caller or not site.call_node:
+            return None
+        func = site.call_node.func
+        if site.caller_id not in mod.bindings_by_scope:
+            if not isinstance(caller.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return None
+            if caller.parent_scope_id in mod.index.functions and caller.parent_scope_id != "<module>":
+                return None
+            mod.bindings_by_scope[site.caller_id] = _unique_bindings(caller.node.body)
+        scope = mod.bindings_by_scope[site.caller_id]
+        binding = self._imported_class(mod, func, modules, site.caller_id)
+        constructor = binding is not None
+        if constructor:
+            receiver = site.call_node
+            attr = "__init__"
+        elif isinstance(func, ast.Attribute):
+            receiver = func.value
+            attr = func.attr
+        else:
+            return None
+        if isinstance(receiver, ast.Name):
+            if receiver.id in caller.parameters:
+                return None
+            assignment = scope.get(receiver.id)
+            if isinstance(assignment, (ast.Assign, ast.AnnAssign)):
+                targets = assignment.targets if isinstance(assignment, ast.Assign) else [assignment.target]
+                if (
+                    not any(isinstance(t, ast.Name) and t.id == receiver.id for t in targets)
+                    or (assignment.end_lineno or assignment.lineno) >= receiver.lineno
+                    or not isinstance(assignment.value, ast.Call)
+                ):
+                    return None
+                receiver = assignment.value
+        instance = isinstance(receiver, ast.Call)
+        if not constructor:
+            expr = receiver.func if isinstance(receiver, ast.Call) else receiver
+            binding = self._imported_class(mod, expr, modules, site.caller_id)
+        if not binding or binding.kind != "class" or not binding.module_name:
+            return None
+        owner = modules[binding.module_name]
+        cls = owner.index.resolve_visible_class("<module>", binding.qualified_name or "")
+        if not cls or owner is mod:
+            return None
+        unsafe = {"*", attr, "__getattribute__", "__new__", "__class__", "__bases__", cls.name}
+        if unsafe & mod.changed_attributes or unsafe & owner.changed_attributes:
+            return None
+        mro = owner.index.static_class_mro(cls)
+        if not mro:
+            return None
+        owner.proven_classes.update(base.node for base in mro)
+        if instance:
+            if any(
+                owner.index.class_methods.get((base.class_id, "__new__"))
+                or "__new__" in base.rebound_attributes for base in mro
+            ):
+                return None
+            if constructor and not any(
+                owner.index.class_methods.get((base.class_id, "__init__"))
+                or "__init__" in base.rebound_attributes for base in mro
+            ):
+                if not site.call_node.args and not site.call_node.keywords:
+                    return _SymbolBinding("implicit_constructor", owner.module_name)
+                return None
+        target = owner.index.resolve_method_in_mro(cls, attr)
+        if not target or (not instance and target.func_type not in {"class_method", "static_method"}):
+            return None
+        return _SymbolBinding("function", owner.module_name, target.func_id, target.qualified_name)
+
     def _resolve_call_site(
         self,
         mod: _ModuleRecord,
@@ -419,6 +571,24 @@ class ProjectAnalyzer:
         if caller_info is not None and site.caller_id != "<module>":
             shadowed_locals = set(getattr(caller_info, "parameters", [])) | set(
                 getattr(caller_info, "local_variables", set())
+            )
+
+        method = self._project_method(mod, site, local_modules)
+        if method and method.kind == "implicit_constructor":
+            mod.implicit_constructors.append(site)
+            return None
+        if method:
+            return CrossModuleCallEdge(
+                caller_module=mod.module_name,
+                caller_id=site.caller_id,
+                caller_qualified_name=caller_qname,
+                callee_module=method.module_name,
+                callee_id=method.func_id,
+                callee_name=method.qualified_name,
+                lineno=site.lineno,
+                col_offset=site.col_offset,
+                is_resolved=True,
+                resolution_kind="cross_module",
             )
 
         func_node = site.call_node.func
@@ -823,6 +993,22 @@ class ProjectAnalyzer:
             mod = local_modules[mod_name]
             resolved_sites = resolved_keys_by_mod.get(mod_name, set())
             resolved_cost_keys = resolved_cost_keys_by_mod.get(mod_name, set())
+
+            # Default object construction has no user function to add to the graph.
+            for site in mod.implicit_constructors:
+                resolved_sites.add((site.caller_id, site.lineno, site.col_offset))
+                resolved_cost_keys.add((site.lineno, site.callee_name))
+
+            # Plain class declarations have no unmodelled definition-time cost.
+            safe_classes = {
+                f"Unsupported construct: ClassDef at line {node.lineno}"
+                for node in mod.proven_classes
+                if not node.decorator_list and not node.keywords
+                and not mod.index.class_definition_has_work(node)
+            }
+            mod.analysis.unsupported_patterns = [
+                pat for pat in mod.analysis.unsupported_patterns if pat not in safe_classes
+            ]
 
             if mod.resolved_import_lines:
                 mod.analysis.unsupported_patterns = [

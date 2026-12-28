@@ -310,6 +310,7 @@ def get_history_trends(
         )
 
     records = []
+    seen_record_ids = set()
 
     for requested_id in submission_ids:
         result = (
@@ -331,6 +332,13 @@ def get_history_trends(
                 detail="One or more requested analysis runs were not found.",
             )
 
+        if result.id in seen_record_ids:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Duplicate analysis run IDs are not allowed.",
+            )
+
+        seen_record_ids.add(result.id)
         records.append(result)
 
     return HistoryTrendsService.build(records)

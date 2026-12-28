@@ -49,6 +49,26 @@ def test_history_trends_returns_ordered_runs_and_metric_points(client: TestClien
         )
 
 
+def test_history_trends_rejects_submission_id_and_result_id_for_same_run(
+    client: TestClient,
+):
+    run_id = _create_analysis_run(
+        client, "Canonical duplicate", "def canonical():\n    return 1\n"
+    )
+    detail = client.get(f"/api/history/{run_id}")
+    assert detail.status_code == 200, detail.text
+    result_id = detail.json()["id"]
+    assert result_id != run_id
+
+    response = client.post(
+        "/api/history/trends",
+        json={"submission_ids": [run_id, result_id]},
+    )
+
+    assert response.status_code == 422
+    assert "Duplicate" in response.text
+
+
 def test_history_trends_rejects_duplicate_run_ids(client: TestClient):
     run_id = _create_analysis_run(
         client, "Duplicate test", "def duplicate():\n    return 1\n"

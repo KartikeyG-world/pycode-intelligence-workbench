@@ -107,7 +107,7 @@ def _loop_index(cost: "FunctionCost") -> Dict[str, LoopInfo]:
 
 
 def _loop_bound_class(loop: LoopInfo) -> Optional[ComplexityClass]:
-    if loop.loop_type == "async_for" or loop.bound_symbol == "unknown":
+    if loop.bound_symbol == "unknown":
         return None
     notation = loop.complexity_class or "Unknown"
     symbol = (loop.bound_symbol or "").strip()
@@ -253,7 +253,7 @@ def _call_composition(
             f"Unresolved operation excluded from proven bounds; known contribution remains "
             f"{known} and the analysis is PARTIAL."
         )
-    if site.is_in_async_loop:
+    if site.is_in_async_loop and loop_multiplier_class is None:
         return (
             f"Inside async/dynamic iteration at depth {max(1, loop_depth)}; iteration "
             "cardinality is unresolved, so this contribution is not bounded."
@@ -295,10 +295,13 @@ def _call_evidence(
 ) -> CostEvidence:
     call_cost, complete, description = composer._resolve_call_site_cost(site)
     depth = max(1, site.loop_depth) if site.is_in_loop else 0
-    loop_multiplier_class = _call_loop_context(cost, site)
+    loop_multiplier_class = (
+        composer.async_loop_multiplier(site, cost.loops)
+        if site.is_in_async_loop else _call_loop_context(cost, site)
+    )
     bound = (
         "Unknown"
-        if not complete or site.is_in_async_loop
+        if not complete or (site.is_in_async_loop and loop_multiplier_class is None)
         else call_cost.big_o
     )
     arguments = _clip_list(site.arg_descriptions)
@@ -352,7 +355,7 @@ def _call_evidence(
 
     if source_kind == "unresolved":
         confidence = "LOW"
-    elif site.is_in_async_loop:
+    elif site.is_in_async_loop and loop_multiplier_class is None:
         confidence = "LOW"
         limitations = _clip_list(
             limitations + ["Asynchronous iteration cardinality is unknown at this call site."]
@@ -408,7 +411,7 @@ def _loop_evidence(cost: "FunctionCost", loop: LoopInfo) -> CostEvidence:
     loop_index = _loop_index(cost)
     own_bound = _loop_bound_class(loop)
     bound = own_bound.big_o if own_bound is not None else (loop.complexity_class or "Unknown")
-    unknown_bound = own_bound is None or loop.loop_type == "async_for"
+    unknown_bound = own_bound is None
     multiplier = _class_to_multiplier(
         _cumulative_loop_class(loop, loop_index)
     )
@@ -427,7 +430,9 @@ def _loop_evidence(cost: "FunctionCost", loop: LoopInfo) -> CostEvidence:
                 "Enclosing loop bound is unresolved; no proven loop multiplier is reported."
             ]
         )
-    if loop.loop_type == "async_for":
+    if loop.async_bound:
+        limitations.extend(loop.async_bound.limitations)
+    if loop.loop_type == "async_for" and unknown_bound:
         limitations = _clip_list(
             limitations
             + ["Asynchronous iteration cardinality cannot be bounded statically."]

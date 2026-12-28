@@ -1,7 +1,8 @@
 import ast
 from typing import List, Dict, Any, Optional, Set, Tuple
 
-from app.analyzers.function_index import iter_scope_nodes
+from app.analyzers.function_index import FunctionIndex, iter_scope_nodes
+from app.analyzers.generator_delegation import AsyncBound, DelegationResolver, fixed_range_count
 
 
 def _has_own_break(loop: ast.AST) -> bool:
@@ -29,7 +30,9 @@ class LoopInfo:
         dependent_degree: float = 1.0,
         has_break: bool = False,
         column: int = 0,
+        async_bound: Optional[AsyncBound] = None,
     ):
+        self.async_bound = async_bound
         self.loop_id = loop_id
         self.loop_type = loop_type
         self.lineno = lineno
@@ -50,7 +53,7 @@ class LoopInfo:
         self.children: List["LoopInfo"] = []
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        result = {
             "loop_id": self.loop_id,
             "type": self.loop_type,
             "lineno": self.lineno,
@@ -69,6 +72,16 @@ class LoopInfo:
             "has_break": self.has_break,
             "children": [child.to_dict() for child in self.children],
         }
+
+        if self.loop_type == "async_for":
+            bound = self.async_bound
+            result.update(
+                bound_status=bound.status if bound else "unresolved",
+                iteration_bound=bound.count if bound else None,
+                bound_provenance=bound.provenance if bound else None,
+                bound_limitations=list(bound.limitations) if bound else [self.reasoning],
+            )
+        return result
 
     def compute_tree_complexity(self) -> Any:
         """Calculates the combined asymptotic complexity of this loop and all nested children."""
@@ -108,10 +121,27 @@ class LoopAnalyzer:
         self._len_is_bound_anywhere: bool = False
         self._len_binding_cache: Dict[int, bool] = {}
 
-    def analyze(self, tree: ast.AST, skip_nested_functions: bool = False, module_tree: Optional[ast.Module] = None) -> List[LoopInfo]:
+    def analyze(
+        self, tree: ast.AST, skip_nested_functions: bool = False,
+        module_tree: Optional[ast.Module] = None,
+        async_bounds: Optional[Dict[ast.expr, AsyncBound]] = None,
+    ) -> List[LoopInfo]:
         self.loops = []
         self._loop_counter = 0
         self._root = tree
+        self._async_bounds = async_bounds if async_bounds is not None else {}
+        # Standalone callers may not have built the pipeline's call graph.
+        module = module_tree if module_tree is not None else tree
+        if (async_bounds is None and isinstance(module, ast.Module)
+                and any(isinstance(n, ast.AsyncFor) for n in ast.walk(tree))):
+            index = FunctionIndex.from_ast(module)
+            resolver = DelegationResolver(index)
+            for fid, info in index.functions.items():
+                for node in iter_scope_nodes(info.node.body):
+                    if isinstance(node, ast.AsyncFor):
+                        bound = resolver.async_bound(fid, node.iter)
+                        if bound is not None:
+                            self._async_bounds[node.iter] = bound
 
         scope_key = id(tree)
         if scope_key in self._scope_shadow_cache:
@@ -227,9 +257,15 @@ class LoopAnalyzer:
 
         has_break = _has_own_break(node)
 
-        bound_symbol = "unknown"
-        complexity_class = "Unknown"
-        reasoning = f"Asynchronous iteration over '{iterable_str}' with statically unbounded cardinality."
+        bound = self._async_bounds.get(node.iter)
+        if bound is not None:
+            if any(isinstance(n, (ast.Break, ast.Return, ast.Raise)) for n in iter_scope_nodes(node.body)):
+                bound = AsyncBound(bound.count, bound.provenance,
+                                   bound.limitations + ("The consumer may exit early.",))
+            qualifier = "at most" if bound.limitations else "exactly"
+            reasoning = f"Asynchronous iteration over '{iterable_str}': {qualifier} {bound.count} items ({bound.provenance})."
+        else:
+            reasoning = f"Asynchronous iteration over '{iterable_str}' has no proven finite source."
 
         return LoopInfo(
             loop_id=loop_id,
@@ -240,8 +276,9 @@ class LoopAnalyzer:
             parent_id=parent.loop_id if parent else None,
             variable=var_name,
             iterable_str=iterable_str,
-            bound_symbol=bound_symbol,
-            complexity_class=complexity_class,
+            async_bound=bound,
+            bound_symbol="constant" if bound else "unknown",
+            complexity_class="O(1)" if bound else "Unknown",
             reasoning=reasoning,
             is_dependent_on_outer=False,
             dependent_degree=1.0,
@@ -680,7 +717,7 @@ class LoopAnalyzer:
                 # Whatever the step's sign, at most |stop - start| iterations
                 return fixed(abs(stop_v - start_v), "Fixed range of at most {count} iterations.")
             # ceil((stop - start) / step), clamped at zero
-            return fixed(max(0, -((start_v - stop_v) // step_v)), "Fixed range of {count} iterations.")
+            return fixed(fixed_range_count(start_v, stop_v, step_v), "Fixed range of {count} iterations.")
 
         if step_v is not None and step_v > 0:
             if stop_v is not None:

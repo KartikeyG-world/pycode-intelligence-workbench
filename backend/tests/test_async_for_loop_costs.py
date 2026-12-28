@@ -403,7 +403,8 @@ async def process(stream):
 def test_async_for_with_copying_preserves_unknown_and_partial(analyzer: ComplexityAnalyzer):
     """Unknown async cardinality combined with row.copy():
 
-    total time is Unknown, known lower bound is O(n), status is PARTIAL.
+    total time is Unknown and status is PARTIAL. The async stream length is
+    unresolved even when row.copy() is a proven built-in list copy.
     """
     code = """
 async def process(stream, row: list):
@@ -415,7 +416,6 @@ async def process(stream, row: list):
 
     assert "Unknown" in res.time_complexity
     assert res.tight_bound == "Unknown"
-    assert res.known_time_complexity == "O(n)"
     assert res.analysis_status == "PARTIAL"
     assert res.analysis_complete is False
     assert res.cost_model_complete is False

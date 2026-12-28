@@ -1,8 +1,9 @@
 """Bounded, zero-execution multi-module static analyzer for local Python projects."""
 
 import ast
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from app.analyzers.ast_parser import SafeASTParser
 from app.analyzers.call_graph import CallGraph, CallSite
@@ -10,6 +11,8 @@ from app.analyzers.complexity_analyzer import ComplexityAnalyzer
 from app.analyzers.complexity_classes import ComplexityClass
 from app.analyzers.function_index import FunctionIndex
 from app.analyzers.provenance import collect_analysis_provenance
+from app.core.config import settings
+from app.core.python_version import format_target_python_version, validate_target_python_version
 from app.schemas.analysis import AnalyzeResponse, SyntaxErrorInfo
 from app.schemas.multi_module import (
     MAX_PROJECT_AST_NODES,
@@ -143,7 +146,11 @@ def _proven_enclosing_loop_factor(
 
 
 def _tarjan_cycles(nodes: List[str], adj: Dict[str, Set[str]]) -> List[List[str]]:
-    """Return all cyclic SCCs (size > 1 or self-loop) in deterministic sorted order."""
+    """Return all cyclic SCCs (size > 1 or self-loop) in deterministic sorted order.
+
+    Uses an explicit work stack rather than Python call-stack recursion so deep
+    call chains within accepted project AST limits cannot hit RecursionError.
+    """
     index_counter = 0
     indices: Dict[str, int] = {}
     lowlink: Dict[str, int] = {}
@@ -151,36 +158,47 @@ def _tarjan_cycles(nodes: List[str], adj: Dict[str, Set[str]]) -> List[List[str]
     stack: List[str] = []
     cycles: List[List[str]] = []
 
-    def strongconnect(v: str) -> None:
+    def visit(v: str) -> Tuple[str, Iterator[str]]:
         nonlocal index_counter
         indices[v] = index_counter
         lowlink[v] = index_counter
         index_counter += 1
         stack.append(v)
         on_stack.add(v)
-
-        for w in sorted(adj.get(v, ())):
-            if w not in indices:
-                strongconnect(w)
-                lowlink[v] = min(lowlink[v], lowlink[w])
-            elif w in on_stack:
-                lowlink[v] = min(lowlink[v], indices[w])
-
-        if lowlink[v] == indices[v]:
-            scc: List[str] = []
-            while True:
-                w = stack.pop()
-                on_stack.remove(w)
-                scc.append(w)
-                if w == v:
-                    break
-            scc.sort()
-            if len(scc) > 1 or (len(scc) == 1 and scc[0] in adj.get(scc[0], ())):
-                cycles.append(scc)
+        return v, iter(sorted(adj.get(v, ())))
 
     for node in sorted(nodes):
-        if node not in indices:
-            strongconnect(node)
+        if node in indices:
+            continue
+        work: List[Tuple[str, Iterator[str]]] = [visit(node)]
+        while work:
+            v, neighbors = work[-1]
+            descended = False
+            for w in neighbors:
+                if w not in indices:
+                    work.append(visit(w))
+                    descended = True
+                    break
+                elif w in on_stack:
+                    lowlink[v] = min(lowlink[v], indices[w])
+            if descended:
+                continue
+
+            work.pop()
+            if lowlink[v] == indices[v]:
+                scc: List[str] = []
+                while True:
+                    w = stack.pop()
+                    on_stack.remove(w)
+                    scc.append(w)
+                    if w == v:
+                        break
+                scc.sort()
+                if len(scc) > 1 or (len(scc) == 1 and scc[0] in adj.get(scc[0], ())):
+                    cycles.append(scc)
+            if work:
+                parent = work[-1][0]
+                lowlink[parent] = min(lowlink[parent], lowlink[v])
 
     cycles.sort()
     return cycles
@@ -503,9 +521,46 @@ class ProjectAnalyzer:
         total_ast_nodes = 0
         local_modules: Dict[str, _ModuleRecord] = {}
 
+        effective_target_version = (
+            request.target_python_version
+            if request.target_python_version is not None
+            else settings.DEFAULT_TARGET_PYTHON_VERSION
+        )
+        if effective_target_version is not None:
+            try:
+                parsed_target = validate_target_python_version(effective_target_version)
+                effective_target_version = (
+                    format_target_python_version(parsed_target)
+                    if parsed_target is not None
+                    else None
+                )
+            except ValueError as e:
+                return ProjectAnalyzeResponse(
+                    success=False,
+                    title=request.title or "Untitled Project",
+                    file_count=len(request.files),
+                    total_bytes=total_bytes,
+                    total_ast_nodes=0,
+                    time_complexity="N/A",
+                    space_complexity="N/A",
+                    confidence="LOW",
+                    analysis_status="UNSUPPORTED",
+                    limitations=[f"Unsupported target Python syntax version: {e}"],
+                    provenance=collect_analysis_provenance(),
+                    error=SyntaxErrorInfo(
+                        line=1,
+                        column=1,
+                        message=str(e),
+                        snippet=None,
+                    ),
+                )
+
         # 1. Parse every file safely with bounded AST node count
         for f in request.files:
-            tree, syntax_error = self.parser.parse_code(f.code)
+            tree, syntax_error = self.parser.parse_code(
+                f.code,
+                target_python_version=effective_target_version,
+            )
             if syntax_error is not None or tree is None:
                 return ProjectAnalyzeResponse(
                     success=False,
@@ -518,7 +573,9 @@ class ProjectAnalyzer:
                     confidence="LOW",
                     analysis_status="UNSUPPORTED",
                     limitations=[f"Failed to parse '{f.path}': {syntax_error.message if syntax_error else 'Unknown error'}"],
-                    provenance=collect_analysis_provenance(),
+                    provenance=collect_analysis_provenance(
+                        target_python_syntax_version=effective_target_version
+                    ),
                     error=syntax_error,
                 )
 
@@ -538,7 +595,9 @@ class ProjectAnalyzer:
                     limitations=[
                         f"Total project AST node count ({total_ast_nodes}) exceeded limit ({MAX_PROJECT_AST_NODES})."
                     ],
-                    provenance=collect_analysis_provenance(),
+                    provenance=collect_analysis_provenance(
+                        target_python_syntax_version=effective_target_version
+                    ),
                     error=SyntaxErrorInfo(
                         line=1,
                         column=1,
@@ -550,7 +609,9 @@ class ProjectAnalyzer:
             index = FunctionIndex.from_ast(tree)
             call_graph = CallGraph(index)
             analysis = self.complexity_analyzer.analyze(tree)
-            analysis.provenance = collect_analysis_provenance()
+            analysis.provenance = collect_analysis_provenance(
+                target_python_syntax_version=effective_target_version
+            )
 
             local_modules[mod_name] = _ModuleRecord(
                 path=f.path,
@@ -594,7 +655,9 @@ class ProjectAnalyzer:
                         limitations=[
                             f"Cross-module graph edge count exceeded limit ({MAX_PROJECT_GRAPH_EDGES})."
                         ],
-                        provenance=collect_analysis_provenance(),
+                        provenance=collect_analysis_provenance(
+                            target_python_syntax_version=effective_target_version
+                        ),
                     )
                 edge = self._resolve_call_site(mod, site, local_modules)
                 if edge is None:
@@ -628,11 +691,53 @@ class ProjectAnalyzer:
                 fn_space_costs[(mod_name, fid)] = ComplexityClass.from_big_o(s_str)
 
         call_adj: Dict[str, Set[str]] = {}
+        for mod_name, mod in local_modules.items():
+            for caller_id, callees in mod.call_graph.adj_list.items():
+                if not callees:
+                    continue
+                src = f"{mod_name}::{caller_id}"
+                dsts = call_adj.setdefault(src, set())
+                for callee_id in callees:
+                    dsts.add(f"{mod_name}::{callee_id}")
         for edge, _ in resolved_edges_with_sites:
+            if not edge.callee_module or not edge.callee_id:
+                continue
             src = f"{edge.caller_module}::{edge.caller_id}"
             dst = f"{edge.callee_module}::{edge.callee_id}"
             call_adj.setdefault(src, set()).add(dst)
-        cross_module_call_cycles = _tarjan_cycles(list(call_adj.keys()), call_adj)
+        all_call_cycles = _tarjan_cycles(list(call_adj.keys()), call_adj)
+        cross_module_call_cycles = [
+            cycle
+            for cycle in all_call_cycles
+            if len({node.split("::", 1)[0] for node in cycle}) > 1
+        ]
+        cycle_node_ids: Set[str] = {
+            node for cycle in cross_module_call_cycles for node in cycle
+        }
+        cycle_modules: Set[str] = {
+            node.split("::", 1)[0] for node in cycle_node_ids
+        }
+        cycle_reaching_nodes: Set[str] = set(cycle_node_ids)
+        if cycle_node_ids:
+            reverse_call_adj: Dict[str, Set[str]] = {}
+            for src, dsts in call_adj.items():
+                for dst in dsts:
+                    reverse_call_adj.setdefault(dst, set()).add(src)
+            queue: deque[str] = deque(cycle_node_ids)
+            while queue:
+                curr = queue.popleft()
+                for caller in reverse_call_adj.get(curr, ()):
+                    if caller not in cycle_reaching_nodes:
+                        cycle_reaching_nodes.add(caller)
+                        queue.append(caller)
+        cycle_affected_funcs: Set[Tuple[str, str]] = {
+            (mod_id, func_id)
+            for node in cycle_reaching_nodes
+            for mod_id, func_id in (node.split("::", 1),)
+        }
+        cycle_affected_modules: Set[str] = {
+            mod_id for mod_id, _ in cycle_affected_funcs
+        }
 
         loop_indexes: Dict[str, Dict[str, Dict[str, Any]]] = {
             mod_name: _index_loops(mod.analysis.loops)
@@ -707,7 +812,10 @@ class ProjectAnalyzer:
                 f"Circular local imports detected: {', '.join(' -> '.join(c) for c in circular_imports)}."
             )
         if cross_module_call_cycles:
-            limitations.append("Cross-module recursive call cycle detected; complexity bound is conservative.")
+            cycle_desc = "; ".join(", ".join(cycle) for cycle in cross_module_call_cycles)
+            limitations.append(
+                f"Cross-module recursive call cycle detected ({cycle_desc}); complexity bound is conservative."
+            )
         if has_unresolved_loop_bound:
             limitations.append("Cross-module call inside loop with unproven iteration bound; lower bound only.")
 
@@ -760,13 +868,18 @@ class ProjectAnalyzer:
                         s_cls = fn_space_costs[(mod_name, fid)]
                         fa["known_time_complexity"] = t_cls.big_o
                         fa["known_space_complexity"] = s_cls.big_o
-                        if not any(
-                            u.get("caller_id") == fid for u in mod.analysis.unresolved_calls
-                        ) and fa.get("analysis_status") == "PARTIAL":
+                        if (
+                            (mod_name, fid) not in cycle_affected_funcs
+                            and not any(
+                                u.get("caller_id") == fid for u in mod.analysis.unresolved_calls
+                            )
+                            and fa.get("analysis_status") == "PARTIAL"
+                        ):
                             fa["time_complexity"] = t_cls.big_o
                             fa["space_complexity"] = s_cls.big_o
                 if (
-                    mod.analysis.analysis_status == "PARTIAL"
+                    mod_name not in cycle_affected_modules
+                    and mod.analysis.analysis_status == "PARTIAL"
                     and not mod.analysis.unresolved_calls
                     and not mod.analysis.unresolved_costs
                     and not mod.analysis.unsupported_patterns
@@ -783,6 +896,25 @@ class ProjectAnalyzer:
                 tagged = f"[{mod_name}] {mod_lim}"
                 if tagged not in limitations:
                     limitations.append(tagged)
+            if mod_name in cycle_modules:
+                mod_cycles = [
+                    cycle
+                    for cycle in cross_module_call_cycles
+                    if any(node.split("::", 1)[0] == mod_name for node in cycle)
+                ]
+                mod_cycle_desc = "; ".join(", ".join(cycle) for cycle in mod_cycles)
+                mod_cycle_lim = (
+                    f"Cross-module recursive call cycle detected ({mod_cycle_desc}); "
+                    "complexity bound is conservative."
+                )
+                if mod_cycle_lim not in mod.analysis.limitations:
+                    mod.analysis.limitations.append(mod_cycle_lim)
+            elif mod_name in cycle_affected_modules:
+                caller_cycle_lim = (
+                    "Calls into a cross-module recursive call cycle; complexity bound is conservative."
+                )
+                if caller_cycle_lim not in mod.analysis.limitations:
+                    mod.analysis.limitations.append(caller_cycle_lim)
 
             module_summaries.append(
                 ModuleAnalysisSummary(
@@ -810,7 +942,14 @@ class ProjectAnalyzer:
                 if (m_name, fid) in fn_time_costs:
                     all_time_classes.append(fn_time_costs[(m_name, fid)])
                     all_space_classes.append(fn_space_costs[(m_name, fid)])
-            if not mod.analysis.function_analyses:
+            # Module-scope execution is independent of function costs. When a
+            # module has both top-level work and function definitions, the
+            # known module complexity is the module-scope result and must still
+            # enter the project aggregate.
+            if (
+                not mod.analysis.function_analyses
+                or mod.analysis.analysis_scope == "module"
+            ):
                 all_time_classes.append(ComplexityClass.from_big_o(mod.analysis.known_time_complexity or "O(1)"))
                 all_space_classes.append(ComplexityClass.from_big_o(mod.analysis.known_space_complexity or "O(1)"))
 
@@ -863,5 +1002,7 @@ class ProjectAnalyzer:
             unresolved_calls=unresolved_calls,
             modules=module_summaries,
             limitations=limitations,
-            provenance=collect_analysis_provenance(),
+            provenance=collect_analysis_provenance(
+                target_python_syntax_version=effective_target_version
+            ),
         )

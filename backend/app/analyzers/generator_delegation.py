@@ -1,4 +1,4 @@
-"""Static evidence for direct ``yield from`` delegation (issue #202).
+"""Static evidence for direct ``yield from`` delegation and finite async sources.
 
 Only syntax and the existing function index are inspected. No iterator is
 created or advanced. A proven generator call describes full *potential*
@@ -21,6 +21,7 @@ class Delegation:
 
 UNKNOWN = Delegation("unknown", "delegate iterator and advancement cost are not proven")
 _DYNAMIC_NAMESPACE = {"globals", "locals", "vars", "eval", "exec"}
+_ASYNC_NAMESPACE_RISKS = _DYNAMIC_NAMESPACE | {"setattr", "delattr", "__globals__"}
 
 
 def _integer(node: ast.AST) -> Optional[int]:
@@ -39,7 +40,7 @@ def _scalar_literal(node: ast.AST) -> bool:
     )
 
 
-def _arguments_fit(call: ast.Call, fn: ast.FunctionDef) -> bool:
+def _arguments_fit(call: ast.Call, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     """Check explicit argument binding without constructing a Python signature."""
     if any(isinstance(arg, ast.Starred) for arg in call.args) or any(kw.arg is None for kw in call.keywords):
         return False
@@ -65,6 +66,25 @@ def _arguments_fit(call: ast.Call, fn: ast.FunctionDef) -> bool:
     return all(arg.arg in bound for arg in required)
 
 
+@dataclass(frozen=True)
+class AsyncBound:
+    """Count of items available on normal exhaustion of a fresh generator."""
+    count: int
+    provenance: str
+    limitations: tuple[str, ...] = ()
+
+    @property
+    def status(self) -> str:
+        return "bounded" if self.limitations else "exact"
+
+
+def fixed_range_count(start: int, stop: Optional[int] = None, step: int = 1) -> int:
+    """Exact count for a nonzero stride, without materializing the range."""
+    if stop is None:
+        start, stop = 0, start
+    return max(0, -((start - stop) // step))
+
+
 class DelegationResolver:
     """Shared evidence for call-graph costs and CFG delegation summaries."""
 
@@ -73,6 +93,8 @@ class DelegationResolver:
         self._namespace_scanned = False
         self._dynamic_namespace = False
         self._declared_elsewhere: set[str] = set()
+        self._unsafe_async_names: set[str] = set()
+        self._async_reflection = False
 
     def _scan_namespace(self) -> None:
         if self._namespace_scanned:
@@ -83,6 +105,15 @@ class DelegationResolver:
             self._dynamic_namespace = True
             return
         for n in ast.walk(root):
+            # Type parameters can shadow a function or range in a hidden
+            # annotation scope. Attribute writes may patch the module itself.
+            self._unsafe_async_names.update(p.name for p in getattr(n, "type_params", ()))
+            if isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)):
+                self._unsafe_async_names.add(n.attr)
+            if ((isinstance(n, ast.Name) and n.id in _ASYNC_NAMESPACE_RISKS)
+                    or (isinstance(n, ast.Attribute) and n.attr in _ASYNC_NAMESPACE_RISKS)
+                    or (isinstance(n, ast.alias) and n.name in _ASYNC_NAMESPACE_RISKS)):
+                self._async_reflection = True
             if isinstance(n, (ast.Global, ast.Nonlocal)):
                 self._declared_elsewhere.update(n.names)
             elif isinstance(n, ast.Name) and n.id == "__builtins__":
@@ -108,15 +139,18 @@ class DelegationResolver:
             and not any(origin in ("builtins", f"builtins.{name}") for origin in self.index.reassigned_origins)
         )
 
-    def _local_generator(self, caller_id: str, call: ast.Call) -> Optional[str]:
+    def _local_generator(
+        self, caller_id: str, call: ast.Call, *, asynchronous: bool = False
+    ) -> Optional[str]:
         self._scan_namespace()
         if self._dynamic_namespace or self.index.wildcard_import_positions or not isinstance(call.func, ast.Name):
             return None
         name = call.func.id
         target, _ = self.index.resolve_call(caller_id, call)
         if (
-            target is None or not target.is_generator or target.is_conditional
-            or not isinstance(target.node, ast.FunctionDef) or target.node.decorator_list
+            target is None or target.is_conditional
+            or not (target.is_async_generator if asynchronous else target.is_generator)
+            or target.node.decorator_list
             or len(self.index.name_to_funcs.get(name, [])) != 1
             or name in self.index.name_to_classes or name in self._declared_elsewhere
             or not _arguments_fit(call, target.node)
@@ -141,6 +175,89 @@ class DelegationResolver:
                 parent = klass.parent_scope_id if klass else None
             scope = self.index.functions.get(parent)
         return None
+
+    def async_bound(
+        self, caller_id: str, value: ast.expr, *, allow_forward: bool = True
+    ) -> Optional[AsyncBound]:
+        """Prove a fixed source or a single local pass-through wrapper."""
+        if not isinstance(value, ast.Call):
+            return None
+        target = self._local_generator(caller_id, value, asynchronous=True)
+        if target is None:
+            return None
+        info = self.index.functions[target]
+        # A private name can be mangled by the enclosing class.
+        if self._async_reflection or info.name in self._unsafe_async_names or info.name.startswith("__"):
+            return None
+        fn = info.node
+        body = fn.body
+        if ast.get_docstring(fn, clean=False) is not None:
+            body = body[1:]
+
+        def yields_once(stmt: ast.stmt, variable: Optional[str] = None) -> bool:
+            if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Yield):
+                return False
+            item = stmt.value.value
+            return (item is None or _scalar_literal(item)
+                    or (isinstance(item, ast.Name) and item.id == variable))
+
+        if body and all(yields_once(stmt) for stmt in body):
+            return AsyncBound(len(body), f"{target}: unconditional literal yields")
+        if len(body) != 1 or not isinstance(body[0], (ast.For, ast.AsyncFor)):
+            return None
+        loop = body[0]
+        if not isinstance(loop.target, ast.Name) or loop.orelse or len(loop.body) != 1:
+            return None
+        stmt = loop.body[0]
+        limitations = ()
+        if isinstance(stmt, ast.If):
+            # Only truth tests of the scalar loop item. A general condition
+            # can itself call arbitrary code or contain another yield.
+            if (stmt.orelse or len(stmt.body) != 1 or not isinstance(stmt.test, ast.Name)
+                    or stmt.test.id != loop.target.id):
+                return None
+            limitations = ("The filter may skip items.",)
+            stmt = stmt.body[0]
+        if not yields_once(stmt, loop.target.id):
+            return None
+
+        source = loop.iter
+        if isinstance(loop, ast.AsyncFor):
+            # One forwarding layer only. Restrict the inner call to literals
+            # so specializing the wrapper cannot hide eager argument work.
+            if (not allow_forward or not isinstance(source, ast.Call) or source.keywords
+                    or not all(_scalar_literal(arg) for arg in source.args)):
+                return None
+            inner = self.async_bound(target, source, allow_forward=False)
+            if inner is None:
+                return None
+            return AsyncBound(inner.count, f"{target} forwards {inner.provenance}",
+                              inner.limitations + limitations)
+
+        params = fn.args.posonlyargs + fn.args.args
+        # Substitute only a directly supplied literal for a single parameter.
+        # No default evaluation, alias propagation or symbolic size assumptions.
+        argument = None
+        if len(params) == 1 and len(value.args) == 1 and not value.keywords:
+            argument = value.args[0]
+            if (isinstance(source, ast.Name) and source.id == params[0].arg
+                    and isinstance(argument, (ast.List, ast.Tuple))):
+                source = argument
+        if isinstance(source, (ast.List, ast.Tuple)) and all(_scalar_literal(x) for x in source.elts):
+            return AsyncBound(len(source.elts), f"{target}: literal sequence", limitations)
+        if (not isinstance(source, ast.Call) or not isinstance(source.func, ast.Name)
+                or source.func.id != "range" or not self._builtin("range")
+                or "range" in self._unsafe_async_names
+                or source.keywords or not 1 <= len(source.args) <= 3):
+            return None
+        args = list(source.args)
+        if (argument is not None and len(args) == 1 and isinstance(args[0], ast.Name)
+                and args[0].id == params[0].arg):
+            args = [argument]
+        values = [_integer(arg) for arg in args]
+        if None in values or (len(values) == 3 and values[2] == 0):
+            return None
+        return AsyncBound(fixed_range_count(*values), f"{target}: fixed builtin range", limitations)
 
     def _range(self, caller_id: str, call: ast.Call) -> Delegation:
         if not self._builtin("range") or call.keywords or not 1 <= len(call.args) <= 3:

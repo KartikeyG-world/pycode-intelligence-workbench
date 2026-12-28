@@ -810,6 +810,60 @@ class LoopAnalyzer:
             has_break=has_break,
         )
 
+    def _allowed_update_directions(self, test_node: ast.AST, var_name: str) -> Set[str]:
+        """Return update directions ('shrink', 'grow') that move `var_name` toward termination."""
+
+        def visit_cond(node: ast.AST, negated: bool = False) -> Set[str]:
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+                return visit_cond(node.operand, not negated)
+            if isinstance(node, ast.BoolOp):
+                effective_and = isinstance(node.op, ast.And) != negated
+                if effective_and:
+                    dirs: Set[str] = set()
+                    for val in node.values:
+                        dirs |= visit_cond(val, negated)
+                    return dirs
+                else:
+                    dirs = {"shrink", "grow"}
+                    for val in node.values:
+                        dirs &= visit_cond(val, negated)
+                    return dirs
+            if isinstance(node, ast.Name) and node.id == var_name:
+                return {"shrink"} if not negated else set()
+            if isinstance(node, ast.Compare):
+                dirs: Set[str] = set()
+                operands = [node.left] + list(node.comparators)
+                for lhs, op, rhs in zip(operands, node.ops, operands[1:]):
+                    lhs_is_var = isinstance(lhs, ast.Name) and lhs.id == var_name
+                    rhs_is_var = isinstance(rhs, ast.Name) and rhs.id == var_name
+                    if lhs_is_var == rhs_is_var:
+                        continue
+                    effective_op = op
+                    if negated:
+                        flip = {
+                            ast.Gt: ast.LtE,
+                            ast.GtE: ast.Lt,
+                            ast.Lt: ast.GtE,
+                            ast.LtE: ast.Gt,
+                            ast.NotEq: ast.Eq,
+                            ast.Eq: ast.NotEq,
+                        }
+                        effective_op = flip.get(type(op), op)()
+                    if lhs_is_var:
+                        if isinstance(effective_op, (ast.Gt, ast.GtE, ast.NotEq)):
+                            dirs.add("shrink")
+                        elif isinstance(effective_op, (ast.Lt, ast.LtE)):
+                            dirs.add("grow")
+                    else:
+                        if isinstance(effective_op, (ast.Lt, ast.LtE, ast.NotEq)):
+                            dirs.add("shrink")
+                        elif isinstance(effective_op, (ast.Gt, ast.GtE)):
+                            dirs.add("grow")
+                return dirs
+            return set()
+
+        return visit_cond(test_node)
+
     def _inspect_while_body(self, while_node: ast.While) -> Tuple[bool, bool, bool, Optional[str]]:
         is_halving = False
         is_doubling = False
@@ -820,12 +874,17 @@ class LoopAnalyzer:
         has_mid_calc = False
         updated_pointer_vars = set()
         cond_vars = {n.id for n in ast.walk(while_node.test) if isinstance(n, ast.Name)}
+        allowed_dirs_cache: Dict[str, Set[str]] = {}
 
-        # Only updates that run in this loop's own scope and directly affect a
-        # variable in the loop condition can justify a logarithmic bound. Bodies
-        # of nested functions and lambdas are deferred, and assignments in a
-        # class body bind class attributes, so none of them update loop state.
-        for body_node in iter_scope_nodes([while_node]):
+        def _moves_toward_termination(var_name: str, direction: str) -> bool:
+            if var_name not in allowed_dirs_cache:
+                allowed_dirs_cache[var_name] = self._allowed_update_directions(while_node.test, var_name)
+            return direction in allowed_dirs_cache[var_name]
+
+        # Only updates that run inside the loop's repeated body (not `orelse`
+        # and not deferred nested scopes) and move a condition variable toward
+        # termination can justify a logarithmic bound.
+        for body_node in iter_scope_nodes(while_node.body):
             if isinstance(body_node, ast.Assign):
                 for t in body_node.targets:
                     if isinstance(t, ast.Name):
@@ -839,15 +898,17 @@ class LoopAnalyzer:
                             if isinstance(body_node.value.op, (ast.FloorDiv, ast.Div, ast.RShift)):
                                 if isinstance(body_node.value.left, ast.Name) and body_node.value.left.id == name:
                                     if name in cond_vars:
-                                        is_halving = True
-                                        target_var = name
+                                        if _moves_toward_termination(name, "shrink"):
+                                            is_halving = True
+                                            target_var = name
                                     elif unrelated_target_var is None:
                                         unrelated_target_var = name
                             elif isinstance(body_node.value.op, (ast.Mult, ast.LShift)):
                                 if isinstance(body_node.value.left, ast.Name) and body_node.value.left.id == name:
                                     if name in cond_vars:
-                                        is_doubling = True
-                                        target_var = name
+                                        if _moves_toward_termination(name, "grow"):
+                                            is_doubling = True
+                                            target_var = name
                                     elif unrelated_target_var is None:
                                         unrelated_target_var = name
 
@@ -856,14 +917,16 @@ class LoopAnalyzer:
                     name = body_node.target.id
                     if isinstance(body_node.op, (ast.FloorDiv, ast.Div, ast.RShift)):
                         if name in cond_vars:
-                            is_halving = True
-                            target_var = name
+                            if _moves_toward_termination(name, "shrink"):
+                                is_halving = True
+                                target_var = name
                         elif unrelated_target_var is None:
                             unrelated_target_var = name
                     elif isinstance(body_node.op, (ast.Mult, ast.LShift)):
                         if name in cond_vars:
-                            is_doubling = True
-                            target_var = name
+                            if _moves_toward_termination(name, "grow"):
+                                is_doubling = True
+                                target_var = name
                         elif unrelated_target_var is None:
                             unrelated_target_var = name
                     elif name in ("low", "high", "left", "right"):

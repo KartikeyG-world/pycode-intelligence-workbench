@@ -105,6 +105,50 @@ def test_mixed_condition_and_unrelated_halving_keeps_condition_bound():
     assert loop.complexity_class == "O(log n)"
 
 
+def test_divergent_update_direction_not_classified_logarithmic():
+    growing_away = """
+    def grow(n):
+        while n > 1:
+            n *= 2
+    """
+    shrinking_away = """
+    def shrink(n):
+        while n < 100:
+            n //= 2
+    """
+    reversed_cmp_grow = """
+    def rev_grow(n):
+        while 1 < n:
+            n <<= 1
+    """
+    reversed_cmp_shrink = """
+    def rev_shrink(n):
+        while 100 > n:
+            n >>= 1
+    """
+    for src in (growing_away, shrinking_away, reversed_cmp_grow, reversed_cmp_shrink):
+        loop = _first_loop(src)
+        assert loop.is_halving is False
+        assert loop.is_doubling is False
+        assert loop.complexity_class != "O(log n)"
+        assert _analyze(src).time_complexity != "O(log n)"
+
+
+def test_while_else_suite_excluded_from_progress_detection():
+    source = """
+    def run(n):
+        while n > 1:
+            n -= 1
+        else:
+            n //= 2
+    """
+    loop = _first_loop(source)
+    assert loop.is_halving is False
+    assert loop.is_doubling is False
+    assert loop.complexity_class != "O(log n)"
+    assert _analyze(source).time_complexity != "O(log n)"
+
+
 def test_analyze_endpoint_rejects_unrelated_while_log_bound():
     source = "def run(flag, n):\n    while flag:\n        n //= 2\n"
     with TestClient(app) as client:

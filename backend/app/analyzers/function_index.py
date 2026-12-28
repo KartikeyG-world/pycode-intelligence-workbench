@@ -2114,7 +2114,7 @@ class FunctionIndex:
             bases.append(base)
         return bases
 
-    def _static_class_mro(
+    def static_class_mro(
         self, cls: ClassInfo, active: Optional[Set[str]] = None
     ) -> Optional[List[ClassInfo]]:
         """Compute C3 MRO only when every class and direct base is statically proven."""
@@ -2129,7 +2129,7 @@ class FunctionIndex:
             return [cls]
         sequences: List[List[ClassInfo]] = []
         for base in bases:
-            base_mro = self._static_class_mro(base, active)
+            base_mro = self.static_class_mro(base, active)
             if base_mro is None:
                 return None
             sequences.append(list(base_mro))
@@ -2151,11 +2151,11 @@ class FunctionIndex:
                     seq.pop(0)
         return [cls] + merged
 
-    def _resolve_method_in_mro(
+    def resolve_method_in_mro(
         self, receiver_class: ClassInfo, attr_name: str
     ) -> Optional[FunctionInfo]:
         """Resolve the first effective method in a proven C3 MRO."""
-        mro = self._static_class_mro(receiver_class)
+        mro = self.static_class_mro(receiver_class)
         if mro is None:
             return None
         for owner in mro:
@@ -2293,7 +2293,7 @@ class FunctionIndex:
 
             receiver_class = self._receiver_class_for_call(caller, call_node.func.value)
             if receiver_class is not None:
-                target = self._resolve_method_in_mro(receiver_class, attr_name)
+                target = self.resolve_method_in_mro(receiver_class, attr_name)
                 is_class_receiver = (
                     isinstance(call_node.func.value, ast.Name)
                     and (

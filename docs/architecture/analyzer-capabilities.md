@@ -617,7 +617,8 @@ In addition to algorithmic asymptotic analysis, the workbench integrates a compr
 
 - **Conditional expressions.** In return, expression, assignment, `assert` test and `if` test positions, the condition is evaluated first and a `yield` in a result branch suspends only on that branch's path. Nested conditional expressions follow the same rule.
 - **`while` tests.** A test containing `yield` gets its own entry block. Loop back edges and `continue` return to that block, so every iteration suspends and resumes before the test is decided.
-- **Still `PARTIAL`.** A `yield` that a Boolean operator may skip; a chained comparison or Boolean operator that contains a `yield` in a `while` test; a yielding conditional-expression branch in an `assert` message, a later chained-comparison operand, or a position that is not split into branches (such as a `for` iterable or an f-string). `yield from` keeps its delegation limitation (§8).
+- **Boolean operators.** In expression, assignment and return statements, including nested operands and call arguments, `and`/`or` are split into branches, so a later `yield` suspends only on the path that reaches it.
+- **Still `PARTIAL`.** A `yield` that a Boolean operator may skip in an `if` or `assert` test, an `assert` message, a later chained-comparison operand, a conditional-expression branch, or a position that is not split into branches (such as a `for` iterable or an f-string); a chained comparison or Boolean operator that contains a `yield` in a `while` test; a yielding conditional-expression branch in an `assert` message, a later chained-comparison operand, or a position that is not split into branches (such as a `for` iterable or an f-string). `yield from` keeps its delegation limitation (§8).
 
 No submitted code is executed. Injected `send`, `throw` and `close` are not modeled.
 

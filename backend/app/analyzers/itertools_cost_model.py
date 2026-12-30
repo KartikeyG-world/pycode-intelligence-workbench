@@ -1,18 +1,21 @@
 """Static, provenance-gated cost model for selected ``itertools`` operations (#293).
 
 Distinguishes:
-1. Lazy iterator construction (O(1) time and O(1) auxiliary space when arguments are O(1)).
-2. Proven yielded cardinality (finite literal counts, sequence lengths, or combinatorial formulas).
+1. Iterator construction time and auxiliary space (O(1) for lazy streaming adapters like
+   ``chain``/``islice``/``repeat``/``accumulate``; O(n) input pooling for ``product``,
+   ``combinations``, and ``permutations`` when consuming symbolic finite inputs).
+2. Proven yielded cardinality (finite literal counts, statically proven finite sources,
+   or combinatorial formulas).
 3. Eager materialization when immediately wrapped in ``list``/``tuple``/``set``/``frozenset``.
 
-Dynamic sources, starred unpacking, custom ``accumulate`` callbacks, unbounded ``repeat``,
-and unverified import origins intentionally remain unresolved.
+Dynamic/unannotated sources, starred unpacking, custom ``accumulate`` callbacks, unbounded
+``repeat``, and unverified import origins intentionally remain unresolved.
 """
 
 import ast
 import math
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 from app.analyzers.complexity_classes import ComplexityClass
 from app.analyzers.function_index import FunctionIndex, bound_names
@@ -28,6 +31,12 @@ ITERTOOLS_OPERATIONS = frozenset({
     "itertools.accumulate",
 })
 
+_INPUT_POOLING_OPERATIONS = frozenset({
+    "itertools.product",
+    "itertools.combinations",
+    "itertools.permutations",
+})
+
 _MATERIALIZERS = frozenset({"list", "tuple", "set", "frozenset"})
 
 
@@ -37,6 +46,7 @@ class ItertoolsCostEstimate:
 
     origin: str
     construction_time: ComplexityClass
+    construction_space: ComplexityClass
     yielded_cardinality: Optional[int]
     yielded_bound: Optional[str]
     materialization_time: Optional[ComplexityClass]
@@ -79,14 +89,21 @@ def _literal_seq_len(node: ast.expr) -> Optional[int]:
     return None
 
 
-def _is_symbolic_sequence(node: ast.expr) -> bool:
-    return isinstance(node, (ast.Name, ast.Attribute, ast.Subscript))
-
-
 def _format_cardinality_bound(count: Optional[int], symbolic: Optional[str]) -> Optional[str]:
     if count is not None:
         return "O(1)"
     return symbolic
+
+
+def _is_proven_finite(
+    node: ast.expr,
+    finite_source_predicate: Optional[Callable[[ast.expr], bool]],
+) -> bool:
+    if _literal_seq_len(node) is not None:
+        return True
+    if finite_source_predicate is None:
+        return False
+    return bool(finite_source_predicate(node))
 
 
 def estimate_itertools_call(
@@ -94,11 +111,13 @@ def estimate_itertools_call(
     call: ast.Call,
     *,
     is_materialized: bool = False,
+    finite_source_predicate: Optional[Callable[[ast.expr], bool]] = None,
 ) -> Optional[ItertoolsCostEstimate]:
     """Build a conservative estimate for a verified ``itertools`` call.
 
     Returns ``None`` when the argument shape is unsupported (e.g. starred args,
-    dynamic callbacks, or invalid keyword arguments) so the caller leaves cost unresolved.
+    dynamic/unproven finite sources, dynamic callbacks, or invalid keyword arguments)
+    so the caller leaves cost unresolved.
     """
     if origin not in ITERTOOLS_OPERATIONS:
         return None
@@ -109,6 +128,7 @@ def estimate_itertools_call(
 
     kw_map = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
     construction = ComplexityClass.constant()
+    construction_space = ComplexityClass.constant()
 
     card: Optional[int] = None
     symbolic: Optional[str] = None
@@ -124,9 +144,9 @@ def estimate_itertools_call(
         elif all(n is not None for n in lens):
             card = sum(n for n in lens if n is not None)
             effect = f"lazily chains {len(call.args)} literal iterables ({card} yielded items)"
-        elif all(_literal_seq_len(a) is not None or _is_symbolic_sequence(a) for a in call.args):
+        elif all(_is_proven_finite(a, finite_source_predicate) for a in call.args):
             symbolic = "O(n)"
-            effect = f"lazily chains {len(call.args)} iterables (yields sum of input lengths)"
+            effect = f"lazily chains {len(call.args)} finite iterables (yields sum of input lengths)"
         else:
             return None
 
@@ -141,17 +161,25 @@ def estimate_itertools_call(
             effect = "lazily yields a single empty tuple"
         else:
             lens = [_literal_seq_len(a) for a in call.args]
-            if all(n is not None for n in lens):
+            all_literal = all(n is not None for n in lens)
+            all_finite = all_literal or all(_is_proven_finite(a, finite_source_predicate) for a in call.args)
+            if not all_finite:
+                return None
+            if not all_literal:
+                # CPython pools every input into a tuple during product() construction, even if repeat == 0.
+                construction = ComplexityClass.linear()
+                construction_space = ComplexityClass.linear()
+            if all_literal:
                 base = math.prod(n for n in lens if n is not None)
                 card = base ** repeat
-                effect = f"lazily yields Cartesian product ({card} tuples)"
+                effect = f"pools inputs and yields Cartesian product ({card} tuples)"
+            elif repeat == 0:
+                card = 1
+                effect = "pools inputs before yielding a single empty tuple (repeat=0)"
             elif repeat > 0 and len(call.args) * repeat <= 4:
                 power = len(call.args) * repeat
                 symbolic = "O(n)" if power == 1 else f"O(n^{power})"
-                effect = f"lazily yields Cartesian product (repeat={repeat})"
-            elif repeat == 0:
-                card = 1
-                effect = "lazily yields a single empty tuple (repeat=0)"
+                effect = f"pools inputs and yields Cartesian product (repeat={repeat})"
             else:
                 return None
 
@@ -163,14 +191,16 @@ def estimate_itertools_call(
         r = _literal_nonneg_int(call.args[1]) if len(call.args) == 2 else n
         if r is None and len(call.args) == 2:
             return None
+        kind = "combinations" if origin == "itertools.combinations" else "permutations"
         if n is not None and r is not None:
             card = math.comb(n, r) if origin == "itertools.combinations" else math.perm(n, r)
-            kind = "combinations" if origin == "itertools.combinations" else "permutations"
-            effect = f"lazily yields {card} {kind} of size {r} from {n} items"
-        elif _is_symbolic_sequence(seq) and r is not None:
+            effect = f"pools {n} literal item(s) and yields {card} {kind} of size {r}"
+        elif _is_proven_finite(seq, finite_source_predicate) and r is not None:
+            # CPython calls tuple(iterable) up front even when r == 0 (constant output count).
+            construction = ComplexityClass.linear()
+            construction_space = ComplexityClass.linear()
             symbolic = "O(1)" if r == 0 else ("O(n)" if r == 1 else f"O(n^{r})")
-            kind = "combinations" if origin == "itertools.combinations" else "permutations"
-            effect = f"lazily yields {kind} of fixed size {r} (symbolic upper bound {symbolic})"
+            effect = f"pools input and yields {kind} of fixed size {r} (symbolic upper bound {symbolic})"
         else:
             return None
 
@@ -210,6 +240,7 @@ def estimate_itertools_call(
             return ItertoolsCostEstimate(
                 origin=origin,
                 construction_time=construction,
+                construction_space=construction_space,
                 yielded_cardinality=None,
                 yielded_bound=None,
                 materialization_time=None,
@@ -239,18 +270,24 @@ def estimate_itertools_call(
             extra = 1 if "initial" in kw_map else 0
             card = seq_len + extra
             effect = f"lazily yields {card} prefix-sum values"
-        elif _is_symbolic_sequence(call.args[0]):
+        elif _is_proven_finite(call.args[0], finite_source_predicate):
             symbolic = "O(n)"
             effect = "lazily yields one prefix-sum value per input item"
         else:
             return None
 
     yielded_bound = _format_cardinality_bound(card, symbolic)
-    mat_time = ComplexityClass.from_big_o(yielded_bound) if yielded_bound else None
+    yield_class = ComplexityClass.from_big_o(yielded_bound) if yielded_bound else None
+    mat_time = (
+        ComplexityClass.dominant_of(construction, yield_class)
+        if yield_class is not None
+        else None
+    )
 
     if is_materialized and mat_time is not None:
         detail = (
-            f"{origin}: materialized in {mat_time.big_o} time; {effect} "
+            f"{origin}: materialized in {mat_time.big_o} time "
+            f"({construction.big_o} construction, {construction_space.big_o} auxiliary space); {effect} "
             "(eager consumer drains the iterator; assumes unit-cost element steps)"
         )
     else:
@@ -259,14 +296,19 @@ def estimate_itertools_call(
             if card is not None
             else (f"yields {yielded_bound} item(s)" if yielded_bound else "yielded cardinality unresolved")
         )
+        if origin in _INPUT_POOLING_OPERATIONS and construction.big_o != "O(1)":
+            mode_note = f"{construction.big_o} input-pooling construction, {construction_space.big_o} auxiliary space"
+        else:
+            mode_note = f"{construction.big_o} lazy construction, {construction_space.big_o} auxiliary space"
         detail = (
-            f"{origin}: O(1) lazy construction, O(1) auxiliary space; {effect} ({yield_note}; "
+            f"{origin}: {mode_note}; {effect} ({yield_note}; "
             "iteration/materialization work is charged when consumed)"
         )
 
     return ItertoolsCostEstimate(
         origin=origin,
         construction_time=construction,
+        construction_space=construction_space,
         yielded_cardinality=card,
         yielded_bound=yielded_bound,
         materialization_time=mat_time,

@@ -46,13 +46,10 @@ def test_unbounded_repeat_leaves_materialization_unresolved():
 @pytest.mark.parametrize(
     ("expr", "expected_snippet"),
     [
-        ("itertools.chain(a, b)", "lazy construction"),
-        ("itertools.product(a, b)", "lazy construction"),
-        ("itertools.combinations(a, 2)", "lazy construction"),
-        ("itertools.permutations(a, 2)", "lazy construction"),
-        ("itertools.islice(a, 5)", "lazy construction"),
-        ("itertools.repeat(1, 3)", "lazy construction"),
-        ("itertools.accumulate(a)", "lazy construction"),
+        ("itertools.chain(a, b)", "O(1) lazy construction"),
+        ("itertools.islice(a, 5)", "O(1) lazy construction"),
+        ("itertools.repeat(1, 3)", "O(1) lazy construction"),
+        ("itertools.accumulate(a)", "O(1) lazy construction"),
     ],
 )
 def test_lazy_itertools_construction_is_constant_time(expr, expected_snippet):
@@ -64,6 +61,62 @@ def test_lazy_itertools_construction_is_constant_time(expr, expected_snippet):
     assert row["time_complexity"] == "O(1)"
     assert row["unresolved_costs"] == []
     assert any("itertools." in p and expected_snippet in p for p in row["patterns"])
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "itertools.product(a, b)",
+        "itertools.combinations(a, 2)",
+        "itertools.permutations(a, 2)",
+        "itertools.combinations(a, 0)",
+        "itertools.product(a, repeat=0)",
+    ],
+)
+def test_input_pooling_itertools_construction_charges_linear_time_and_space(expr):
+    row = analyze(f"""
+        import itertools
+        def run(a: list[int], b: list[int]):
+            return {expr}
+    """)
+    assert row["time_complexity"] == "O(n)"
+    assert row["unresolved_costs"] == []
+    assert any("O(n) input-pooling construction, O(n) auxiliary space" in p for p in row["patterns"])
+
+
+def test_constant_output_combinatorial_materialization_still_pays_pooling_cost():
+    row = analyze("""
+        import itertools
+        def run(a: list[int]):
+            return list(itertools.combinations(a, 0))
+    """)
+    assert row["time_complexity"] == "O(n)"
+    assert any("O(n) construction, O(n) auxiliary space" in p for p in row["patterns"])
+
+
+def test_dynamic_or_unannotated_sources_are_not_assumed_finite():
+    assert estimate_itertools_call("itertools.chain", _call_node("chain(a, b)")) is None
+    assert estimate_itertools_call("itertools.product", _call_node("product(obj.items, arr[0])")) is None
+    assert estimate_itertools_call("itertools.combinations", _call_node("combinations(stream, 2)")) is None
+    assert estimate_itertools_call("itertools.accumulate", _call_node("accumulate(gen)")) is None
+
+    row_loop = analyze("""
+        import itertools
+        def run(a, b):
+            total = 0
+            for x, y in itertools.product(a, b):
+                total += 1
+            return total
+    """)
+    assert row_loop["unresolved_costs"]
+    assert row_loop["time_complexity"].startswith("Unknown")
+
+    row_mat = analyze("""
+        import itertools
+        def run(a, b):
+            return list(itertools.chain(a, b))
+    """)
+    assert row_mat["unresolved_costs"] or row_mat["time_complexity"].startswith("Unknown")
 
 
 def test_from_import_alias_and_lazy_vs_materialized_product():
@@ -107,7 +160,7 @@ def test_unsupported_or_opaque_itertools_calls_stay_unresolved(source):
 def test_for_loop_over_product_composes_quadratic_complexity():
     row = analyze("""
     import itertools
-    def run(a, b):
+    def run(a: list[int], b: list[int]):
         total = 0
         for x, y in itertools.product(a, b):
             total += 1
@@ -120,7 +173,7 @@ def test_for_loop_over_product_composes_quadratic_complexity():
 def test_for_loop_over_chain_composes_linear_complexity():
     row = analyze("""
     import itertools
-    def run(a, b):
+    def run(a: list[int], b: list[int]):
         total = 0
         for item in itertools.chain(a, b):
             total += 1
@@ -156,12 +209,27 @@ def test_for_loop_over_unbounded_repeat_stays_unresolved():
     assert row["unresolved_costs"]
 
 
+def test_uncalled_nested_helper_itertools_loop_does_not_leak_to_enclosing_function():
+    row = analyze("""
+    import itertools
+    def run(a: list[int], b: list[int]):
+        def unused_helper():
+            total = 0
+            for x, y in itertools.product(a, b):
+                total += 1
+            return total
+        return 0
+    """)
+    assert row["time_complexity"] == "O(1)"
+    assert not any("for-loop consumes itertools.product" in p for p in row["patterns"])
+
+
 def test_shadowed_materializer_is_not_treated_as_builtin_list():
     row = analyze("""
     import itertools
     def list(seq):
         return seq
-    def run(a, b):
+    def run(a: list[int], b: list[int]):
         return list(itertools.product(a, b))
     """)
     assert not any("itertools.product: materialized" in p for p in row["patterns"])

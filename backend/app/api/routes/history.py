@@ -63,8 +63,15 @@ def _decode_cursor(cursor: str) -> tuple[datetime, str]:
         )
         payload = json.loads(raw.decode("utf-8"))
 
-        created_at = datetime.fromisoformat(payload["created_at"])
-        record_id = payload["id"]
+        if not isinstance(payload, dict):
+            raise ValueError("Cursor payload must be a JSON object.")
+
+        raw_created_at = payload.get("created_at")
+        if not isinstance(raw_created_at, str):
+            raise ValueError("Cursor timestamp must be an ISO-8601 string.")
+
+        created_at = datetime.fromisoformat(raw_created_at)
+        record_id = payload.get("id")
 
         if created_at.tzinfo is None or created_at.utcoffset() is None:
             raise ValueError("Cursor timestamp must include a timezone.")
@@ -196,7 +203,7 @@ def get_history(
         )
 
     # Keyset pagination uses both timestamp and unique record ID.
-    if cursor:
+    if cursor is not None:
         cursor_created_at, cursor_id = _decode_cursor(cursor)
 
         query = query.filter(

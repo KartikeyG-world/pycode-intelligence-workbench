@@ -611,6 +611,18 @@ In addition to algorithmic asymptotic analysis, the workbench integrates a compr
 | **Correlation Engine** | `backend/app/analyzers/correlation_engine.py` | Pearson and Spearman rank correlation across 5 metric dimensions. |
 | **Project Summary** | `backend/app/analyzers/project_summary.py` | Project-wide aggregation, procedural averages, and diagnostic segregation. |
 
+**Chained-comparison CFG semantics.** Supported chained comparisons (including
+`not`-prefixed forms and chains directly inside `and`/`or` expressions) are decomposed
+into source-ordered `short_circuit_header` blocks in `if`, `while`, `assert`, and
+`match` guard positions. Each intermediate comparison continues on `branch_true` and
+short-circuits on `branch_false` (inverted to the true target when negated). Non-atomic
+operands are captured once into hidden internal temporaries to preserve evaluation order
+without mutating the input AST or executing comparison methods. Chained comparisons in
+non-branching/value positions (e.g. assignments, returns, calls, `assert` messages),
+wrapped inside arbitrary `BoolOp` sub-expressions, or containing embedded branching
+operands remain conservatively summarized with `PARTIAL` status. Static edges reflect
+structural reachability, not runtime truth values.
+
 **Exception-group CFG semantics.** `try`/`except*` blocks use explicit `except_group_match` dispatch, `except_group_residual` blocks, and an `except_group_continuation` block after the handlers. Static `ExceptionGroup`/`BaseExceptionGroup` literals are split by the compatible handler types in clause order; matched subgroups dispatch to their handlers, unmatched subgroups propagate to the residual path (through outer handlers or `finally` cleanup, otherwise to exit), and successful handlers continue after all clauses. Exceptions raised inside an `except*` handler are captured into a deferred final outcome that combines with unmatched residual subgroups after all sibling clauses run, then propagates to outer handlers or exit. Handler types that name an exception-group wrapper class are invalid for `except*`, are not treated as subgroup matches, and mark the CFG `PARTIAL` with a limitation. Nested groups are matched recursively. Unknown raised exceptions, unresolved group members, and unresolved handler types keep conservative candidate edges to every handler plus a candidate residual path, and mark the CFG `PARTIAL` with a limitation. Ordinary `try`/`except` dispatch is unchanged. No user exception class is constructed or executed.
 
 **Generator suspension CFG semantics.** Each modeled `yield` adds a `yield_suspension` block with `yield_suspend` and `yield_resume` edges. The rules below were verified against `backend/app/analyzers/cfg_builder.py` at commit `a3a442f` with `backend/tests/test_cfg_generators.py`.

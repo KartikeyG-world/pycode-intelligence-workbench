@@ -27,6 +27,21 @@ interface HistoryDrawerProps {
   onSelectSubmission: (submissionId: string) => void;
 }
 
+function mergeHistoryPages(current: HistoryItem[], incoming: HistoryItem[]): HistoryItem[] {
+  const seenIds = new Set(current.map((item) => item.id));
+  const appended: HistoryItem[] = [];
+
+  for (const item of incoming) {
+    if (seenIds.has(item.id)) {
+      continue;
+    }
+    seenIds.add(item.id);
+    appended.push(item);
+  }
+
+  return appended.length > 0 ? [...current, ...appended] : current;
+}
+
 export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
   isOpen,
   onClose,
@@ -65,6 +80,8 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
   const [deleteNotice, setDeleteNotice] = useState<{ kind: "success" | "info"; message: string } | null>(null);
   const deleteButtonRefs = React.useRef(new Map<string, HTMLButtonElement>());
   const cancelDeleteButtonRef = React.useRef<HTMLButtonElement | null>(null);
+  const requestEpochRef = React.useRef(0);
+  const isLoadingMoreRef = React.useRef(false);
 
   // Move focus into the confirmation when it opens; Cancel is the safe default.
   useEffect(() => {
@@ -74,38 +91,52 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
   }, [confirmingDeleteId]);
 
   const loadHistory = React.useCallback(async () => {
+    const epoch = ++requestEpochRef.current;
+    isLoadingMoreRef.current = false;
     setIsLoading(true);
+    setIsLoadingMore(false);
     setError(null);
     setDeleteNotice(null);
     setNextCursor(null);
     setLoadMoreError(null);
     try {
       const page = await getHistory(activeFilters);
-      setHistoryItems(page.items);
+      if (requestEpochRef.current !== epoch) return;
+      setHistoryItems(mergeHistoryPages([], page.items));
       setNextCursor(page.next_cursor);
     } catch (err: unknown) {
+      if (requestEpochRef.current !== epoch) return;
       const msg = err instanceof Error ? err.message : "Failed to load history";
       setError(msg);
     } finally {
-      setIsLoading(false);
+      if (requestEpochRef.current === epoch) {
+        setIsLoading(false);
+      }
     }
   }, [activeFilters]);
 
   const loadMoreHistory = async () => {
-    if (!nextCursor || isLoadingMore) return;
+    if (!nextCursor || isLoading || isLoadingMoreRef.current) return;
 
+    const epoch = requestEpochRef.current;
+    isLoadingMoreRef.current = true;
     setIsLoadingMore(true);
     setLoadMoreError(null);
 
     try {
       const page = await getHistory(activeFilters, nextCursor);
-      setHistoryItems((current) => [...current, ...page.items]);
+      if (requestEpochRef.current !== epoch) return;
+      setHistoryItems((current) => mergeHistoryPages(current, page.items));
       setNextCursor(page.next_cursor);
     } catch (err: unknown) {
+      if (requestEpochRef.current !== epoch) return;
       const msg = err instanceof Error ? err.message : "Failed to load more history";
       setLoadMoreError(msg);
     } finally {
-      setIsLoadingMore(false);
+      if (requestEpochRef.current === epoch) {
+        isLoadingMoreRef.current = false;
+        setIsLoadingMore(false);
+      }
     }
   };
 
@@ -185,6 +216,9 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
   };
 
   const handleClose = () => {
+    requestEpochRef.current += 1;
+    isLoadingMoreRef.current = false;
+    setIsLoadingMore(false);
     setConfirmingDeleteId(null);
     setDeleteError(null);
     setDeleteNotice(null);
@@ -713,7 +747,8 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                 <button
                   type="button"
                   onClick={() => void loadMoreHistory()}
-                  disabled={isLoadingMore}
+                  disabled={isLoading || isLoadingMore}
+                  aria-busy={isLoadingMore}
                   className="px-4 py-2 rounded-md border border-zinc-700 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
                 >
                   {isLoadingMore ? "Loading..." : "Load more"}

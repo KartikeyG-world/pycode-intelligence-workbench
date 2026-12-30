@@ -561,17 +561,20 @@ class CFGBuilder:
         if not self._contains_branch(stmt):
             return None
 
-        # Do not decompose top-level BoolOp in Assert (handled directly by _handle_assert)
-        if isinstance(stmt, ast.Assert) and isinstance(stmt.test, ast.BoolOp):
+        # Do not decompose top-level BoolOp or (negated) chained Compare in Assert (handled directly by _handle_assert)
+        if isinstance(stmt, ast.Assert) and (
+            isinstance(stmt.test, ast.BoolOp)
+            or self._unwrap_negated_chained_compare(stmt.test) is not None
+        ):
             return None
         # Also do not decompose top-level not(BoolOp) in Assert (handled directly by _handle_assert)
         if (isinstance(stmt, ast.Assert) and isinstance(stmt.test, ast.UnaryOp)
                 and isinstance(stmt.test.op, ast.Not) and isinstance(stmt.test.operand, ast.BoolOp)):
             return None
-        # Do not decompose top-level BoolOp, IfExp, or chained Compare in If (handled directly by _handle_if)
+        # Do not decompose top-level BoolOp, IfExp, or (negated) chained Compare in If (handled directly by _handle_if)
         if isinstance(stmt, ast.If) and (
             isinstance(stmt.test, (ast.BoolOp, ast.IfExp))
-            or (isinstance(stmt.test, ast.Compare) and len(stmt.test.ops) > 1)
+            or self._unwrap_negated_chained_compare(stmt.test) is not None
         ):
             return None
 
@@ -1063,13 +1066,37 @@ class CFGBuilder:
             if case.guard is not None and guard_outcome is None:
                 self._record_decision("match_guard", 1)
                 guard_text = ast.unparse(case.guard)
+                guard_chained = self._unwrap_negated_chained_compare(case.guard)
+                guard_decomposed_chain = False
                 if isinstance(case.guard, ast.BoolOp):
+                    guard_decomposed_chain = self._boolop_contains_chained_compare(case.guard)
                     guard_entry = self._build_boolean_expr(
                         expr=copy.deepcopy(case.guard),
                         true_target_id=case_body.block_id,
                         false_target_id=next_case_id,
+                        decompose_chained_compares=guard_decomposed_chain,
                     )
-                    guard_entry.label = f"match guard {index}: {guard_text}"
+                    guard_entry.label = (
+                        f"match guard {index}: {guard_entry.label}"
+                        if guard_decomposed_chain
+                        else f"match guard {index}: {guard_text}"
+                    )
+                    self._add_edge(
+                        pattern_block.block_id,
+                        guard_entry.block_id,
+                        edge_type="branch_true",
+                        label="Pattern matches",
+                    )
+                elif guard_chained is not None:
+                    guard_decomposed_chain = True
+                    cmp_node, negated = guard_chained
+                    guard_entry = self._build_chained_compare(
+                        expr=copy.deepcopy(cmp_node),
+                        true_target_id=case_body.block_id,
+                        false_target_id=next_case_id,
+                        negated=negated,
+                    )
+                    guard_entry.label = f"match guard {index}: {guard_entry.label}"
                     self._add_edge(
                         pattern_block.block_id,
                         guard_entry.block_id,
@@ -1102,7 +1129,8 @@ class CFGBuilder:
                         label="Guard false; try next case",
                     )
 
-                self._inspect_statement_expressions(ast.Expr(value=copy.deepcopy(case.guard)))
+                if not guard_decomposed_chain:
+                    self._inspect_statement_expressions(ast.Expr(value=copy.deepcopy(case.guard)))
             else:
                 self._add_edge(
                     pattern_block.block_id,
@@ -2226,7 +2254,8 @@ class CFGBuilder:
 
         then_start = self._create_block(block_type="basic_block", label="Then")
         has_else = bool(stmt.orelse)
-        is_chained_compare = isinstance(stmt.test, ast.Compare) and len(stmt.test.ops) > 1
+        chained_info = self._unwrap_negated_chained_compare(stmt.test)
+        is_chained_compare = chained_info is not None
         is_short_circuit_test = isinstance(stmt.test, ast.BoolOp) or is_chained_compare
 
         if isinstance(stmt.test, ast.BoolOp):
@@ -2238,12 +2267,14 @@ class CFGBuilder:
                 decompose_chained_compares=self._boolop_contains_chained_compare(stmt.test),
             )
             self._add_edge(curr.block_id, entry_test.block_id, edge_type="fallthrough")
-        elif is_chained_compare:
+        elif chained_info is not None:
+            cmp_node, negated = chained_info
             else_start = self._create_block(block_type="basic_block", label="Else") if has_else else self._create_block(block_type="basic_block", label="Join")
             entry_test = self._build_chained_compare(
-                expr=stmt.test,
+                expr=cmp_node,
                 true_target_id=then_start.block_id,
                 false_target_id=else_start.block_id,
+                negated=negated,
             )
             self._add_edge(curr.block_id, entry_test.block_id, edge_type="fallthrough")
         else:
@@ -2305,11 +2336,24 @@ class CFGBuilder:
                 "Embedded branching expressions inside chained comparison operands are summarized at basic-block level"
             )
 
+    @staticmethod
+    def _unwrap_negated_chained_compare(expr: ast.AST) -> Optional[Tuple[ast.Compare, bool]]:
+        """Returns (Compare, negated) when expr is a chained comparison with zero or more `not` prefixes."""
+        negated = False
+        curr = expr
+        while isinstance(curr, ast.UnaryOp) and isinstance(curr.op, ast.Not):
+            negated = not negated
+            curr = curr.operand
+        if isinstance(curr, ast.Compare) and len(curr.ops) > 1:
+            return curr, negated
+        return None
+
     def _build_chained_compare(
         self,
         expr: ast.Compare,
         true_target_id: str,
         false_target_id: str,
+        negated: bool = False,
     ) -> BasicBlock:
         """Decomposes a chained comparison into source-ordered short-circuit decision blocks."""
         op_count = len(expr.ops)
@@ -2392,10 +2436,19 @@ class CFGBuilder:
             left_eval = next_left_eval
             left_display = right_orig
 
+        short_circuit_target = true_target_id if negated else false_target_id
+        final_true_target = false_target_id if negated else true_target_id
+        final_false_target = true_target_id if negated else false_target_id
+        false_label = "False (negated -> True)" if negated else "False"
+        final_true_label = "True (negated -> False)" if negated else "True"
+
         for i, block in enumerate(blocks):
-            true_dest = blocks[i + 1].block_id if i < len(blocks) - 1 else true_target_id
-            self._add_edge(block.block_id, true_dest, edge_type="branch_true", label="True")
-            self._add_edge(block.block_id, false_target_id, edge_type="branch_false", label="False")
+            is_last = i == len(blocks) - 1
+            true_dest = final_true_target if is_last else blocks[i + 1].block_id
+            true_lbl = final_true_label if is_last else "True"
+            false_dest = final_false_target if is_last else short_circuit_target
+            self._add_edge(block.block_id, true_dest, edge_type="branch_true", label=true_lbl)
+            self._add_edge(block.block_id, false_dest, edge_type="branch_false", label=false_label)
 
         return blocks[0]
 
@@ -2448,13 +2501,16 @@ class CFGBuilder:
 
             return current_entry
         else:
-            if decompose_chained_compares and isinstance(expr, ast.Compare) and len(expr.ops) > 1:
-                return self._build_chained_compare(
-                    expr=expr,
-                    true_target_id=true_target_id,
-                    false_target_id=false_target_id,
-                )
             if decompose_chained_compares:
+                chained = self._unwrap_negated_chained_compare(expr)
+                if chained is not None:
+                    cmp_node, negated = chained
+                    return self._build_chained_compare(
+                        expr=cmp_node,
+                        true_target_id=true_target_id,
+                        false_target_id=false_target_id,
+                        negated=negated,
+                    )
                 leaf_copy = copy.deepcopy(expr)
                 self._inspect_statement_expressions(ast.Expr(value=leaf_copy), skip_nested_scopes=True)
                 if any(isinstance(child, (ast.BoolOp, ast.IfExp)) for child in self._iter_expr_nodes(leaf_copy)):
@@ -2491,9 +2547,8 @@ class CFGBuilder:
 
     def _handle_loop(self, stmt: ast.stmt, curr: BasicBlock) -> BasicBlock:
         is_while = isinstance(stmt, ast.While)
-        is_chained_while = (
-            is_while and isinstance(stmt.test, ast.Compare) and len(stmt.test.ops) > 1
-        )
+        chained_while = self._unwrap_negated_chained_compare(stmt.test) if is_while else None
+        is_chained_while = chained_while is not None
         is_boolop_chained_while = (
             is_while
             and isinstance(stmt.test, ast.BoolOp)
@@ -2547,11 +2602,13 @@ class CFGBuilder:
         exit_target_id = else_start.block_id if else_start else join_block.block_id
 
         if is_decomposed_while:
-            if is_chained_while:
+            if chained_while is not None:
+                cmp_node, negated = chained_while
                 entry_test = self._build_chained_compare(
-                    expr=stmt.test,
+                    expr=cmp_node,
                     true_target_id=body_start.block_id,
                     false_target_id=exit_target_id,
+                    negated=negated,
                 )
             else:
                 entry_test = self._build_boolean_expr(
@@ -2623,20 +2680,38 @@ class CFGBuilder:
             unhandled_label,
         )
 
+        chained_assert = self._unwrap_negated_chained_compare(stmt.test)
         if isinstance(stmt.test, ast.BoolOp):
             entry_test = self._build_boolean_expr(
                 expr=stmt.test,
                 true_target_id=next_block.block_id,
                 false_target_id=raise_block.block_id,
+                decompose_chained_compares=self._boolop_contains_chained_compare(stmt.test),
             )
             self._add_edge(curr.block_id, entry_test.block_id, edge_type="fallthrough")
+            if stmt.msg is not None:
+                self._inspect_statement_expressions(ast.Expr(value=copy.deepcopy(stmt.msg)))
         elif (isinstance(stmt.test, ast.UnaryOp) and isinstance(stmt.test.op, ast.Not) and isinstance(stmt.test.operand, ast.BoolOp)):
             entry_test = self._build_boolean_expr(
                 expr=stmt.test.operand,
                 true_target_id=raise_block.block_id,
                 false_target_id=next_block.block_id,
+                decompose_chained_compares=self._boolop_contains_chained_compare(stmt.test.operand),
             )
             self._add_edge(curr.block_id, entry_test.block_id, edge_type="fallthrough")
+            if stmt.msg is not None:
+                self._inspect_statement_expressions(ast.Expr(value=copy.deepcopy(stmt.msg)))
+        elif chained_assert is not None:
+            cmp_node, negated = chained_assert
+            entry_test = self._build_chained_compare(
+                expr=cmp_node,
+                true_target_id=next_block.block_id,
+                false_target_id=raise_block.block_id,
+                negated=negated,
+            )
+            self._add_edge(curr.block_id, entry_test.block_id, edge_type="fallthrough")
+            if stmt.msg is not None:
+                self._inspect_statement_expressions(ast.Expr(value=copy.deepcopy(stmt.msg)))
         else:
             self._inspect_statement_expressions(stmt)
             test_block = self._create_block(

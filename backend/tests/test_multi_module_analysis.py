@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from app.analyzers.project_analyzer import ProjectAnalyzer
+from app.analyzers.project_analyzer import ProjectAnalyzer, _resolve_relative_module
 from app.schemas.multi_module import (
     MAX_PROJECT_FILES,
     MAX_PROJECT_TOTAL_BYTES,
@@ -1138,3 +1138,158 @@ def test_deep_local_call_chain_does_not_exhaust_recursion_limit():
     )
     assert res.success is True
     assert _cycle_lims(res.limitations) == []
+
+
+@pytest.mark.parametrize(
+    "current_module,is_package,target_module,level,expected",
+    [
+        # Absolute imports remain unchanged
+        ("main", False, "helpers", 0, "helpers"),
+        ("pkg.main", False, "helpers", 0, "helpers"),
+        # Valid single-dot relative imports within a package
+        ("pkg.main", False, "helpers", 1, "pkg.helpers"),
+        ("pkg", True, "helpers", 1, "pkg.helpers"),
+        ("pkg.main", False, None, 1, "pkg"),
+        ("pkg", True, None, 1, "pkg"),
+        # Valid multi-dot relative imports within nested packages
+        ("pkg.sub.worker", False, "helpers", 2, "pkg.helpers"),
+        ("pkg.sub", True, "helpers", 2, "pkg.helpers"),
+        ("pkg.sub.worker", False, None, 2, "pkg"),
+        ("pkg.a.b.mod", False, "util", 3, "pkg.util"),
+        # Invalid relative imports climbing above the top-level package
+        ("pkg.main", False, "helpers", 2, None),
+        ("pkg.main", False, None, 2, None),
+        ("pkg.main", False, "helpers", 3, None),
+        ("pkg", True, "helpers", 2, None),
+        ("pkg", True, None, 2, None),
+        ("pkg.sub.worker", False, "helpers", 3, None),
+        ("pkg.sub", True, "helpers", 3, None),
+        ("main", False, "helpers", 1, None),
+        ("main", False, None, 1, None),
+    ],
+)
+def test_resolve_relative_module_boundaries(
+    current_module, is_package, target_module, level, expected
+):
+    assert (
+        _resolve_relative_module(current_module, is_package, target_module, level)
+        == expected
+    )
+
+
+def test_invalid_relative_import_above_top_level_package_never_binds_root_module():
+    """Issue #274: `from ..helpers import run` in `pkg/main.py` must not resolve to root `helpers.py`."""
+    res = _analyze(
+        [
+            ("pkg/__init__.py", "# Empty package initializer.\n"),
+            ("helpers.py", "def run():\n    return 1\n"),
+            (
+                "pkg/main.py",
+                "from ..helpers import run\n\ndef entry():\n    return run()\n",
+            ),
+        ],
+        entrypoint="pkg/main.py",
+    )
+
+    assert res.success is True
+    assert res.analysis_status == "PARTIAL"
+
+    pkg_main = _mod(res, "pkg.main")
+    assert "helpers" not in pkg_main.imported_local_modules
+    assert "helpers" not in pkg_main.imported_external_modules
+    assert pkg_main.unresolved_imports == [
+        {
+            "module": "helpers",
+            "level": 2,
+            "line": 1,
+            "reason": "relative_import_beyond_top_level",
+        }
+    ]
+    assert any(
+        "Module 'pkg.main' has 1 unresolved/ambiguous import(s)." in lim
+        for lim in res.limitations
+    )
+
+    # No resolved cross-module call edge to root helpers.py
+    assert not any(e.is_resolved for e in res.cross_module_edges)
+    unresolved_run = [
+        e
+        for e in res.cross_module_edges
+        if not e.is_resolved and e.caller_module == "pkg.main" and e.callee_name == "run"
+    ]
+    assert len(unresolved_run) == 1
+    assert unresolved_run[0].resolution_kind == "unresolved"
+
+
+@pytest.mark.parametrize(
+    "importer_path,importer_mod,import_stmt,level",
+    [
+        ("pkg/__init__.py", "pkg", "from ..helpers import run", 2),
+        ("main.py", "main", "from .helpers import run", 1),
+        ("pkg/sub/worker.py", "pkg.sub.worker", "from ...helpers import run", 3),
+    ],
+)
+def test_invalid_relative_import_variants_rejected_against_root_module(
+    importer_path, importer_mod, import_stmt, level
+):
+    files = [
+        ("helpers.py", "def run():\n    return 1\n"),
+        (importer_path, f"{import_stmt}\n\ndef entry():\n    return run()\n"),
+    ]
+    if importer_path.startswith("pkg/") and importer_path != "pkg/__init__.py":
+        files.insert(0, ("pkg/__init__.py", ""))
+    if importer_path.startswith("pkg/sub/"):
+        files.insert(1, ("pkg/sub/__init__.py", ""))
+
+    res = _analyze(files, entrypoint=importer_path)
+    assert res.success is True
+    assert res.analysis_status == "PARTIAL"
+
+    mod = _mod(res, importer_mod)
+    assert "helpers" not in mod.imported_local_modules
+    assert "helpers" not in mod.imported_external_modules
+    assert any(
+        u["reason"] == "relative_import_beyond_top_level"
+        and u["module"] == "helpers"
+        and u["level"] == level
+        for u in mod.unresolved_imports
+    )
+    assert not any(e.is_resolved for e in res.cross_module_edges)
+
+
+def test_valid_single_and_multi_dot_relative_imports_resolve_inside_package():
+    res = _analyze(
+        [
+            ("helpers.py", "def run():\n    return 999\n"),
+            ("pkg/__init__.py", ""),
+            ("pkg/helpers.py", "def run():\n    return 1\n"),
+            ("pkg/sub/__init__.py", ""),
+            (
+                "pkg/main.py",
+                "from .helpers import run\n\ndef entry():\n    return run()\n",
+            ),
+            (
+                "pkg/sub/worker.py",
+                "from ..helpers import run\n\ndef work():\n    return run()\n",
+            ),
+        ],
+        entrypoint="pkg/main.py",
+    )
+
+    assert res.success is True
+    assert res.analysis_status == "COMPLETE"
+    assert res.unresolved_calls == []
+    resolved = {
+        (e.caller_module, e.callee_module, e.callee_name)
+        for e in res.cross_module_edges
+        if e.is_resolved
+    }
+    assert resolved == {
+        ("pkg.main", "pkg.helpers", "run"),
+        ("pkg.sub.worker", "pkg.helpers", "run"),
+    }
+    for name in ("pkg.main", "pkg.sub.worker"):
+        mod = _mod(res, name)
+        assert mod.unresolved_imports == []
+        assert "pkg.helpers" in mod.imported_local_modules
+        assert "helpers" not in mod.imported_local_modules

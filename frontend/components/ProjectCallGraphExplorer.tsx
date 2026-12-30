@@ -23,7 +23,7 @@ const edgeClass: Record<ProjectEdgeKind, string> = {
 /** Project wide call graph with module grouping and an accessible edge list. */
 export default function ProjectCallGraphExplorer({ data }: { data: ProjectAnalyzeResponse }) {
   const graph = useMemo(() => buildProjectCallGraph(data), [data]);
-  const modules = useMemo(() => [...new Set(graph.nodes.map((node) => node.module))].sort(), [graph]);
+  const modules = useMemo(() => Array.from(new Set(graph.nodes.map((node) => node.module))).sort(), [graph]);
   const [query, setQuery] = useState("");
   const [module, setModule] = useState("all");
   const [kind, setKind] = useState<ProjectEdgeKind | "all">("all");
@@ -40,13 +40,13 @@ export default function ProjectCallGraphExplorer({ data }: { data: ProjectAnalyz
     const byModule = new Map<string, typeof filtered.nodes>();
     for (const node of filtered.nodes) byModule.set(node.module, [...(byModule.get(node.module) ?? []), node]);
     const result = new Map<string, { x: number; y: number }>();
-    [...byModule.entries()].sort(([a], [b]) => a.localeCompare(b)).forEach(([, nodes], column) => {
+    Array.from(byModule.entries()).sort(([a], [b]) => a.localeCompare(b)).forEach(([, nodes], column) => {
       nodes.forEach((node, row) => result.set(node.id, { x: 130 + column * 260, y: 70 + row * 92 }));
     });
     return result;
-  }, [filtered.nodes]);
+  }, [filtered]);
   const width = Math.max(640, modules.length * 260 + 80);
-  const height = Math.max(320, Math.max(0, ...[...positions.values()].map((point) => point.y)) + 80);
+  const height = Math.max(320, Math.max(0, ...Array.from(positions.values()).map((point) => point.y)) + 80);
   const inputClass = "min-w-0 rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100";
 
   return (
@@ -67,14 +67,12 @@ export default function ProjectCallGraphExplorer({ data }: { data: ProjectAnalyz
           ))}
         </ul>
       </header>
-
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <label className="grid gap-1 text-sm font-medium text-slate-700 dark:text-slate-300">Search functions<input className={inputClass} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Module or function" /></label>
         <label className="grid gap-1 text-sm font-medium text-slate-700 dark:text-slate-300">Module<select className={inputClass} value={module} onChange={(event) => setModule(event.target.value)}><option value="all">All modules</option>{modules.map((item) => <option key={item} value={item}>{item}</option>)}</select></label>
         <label className="grid gap-1 text-sm font-medium text-slate-700 dark:text-slate-300">Call type<select className={inputClass} value={kind} onChange={(event) => setKind(event.target.value as ProjectEdgeKind | "all")}><option value="all">All call types</option><option value="local">Local</option><option value="cross_module">Cross module</option><option value="unresolved">Unresolved</option></select></label>
         <label className="grid gap-1 text-sm font-medium text-slate-700 dark:text-slate-300">Resolution<select className={inputClass} value={status} onChange={(event) => setStatus(event.target.value as ProjectEdgeStatus | "all")}><option value="all">All resolutions</option><option value="resolved">Resolved</option><option value="unresolved">Unresolved</option><option value="ambiguous">Ambiguous</option></select></label>
       </div>
-
       {filtered.nodes.length === 0 ? (
         <p className="rounded-lg bg-slate-50 p-4 text-sm text-slate-700 dark:bg-slate-900 dark:text-slate-300">No calls match these filters. Clear a filter to bring the wider graph back.</p>
       ) : (
@@ -102,7 +100,6 @@ export default function ProjectCallGraphExplorer({ data }: { data: ProjectAnalyz
           </svg>
         </div>
       )}
-
       <div className="grid gap-5 lg:grid-cols-[minmax(0,2fr)_minmax(260px,1fr)]">
         <div className="min-w-0">
           <h3 className="font-semibold text-slate-950 dark:text-white">Functions</h3>

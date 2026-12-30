@@ -1,4 +1,4 @@
-import type { ProjectAnalyzeResponse } from "@/types/projectAnalysis";
+import { normalizeCallGraph } from "./callGraphUtils";import type { ProjectAnalyzeResponse } from "@/types/projectAnalysis";
 
 export type ProjectEdgeKind = "local" | "cross_module" | "unresolved";
 export type ProjectEdgeStatus = "resolved" | "unresolved" | "ambiguous";
@@ -69,7 +69,7 @@ export function buildProjectCallGraph(data: ProjectAnalyzeResponse): ProjectCall
   };
 
   for (const summary of data.modules ?? []) {
-    const graph = summary.analysis?.call_graph;
+    const graph = normalizeCallGraph(summary.analysis?.call_graph);
     if (!graph) continue;
     const byFunctionId = new Map<string, ProjectGraphNode>();
     for (const fn of graph.functions ?? []) {

@@ -398,12 +398,16 @@ class CallGraph:
                 access = resolver.resolve(caller_id, node, shadowed_now(), as_read=as_read)
                 if not (access.is_resolved or access.is_unresolved):
                     return
-                kind = resolver.access_kind(node, as_read=as_read)
+                kind = access.hook or resolver.access_kind(node, as_read=as_read)
                 accessor = access.accessor
                 if is_call_func:
                     # In ``obj.name()`` the call of a property's result has its
                     # own site; only the lookup hooks add an edge here.
-                    if accessor is not None and accessor.name in ("__get__", "__getattr__"):
+                    if accessor is not None and accessor.name in (
+                        "__get__",
+                        "__getattr__",
+                        "__getattribute__",
+                    ):
                         self._record_accessor(node, accessor, kind)
                     return
                 if accessor is not None:
@@ -565,7 +569,7 @@ class CallGraph:
                     if access is not None:
                         unresolved_reason = "builtin:getattr"
                         if access.accessor is not None:
-                            self._record_accessor(node, access.accessor)
+                            self._record_accessor(node, access.accessor, access.hook or "getter")
                 callee_name = self.outer._extract_callee_name(node.func)
                 delegation = None
                 if len(parent_stack) >= 2 and isinstance(parent_stack[-2], ast.YieldFrom):

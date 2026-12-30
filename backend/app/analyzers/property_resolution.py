@@ -77,6 +77,8 @@ REASON_TEXT: Dict[str, str] = {
 
 # The special method that intercepts each access before a property is consulted.
 _ACCESS_HOOKS = {"getter": "__getattribute__", "setter": "__setattr__", "deleter": "__delattr__"}
+_REFLECTION_NAMES = frozenset({"eval", "exec", "compile", "getattr", "setattr", "delattr", "vars"})
+_UNPROVEN_HOOK_ATTRS = frozenset({"__dict__", "__getattribute__", "__setattr__", "__delattr__"})
 
 
 @dataclass(frozen=True)
@@ -84,12 +86,16 @@ class PropertyAccess:
     """Outcome of resolving one attribute read, assignment or deletion.
 
     ``accessor`` set: the access runs that function (a property getter, setter
-    or deleter, ``__get__`` or ``__getattr__``). ``reason`` set: user code may
-    run but cannot be established. Neither: the access runs no user code.
+    or deleter, ``__get__``, ``__getattr__``, or a proven interception hook).
+    ``hook`` names the interception hook when ``accessor`` is one so callers
+    can distinguish it from a normal property accessor. ``reason`` set: user
+    code may run but cannot be established. Neither: the access runs no user
+    code.
     """
 
     accessor: Optional[FunctionInfo] = None
     reason: Optional[str] = None
+    hook: Optional[str] = None
 
     @property
     def is_resolved(self) -> bool:
@@ -645,11 +651,11 @@ class PropertyResolver:
         hook = _ACCESS_HOOKS[access]
         if self._patched_all or attr in self._patched_names:
             return PropertyAccess(reason="class_patched")
-        if access != "getter" and hook in self._patched_names:
+        if hook in self._patched_names:
             return PropertyAccess(reason="class_patched")
         if not exact and self._may_be_overridden(cls, attr):
             return PropertyAccess(reason="possible_override")
-        if not exact and access != "getter" and self._may_be_overridden(cls, hook):
+        if not exact and self._may_be_overridden(cls, hook):
             return PropertyAccess(reason="possible_override")
         hierarchy, complete = self._hierarchy(cls)
         if not exact and self._is_structural(hierarchy):
@@ -660,7 +666,7 @@ class PropertyResolver:
         if access != "getter" and any(self._is_frozen_dataclass(k) for k in hierarchy):
             return PropertyAccess(reason="custom_setattr")
         found = self._search(hierarchy, complete, attr, access, hook=hook)
-        if access != "getter" or bound or found.is_unresolved:
+        if access != "getter" or bound or found.is_unresolved or found.hook is not None:
             return found
         return self._getattr_fallback(cls, hierarchy, attr, exact=exact)
 
@@ -793,6 +799,64 @@ class PropertyResolver:
                         return True
         return False
 
+    def _is_single_inheritance(self, hierarchy: List[ClassInfo]) -> bool:
+        """True when every class in ``hierarchy`` has at most one non-``object`` base."""
+        for klass in hierarchy:
+            non_object = [
+                base
+                for base in klass.node.bases
+                if not (isinstance(base, ast.Name) and base.id == "object" and self._object_is_builtin())
+            ]
+            if len(non_object) > 1:
+                return False
+        return True
+
+    @staticmethod
+    def _is_proven_hook_body(func: FunctionInfo) -> bool:
+        """Reject interception hook bodies that reflect or delegate to hidden dispatch."""
+        if isinstance(func.node, ast.AsyncFunctionDef):
+            return False
+        for inner in ast.walk(func.node):
+            if isinstance(inner, ast.Attribute) and inner.attr in _UNPROVEN_HOOK_ATTRS:
+                return False
+            if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name):
+                if inner.func.id in _REFLECTION_NAMES or inner.func.id == "super":
+                    return False
+        return True
+
+    def _resolve_interception_hook(
+        self,
+        klass: ClassInfo,
+        hierarchy: List[ClassInfo],
+        complete: bool,
+        hook: str,
+        access: str,
+    ) -> PropertyAccess:
+        """Resolve a direct, unconditional, undecorated local interception hook."""
+        fallback = "dynamic_attribute" if access == "getter" else "custom_setattr"
+        if not complete or not self._is_single_inheritance(hierarchy):
+            return PropertyAccess(reason=fallback)
+        if self._patched_all or hook in self._patched_names or hook in self._stored_names:
+            return PropertyAccess(reason="class_patched")
+        if self._dynamic_state:
+            return PropertyAccess(reason=fallback)
+        bindings = self._bindings_in_class(klass).get(hook) or []
+        infos = self.index.class_methods.get((klass.class_id, hook), [])
+        if not (
+            len(bindings) == 1
+            and bindings[0][1]
+            and len(infos) == 1
+            and infos[0].node is bindings[0][0]
+            and infos[0].func_type == "method"
+            and not isinstance(infos[0].node, ast.AsyncFunctionDef)
+            and not infos[0].node.decorator_list
+            and not infos[0].has_unknown_decorator
+        ):
+            return PropertyAccess(reason=fallback)
+        if not self._is_proven_hook_body(infos[0]):
+            return PropertyAccess(reason=fallback)
+        return PropertyAccess(accessor=infos[0], hook=hook)
+
     def _search(
         self,
         hierarchy: List[ClassInfo],
@@ -808,9 +872,7 @@ class PropertyResolver:
             if klass.has_wildcard_import:
                 return PropertyAccess(reason="dynamic_member")
             if hook and self._bindings_in_class(klass).get(hook):
-                return PropertyAccess(
-                    reason="dynamic_attribute" if access == "getter" else "custom_setattr"
-                )
+                return self._resolve_interception_hook(klass, hierarchy, complete, hook, access)
         for klass in hierarchy:
             found = self._member_in_class(klass, attr, access)
             if found is not None:

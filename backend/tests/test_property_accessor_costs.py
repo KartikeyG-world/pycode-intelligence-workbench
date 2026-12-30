@@ -199,8 +199,6 @@ def test_unproven_receiver_stays_partial(body):
 @pytest.mark.parametrize(
     "header, member, body, reason",
     [
-        ("", "def __setattr__(self, name, value):\n        pass", "box.value = 1", "custom_setattr"),
-        ("", "def __delattr__(self, name):\n        pass", "del box.value", "custom_setattr"),
         ("@dataclass(frozen=True)", "pass", "box.value = 1", "custom_setattr"),
         ("", "value = make()", "box.value = 1", "dynamic_member"),
     ],
@@ -217,6 +215,25 @@ def probe(box: Child):
     {body}
 """
     assert accesses(code) == [("deleter" if body.startswith("del") else "setter", reason)]
+
+
+@pytest.mark.parametrize(
+    "member, body, hook",
+    [
+        ("def __setattr__(self, name, value):\n        pass", "box.value = 1", "__setattr__"),
+        ("def __delattr__(self, name):\n        pass", "del box.value", "__delattr__"),
+    ],
+)
+def test_proven_interception_hook_resolves_distinct_from_property_accessor(member, body, hook):
+    code = f"""
+{BOX}
+class Child(Box):
+    {member}
+
+def probe(box: Child):
+    {body}
+"""
+    assert accesses(code) == [(hook, hook)]
 
 
 @pytest.mark.parametrize(

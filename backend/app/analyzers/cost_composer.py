@@ -1299,7 +1299,13 @@ class CostComposer:
             for site in self.call_graph.call_sites:
                 if site.caller_id == fid and site.callee_id in scc:
                     total_cycle_calls += 1
-                    if site.delegation is not None or site.property_access in ("setter", "deleter"):
+                    if site.delegation is not None or site.property_access in (
+                        "setter",
+                        "deleter",
+                        "__getattribute__",
+                        "__setattr__",
+                        "__delattr__",
+                    ):
                         has_unknown_transformation = True
                     if site.arg_classifications:
                         for ac in site.arg_classifications:
@@ -4984,6 +4990,8 @@ class CostComposer:
 
                 if site.delegation is not None:
                     description = f"Full delegated iteration of generator '{site.callee_name}'"
+                elif site.property_access in ("__getattribute__", "__setattr__", "__delattr__"):
+                    description = f"Resolved to attribute interception hook '{site.callee_name}'"
                 elif site.property_access in ("setter", "deleter"):
                     description = f"Resolved to property {site.property_access} '{site.callee_name}'"
                 else:

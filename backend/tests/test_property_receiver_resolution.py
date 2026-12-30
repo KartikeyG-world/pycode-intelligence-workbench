@@ -973,7 +973,7 @@ def probe(obj: Box):
     assert_unresolved(code, "custom_descriptor")
 
 
-def test_custom_getattribute_makes_attribute_reads_unresolved():
+def test_custom_getattribute_resolves_proven_local_hook():
     code = """
 class Box:
     def __getattribute__(self, name):
@@ -986,10 +986,15 @@ class Box:
 def probe(obj: Box):
     return obj.value
 """
-    assert_unresolved(code, "dynamic_attribute")
+    index, graph = build(code)
+    sites = property_sites(graph, index, "probe")
+    assert len(sites) == 1
+    assert sites[0].is_resolved
+    assert sites[0].property_access == "__getattribute__"
+    assert index.functions[sites[0].callee_id].qualified_name == "Box.__getattribute__"
 
 
-def test_inherited_custom_getattribute_makes_attribute_reads_unresolved():
+def test_inherited_custom_getattribute_resolves_proven_local_base_hook():
     code = """
 class Magic:
     def __getattribute__(self, name):
@@ -1003,7 +1008,12 @@ class Box(Magic):
 def probe(obj: Box):
     return obj.value
 """
-    assert_unresolved(code, "dynamic_attribute")
+    index, graph = build(code)
+    sites = property_sites(graph, index, "probe")
+    assert len(sites) == 1
+    assert sites[0].is_resolved
+    assert sites[0].property_access == "__getattribute__"
+    assert index.functions[sites[0].callee_id].qualified_name == "Magic.__getattribute__"
 
 
 @pytest.mark.parametrize(
@@ -1544,3 +1554,229 @@ def test_pathological_annotation_text_is_ignored():
     deep = "(" * 5000 + "Cheap" + ")" * 5000
     code = TWO_CLASSES + f"\ndef probe(obj: {deep!r}):\n    return obj.value\n"
     assert_unresolved(code, "unproven_receiver")
+
+
+# ------------------------------------ Group Z: inherited interception hooks (#317)
+@pytest.mark.parametrize(
+    "hook_def, body, hook_name",
+    [
+        ("def __getattribute__(self, name):\n        return 1", "return obj.value", "__getattribute__"),
+        ("def __setattr__(self, name, val):\n        pass", "obj.value = 1", "__setattr__"),
+        ("def __delattr__(self, name):\n        pass", "del obj.value", "__delattr__"),
+    ],
+)
+def test_inherited_interception_hooks_resolve_on_single_inheritance(hook_def, body, hook_name):
+    code = f"""
+class Base:
+    {hook_def}
+
+class Mid(Base):
+    pass
+
+class Box(Mid):
+    @property
+    def value(self):
+        return 1
+
+    @value.setter
+    def value(self, val):
+        pass
+
+    @value.deleter
+    def value(self):
+        pass
+
+def probe(obj: Box):
+    {body}
+"""
+    index, graph = build(code)
+    sites = property_sites(graph, index, "probe")
+    assert len(sites) == 1
+    assert sites[0].is_resolved
+    assert sites[0].property_access == hook_name
+    assert index.functions[sites[0].callee_id].qualified_name == f"Base.{hook_name}"
+    assert_graph_consistent(graph)
+
+
+def test_subclass_interception_hook_shadows_base_hook():
+    code = """
+class GrandBase:
+    def __getattribute__(self, name):
+        return 1
+
+class Mid(GrandBase):
+    def __getattribute__(self, name):
+        return 2
+
+class Child(Mid):
+    @property
+    def value(self):
+        return 3
+
+def probe():
+    return Child().value
+"""
+    index, graph = build(code)
+    sites = property_sites(graph, index, "probe")
+    assert len(sites) == 1
+    assert sites[0].property_access == "__getattribute__"
+    assert index.functions[sites[0].callee_id].qualified_name == "Mid.__getattribute__"
+
+
+def test_declared_base_receiver_with_subclass_getattribute_is_possible_override():
+    code = """
+class Base:
+    @property
+    def value(self):
+        return 1
+
+class Child(Base):
+    def __getattribute__(self, name):
+        return 2
+
+def probe(obj: Base):
+    return obj.value
+"""
+    assert_unresolved(code, "possible_override")
+
+
+@pytest.mark.parametrize(
+    "extra_cls, reason",
+    [
+        ("from ext import External\nclass Base(External):\n    def __getattribute__(self, name):\n        return 1\n    @property\n    def value(self):\n        return 1\nclass Box(Base):\n    pass", "incomplete_hierarchy"),
+        ("class Base:\n    def __getattribute__(self, name):\n        return 1\nclass Mixin:\n    pass\nclass Box(Base, Mixin):\n    @property\n    def value(self):\n        return 1", "dynamic_attribute"),
+        ("class Base:\n    def __getattribute__(self, name):\n        return 1\nclass Box(Base, metaclass=Meta):\n    @property\n    def value(self):\n        return 1", "dynamic_class"),
+    ],
+    ids=["external-base", "multiple-inheritance", "metaclass"],
+)
+def test_interception_hook_stays_unresolved_for_unsupported_hierarchy(extra_cls, reason):
+    code = f"""
+{extra_cls}
+
+def probe(obj: Box):
+    return obj.value
+"""
+    assert_unresolved(code, reason)
+
+
+@pytest.mark.parametrize(
+    "hook_def",
+    [
+        "@wrap\n    def __getattribute__(self, name):\n        return 1",
+        "if FLAG:\n        def __getattribute__(self, name):\n            return 1",
+        "async def __getattribute__(self, name):\n        return 1",
+        "def __getattribute__(self, name):\n        return super().__getattribute__(name)",
+        "def __getattribute__(self, name):\n        return object.__getattribute__(self, name)",
+        "def __getattribute__(self, name):\n        return eval(name)",
+        "def __getattribute__(self, name):\n        return self.__dict__[name]",
+    ],
+    ids=["decorated", "conditional", "async", "super-delegate", "object-delegate", "eval", "dict"],
+)
+def test_unproven_interception_hook_stays_unresolved(hook_def):
+    code = f"""
+FLAG = True
+def wrap(fn):
+    return fn
+
+class Base:
+    {hook_def}
+
+class Box(Base):
+    @property
+    def value(self):
+        return 1
+
+def probe(obj: Box):
+    return obj.value
+"""
+    assert_unresolved(code, "dynamic_attribute")
+
+
+@pytest.mark.parametrize(
+    "mutation, expected_reason",
+    [
+        ("Base.__getattribute__ = lambda self, name: 0", "class_patched"),
+        ("del Base.__getattribute__", "class_patched"),
+        ("setattr(Base, '__getattribute__', lambda self, name: 0)", "class_patched"),
+        ("def touch(obj, k):\n    setattr(obj, k, 1)", "dynamic_attribute"),
+        ("def touch(obj):\n    return vars(obj)", "dynamic_attribute"),
+        ("def touch(obj):\n    return obj.__dict__", "dynamic_attribute"),
+    ],
+    ids=["patch-assign", "patch-del", "patch-setattr", "dynamic-setattr", "vars", "dunder-dict"],
+)
+def test_mutation_and_dynamic_namespace_ops_invalidate_hook_proof(mutation, expected_reason):
+    code = f"""
+class Base:
+    def __getattribute__(self, name):
+        return 1
+
+class Box(Base):
+    @property
+    def value(self):
+        return 1
+
+{mutation}
+
+def probe(obj: Box):
+    return obj.value
+"""
+    assert_unresolved(code, expected_reason)
+
+
+def test_inherited_hook_cost_composes_in_loop_without_double_counting_and_preserves_ast():
+    import ast as _ast
+
+    code = """
+class Base:
+    def __getattribute__(self, name):
+        total = 0
+        for _ in name:
+            total += 1
+        return total
+
+class Box(Base):
+    @property
+    def value(self):
+        return 1
+
+def single(obj: Box):
+    return obj.value
+
+def looped(obj: Box, items):
+    out = 0
+    for _ in items:
+        out += obj.value
+    return out
+"""
+    tree = _tree(code)
+    before = _ast.dump(tree)
+    result = ComplexityAnalyzer().analyze(tree)
+    after = _ast.dump(tree)
+    assert before == after
+
+    by_name = {f["name"]: f for f in result.function_analyses}
+    assert by_name["single"]["time_complexity"] == "O(n)"
+    assert by_name["single"]["analysis_status"] == "COMPLETE"
+    assert by_name["looped"]["time_complexity"] == "O(n²)"
+    assert by_name["looped"]["analysis_status"] == "COMPLETE"
+
+
+def test_inherited_hook_is_never_executed():
+    code = """
+class Base:
+    def __getattribute__(self, name):
+        raise RuntimeError("must never execute")
+
+class Box(Base):
+    @property
+    def value(self):
+        return 1
+
+def probe(obj: Box):
+    return obj.value
+"""
+    index, graph = build(code)
+    sites = property_sites(graph, index, "probe")
+    assert len(sites) == 1
+    assert sites[0].property_access == "__getattribute__"
+    assert index.functions[sites[0].callee_id].qualified_name == "Base.__getattribute__"

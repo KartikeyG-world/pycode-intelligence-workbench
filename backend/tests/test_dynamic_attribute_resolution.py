@@ -150,7 +150,9 @@ class Child(Proxy):
 def probe():
     return Child(1).missing
 """
-    assert "unresolved_property:missing:dynamic_attribute" in sites(code)
+    got = sites(code)
+    assert "Child.__getattribute__" in got
+    assert "Proxy.__getattr__" not in got
 
 
 def test_decorated_getattr_is_not_trusted():

@@ -138,11 +138,11 @@ export function buildProjectCallGraph(data: ProjectAnalyzeResponse): ProjectCall
     });
   }
 
-  const recursiveComponents = findRecursiveComponents([...nodes.keys()], edges);
+  const recursiveComponents = findRecursiveComponents(Array.from(nodes.keys()), edges);
   const recursiveIds = new Set(recursiveComponents.flat());
   for (const node of nodes.values()) node.isRecursive ||= recursiveIds.has(node.id);
   return {
-    nodes: [...nodes.values()].sort((a, b) => a.id.localeCompare(b.id)),
+    nodes: Array.from(nodes.values()).sort((a, b) => a.id.localeCompare(b.id)),
     edges,
     circularImports: data.circular_imports ?? [],
     recursiveComponents,

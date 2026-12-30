@@ -40,6 +40,7 @@ describe("project call graph", () => {
     const graph = buildProjectCallGraph(project);
     expect(graph.nodes.map((node) => node.id)).toContain("alpha::run");
     expect(graph.nodes.map((node) => node.id)).toContain("beta::run");
+    expect(new Set(graph.nodes.map((node) => node.id)).size).toBe(graph.nodes.length);
     expect(graph.edges.filter((edge) => edge.kind === "local")).toHaveLength(1);
     expect(graph.edges.filter((edge) => edge.kind === "cross_module")).toHaveLength(2);
   });

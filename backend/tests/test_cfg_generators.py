@@ -24,7 +24,7 @@ def gen():
     yield 1
 """)
 
-    assert cfg.cyclomatic_status == "COMPLETE"
+    assert cfg.cyclomatic_status == "PARTIAL"
     assert edge_types(cfg).count("yield_suspend") == 1
     assert edge_types(cfg).count("yield_resume") == 1
     suspension_blocks = [
@@ -44,7 +44,7 @@ def gen():
     yield 3
 """)
 
-    assert cfg.cyclomatic_status == "COMPLETE"
+    assert cfg.cyclomatic_status == "PARTIAL"
     assert edge_types(cfg).count("yield_suspend") == 3
     assert edge_types(cfg).count("yield_resume") == 3
 
@@ -58,7 +58,7 @@ def gen(flag):
         yield 2
 """)
 
-    assert cfg.cyclomatic_status == "COMPLETE"
+    assert cfg.cyclomatic_status == "PARTIAL"
     assert cfg.decision_points == {"if": 1}
     assert edge_types(cfg).count("yield_suspend") == 2
     assert edge_types(cfg).count("yield_resume") == 2
@@ -73,7 +73,7 @@ def gen(items):
         yield item
 """)
 
-    assert cfg.cyclomatic_status == "COMPLETE"
+    assert cfg.cyclomatic_status == "PARTIAL"
     assert edge_types(cfg).count("yield_suspend") == 1
     assert edge_types(cfg).count("yield_resume") == 1
     assert "loop_back" in edge_types(cfg)
@@ -98,7 +98,7 @@ def gen():
     return (yield 1)
 """)
 
-    assert cfg.cyclomatic_status == "COMPLETE"
+    assert cfg.cyclomatic_status == "PARTIAL"
     assert "yield_suspend" in edge_types(cfg)
     assert "yield_resume" in edge_types(cfg)
     assert "return" in edge_types(cfg)
@@ -111,7 +111,7 @@ def gen():
     return 42
 """)
 
-    assert cfg.cyclomatic_status == "COMPLETE"
+    assert cfg.cyclomatic_status == "PARTIAL"
     assert "yield_resume" in edge_types(cfg)
     assert "return" in edge_types(cfg)
 
@@ -123,7 +123,7 @@ def gen():
     raise RuntimeError("stop")
 """)
 
-    assert cfg.cyclomatic_status == "COMPLETE"
+    assert cfg.cyclomatic_status == "PARTIAL"
     assert "yield_resume" in edge_types(cfg)
     assert "raise" in edge_types(cfg)
 
@@ -199,11 +199,15 @@ def suspensions_after(cfg, block_id):
     return sum(cfg.nodes[nid].block_type == "yield_suspension" for nid in seen)
 
 
-def assert_complete(cfg, suspensions, complexity):
-    assert cfg.cyclomatic_status == "COMPLETE", cfg.limitations
+def assert_protocol_graph(cfg, suspensions, complexity):
+    assert cfg.cyclomatic_status == "PARTIAL", cfg.limitations
     assert len(edges_of(cfg, "yield_suspend")) == suspensions
     assert len(edges_of(cfg, "yield_resume")) == suspensions
-    assert cfg.graph_cyclomatic == cfg.decision_cyclomatic == complexity
+    assert cfg.decision_cyclomatic == complexity
+    assert cfg.cyclomatic_complexity == complexity
+    assert cfg.is_provisional
+    assert cfg.graph_cyclomatic == complexity + 3 * suspensions
+    assert cfg.cyclomatic_discrepancy == -3 * suspensions
     assert cfg.unreachable_basic_blocks == 0
 
 
@@ -218,7 +222,7 @@ def gen(flag):
     value = {expression}
 """)
 
-    assert_complete(cfg, suspensions=taken + skipped, complexity=2)
+    assert_protocol_graph(cfg, suspensions=taken + skipped, complexity=2)
     assert cfg.decision_points == {"if_exp": 1}
     assert suspensions_after(cfg, edges_of(cfg, "branch_true")[0].target) == taken
     assert suspensions_after(cfg, edges_of(cfg, "branch_false")[0].target) == skipped
@@ -238,7 +242,7 @@ def gen(flag, value):
     {statement}
 """)
 
-    assert cfg.cyclomatic_status == "COMPLETE", cfg.limitations
+    assert cfg.cyclomatic_status == "PARTIAL", cfg.limitations
     assert len(edges_of(cfg, "yield_suspend")) == 1
     assert suspensions_after(cfg, edges_of(cfg, "branch_false")[0].target) == 0
 
@@ -249,7 +253,7 @@ def gen(a, b):
     value = ((yield 1) if a else 2) if b else (yield 3)
 """)
 
-    assert_complete(cfg, suspensions=2, complexity=3)
+    assert_protocol_graph(cfg, suspensions=2, complexity=3)
 
 
 def test_boolean_condition_is_evaluated_before_the_yielding_branch():
@@ -258,7 +262,7 @@ def gen(a, b):
     value = (yield 1) if a and b else 2
 """)
 
-    assert_complete(cfg, suspensions=1, complexity=3)
+    assert_protocol_graph(cfg, suspensions=1, complexity=3)
     assert cfg.decision_points == {"and": 1, "if_exp": 1}
 
 
@@ -268,7 +272,7 @@ def gen(a, b):
     value = a if (yield 1) else b
 """)
 
-    assert_complete(cfg, suspensions=1, complexity=2)
+    assert_protocol_graph(cfg, suspensions=1, complexity=2)
     assert suspensions_after(cfg, edges_of(cfg, "branch_true")[0].target) == 0
     assert suspensions_after(cfg, edges_of(cfg, "branch_false")[0].target) == 0
 
@@ -283,7 +287,7 @@ def gen(flag, a, b):
     {statement}
 """)
 
-    assert_complete(cfg, suspensions=suspensions, complexity=2)
+    assert_protocol_graph(cfg, suspensions=suspensions, complexity=2)
     # The later yield runs after the branches join, not before the condition.
     assert suspensions_after(cfg, edges_of(cfg, "branch_false")[0].target) == 1
 
@@ -295,7 +299,7 @@ def gen(flag):
     yield "a" if flag else "b"
 """)
 
-    assert_complete(cfg, suspensions=1, complexity=1)
+    assert_protocol_graph(cfg, suspensions=1, complexity=1)
 
 
 def test_conditional_expression_as_if_test_models_branch_yields():
@@ -305,7 +309,7 @@ def gen(flag):
         process()
 """)
 
-    assert_complete(cfg, suspensions=2, complexity=4)
+    assert_protocol_graph(cfg, suspensions=2, complexity=4)
 
 
 def assert_test_is_repeated(cfg):
@@ -325,7 +329,7 @@ def gen():
         process()
 """)
 
-    assert_complete(cfg, suspensions=1, complexity=2)
+    assert_protocol_graph(cfg, suspensions=1, complexity=2)
     assert cfg.decision_points == {"while": 1}
     assert_test_is_repeated(cfg)
 
@@ -337,7 +341,7 @@ def gen():
         process()
 """)
 
-    assert_complete(cfg, suspensions=2, complexity=2)
+    assert_protocol_graph(cfg, suspensions=2, complexity=2)
     assert_test_is_repeated(cfg)
     first, second = edges_of(cfg, "yield_suspend")
     assert suspensions_after(cfg, first.source) == 2
@@ -356,7 +360,7 @@ def gen(a, b):
         finish()
 """)
 
-    assert_complete(cfg, suspensions=1, complexity=4)
+    assert_protocol_graph(cfg, suspensions=1, complexity=4)
     entry = edges_of(cfg, "yield_suspend")[0].source
     assert edges_of(cfg, "continue")[0].target == entry
     assert cfg.nodes[edges_of(cfg, "loop_exit")[0].target].label == "Loop Else"
@@ -370,7 +374,7 @@ def gen(flag, done):
         process()
 """)
 
-    assert_complete(cfg, suspensions=1, complexity=3)
+    assert_protocol_graph(cfg, suspensions=1, complexity=3)
     entry = edges_of(cfg, "branch_true")[0].source
     assert edges_of(cfg, "loop_back")[0].target == entry
     assert suspensions_after(cfg, edges_of(cfg, "branch_true")[0].target) >= 1
@@ -434,3 +438,183 @@ def gen(flag):
     CFGBuilder.build_all(tree)
 
     assert ast.dump(tree, include_attributes=True) == before
+
+
+def protocol_event(cfg, kind, suspension=None):
+    edge = next(
+        edge for edge in cfg.edges
+        if edge.edge_type == kind and (suspension is None or edge.source == suspension)
+    )
+    assert cfg.nodes[edge.source].block_type == "yield_suspension"
+    return cfg.nodes[edge.target]
+
+
+def outgoing(cfg, block, kind=None):
+    return [
+        edge for edge in cfg.edges
+        if edge.source == block.block_id and (kind is None or edge.edge_type == kind)
+    ]
+
+
+def assert_reachable_protocol_graph(cfg):
+    assert cfg.cyclomatic_status == "PARTIAL"
+    assert cfg.is_provisional and cfg.risk_rank is None
+    assert cfg.reachable_nodes == cfg.total_nodes == len(cfg.nodes)
+    assert cfg.reachable_edges == cfg.total_edges == len(cfg.edges)
+    assert cfg.unreachable_basic_blocks == 0
+    assert all(edge.source in cfg.nodes and edge.target in cfg.nodes for edge in cfg.edges)
+    assert len({edge.edge_id for edge in cfg.edges}) == len(cfg.edges)
+    assert cfg.graph_cyclomatic == cfg.reachable_edges - cfg.reachable_nodes + 2
+    assert cfg.decision_cyclomatic == 1 + sum(cfg.decision_points.values())
+    assert cfg.cyclomatic_complexity == cfg.decision_cyclomatic
+    assert cfg.cyclomatic_discrepancy == cfg.decision_cyclomatic - cfg.graph_cyclomatic
+
+
+def test_local_generator_protocol_events_are_external_not_evaluated_values():
+    tree = ast.parse('''
+def gen():
+    received = yield must_not_run()
+    return received
+
+generator = gen()
+generator.send(must_not_run())
+generator.throw(ValueError("never constructed"))
+generator.close()
+''')
+    before = ast.dump(tree, include_attributes=True)
+    cfgs = CFGBuilder.build_all(tree)
+    cfg = cfgs["gen@2"]
+    assert ast.dump(tree, include_attributes=True) == before
+    suspension = edges_of(cfg, "yield_suspend")[0].target
+    assert {edge.edge_type for edge in outgoing(cfg, cfg.nodes[suspension])} == {
+        "yield_resume", "yield_send", "yield_throw", "yield_close",
+    }
+    assert protocol_event(cfg, "yield_send") is protocol_event(cfg, "yield_resume")
+    for kind in ("yield_throw", "yield_close"):
+        event = protocol_event(cfg, kind)
+        assert event.statements == []
+        assert event.terminator_type == "raise"
+        assert [edge.target for edge in outgoing(cfg, event, "raise")] == [cfg.exit_id]
+    assert not any(edge.edge_type.startswith("yield_") for edge in cfgs["<module>"].edges)
+    assert any("external candidate events" in item for item in cfg.limitations)
+    assert_reachable_protocol_graph(cfg)
+    serialized = cfg.to_dict()
+    assert {edge["edge_type"] for edge in serialized["edges"]} >= {
+        "yield_send", "yield_throw", "yield_close",
+    }
+
+
+def test_throw_candidates_and_close_compatible_handler_dispatch():
+    _, cfg = build_generator('''
+def gen():
+    try:
+        yield 1
+    except Exception:
+        recovered = True
+    except GeneratorExit:
+        closed = True
+    finally:
+        cleaned = True
+''')
+    thrown = protocol_event(cfg, "yield_throw")
+    closing = protocol_event(cfg, "yield_close")
+    assert {cfg.nodes[edge.target].label for edge in outgoing(cfg, thrown, "except_dispatch")} == {
+        "except Exception", "except GeneratorExit",
+    }
+    close_dispatch = outgoing(cfg, closing, "except_dispatch")
+    assert len(close_dispatch) == 1
+    assert cfg.nodes[close_dispatch[0].target].label == "except GeneratorExit"
+    assert "matched" in close_dispatch[0].label
+    assert not any(edge.label == "except (implicit candidate)" for edge in cfg.edges)
+    assert len(outgoing(cfg, thrown, "finally_cleanup")) == 1
+    assert_reachable_protocol_graph(cfg)
+
+
+@pytest.mark.parametrize("handler", ["except:", "except BaseException:", "except (ValueError, BaseException):"])
+def test_unknown_throw_catch_all_has_no_fabricated_unhandled_path(handler):
+    _, cfg = build_generator(f'''
+def gen():
+    try:
+        yield 1
+    {handler}
+        recovered = True
+''')
+    thrown = protocol_event(cfg, "yield_throw")
+    closing = protocol_event(cfg, "yield_close")
+    for event in (thrown, closing):
+        edges = outgoing(cfg, event)
+        assert len(edges) == 1
+        assert edges[0].edge_type == "except_dispatch"
+        assert cfg.nodes[edges[0].target].block_type == "except_handler"
+    assert_reachable_protocol_graph(cfg)
+
+
+def test_throw_and_close_unwind_nested_finally_and_with_cleanup_in_order():
+    _, cfg = build_generator('''
+def gen():
+    with resource():
+        try:
+            yield 1
+        except Exception:
+            recovered = True
+        finally:
+            cleaned = True
+''')
+    for kind in ("yield_throw", "yield_close"):
+        event = protocol_event(cfg, kind)
+        edge = outgoing(cfg, event, "finally_cleanup")
+        assert len(edge) == 1
+        cleanup = cfg.nodes[edge[0].target]
+        assert cleanup.block_type == "finally_block"
+        assert "cleaned = True" in cleanup.statement_snippets()
+        with_edges = outgoing(cfg, cleanup, "with_cleanup")
+        assert len(with_edges) == 1
+        with_cleanup = cfg.nodes[with_edges[0].target]
+        assert with_cleanup.label.startswith("With Cleanup")
+        assert [edge.target for edge in outgoing(cfg, with_cleanup, "raise")] == [cfg.exit_id]
+    assert not outgoing(cfg, protocol_event(cfg, "yield_close"), "except_dispatch")
+    assert_reachable_protocol_graph(cfg)
+
+
+def test_close_uses_builtin_generator_exit_not_shadowed_source_binding():
+    _, cfg = build_generator('''
+def gen():
+    GeneratorExit = ValueError
+    try:
+        yield 1
+    except Exception:
+        recovered = True
+    except BaseException:
+        closed = True
+''')
+    closing = protocol_event(cfg, "yield_close")
+    assert [cfg.nodes[edge.target].label for edge in outgoing(cfg, closing, "except_dispatch")] == [
+        "except BaseException",
+    ]
+    assert_reachable_protocol_graph(cfg)
+
+
+def test_nested_dynamic_delegation_keeps_protocol_unresolved():
+    cfgs = CFGBuilder.build_all(ast.parse('''
+def child(items):
+    yield from items
+
+def gen(items):
+    yield 1
+    yield from child(items)
+'''))
+    for key in ("child@2", "gen@5"):
+        cfg = cfgs[key]
+        assert any("yield from delegation" in item and "send/throw/close" in item for item in cfg.limitations)
+        delegate_suspension = next(node for node in cfg.nodes.values() if node.label == "yield from suspension")
+        assert {edge.edge_type for edge in outgoing(cfg, delegate_suspension)} == {"yield_resume"}
+        assert_reachable_protocol_graph(cfg)
+    assert len(edges_of(cfgs["gen@5"], "yield_send")) == 1
+
+
+def test_async_generator_protocol_is_explicitly_partial_not_sync_transitions():
+    cfg = CFGBuilder.build_all(ast.parse('async def gen():\n    yield 1\n'))["gen@1"]
+    assert "yield_resume" in edge_types(cfg)
+    assert not {"yield_send", "yield_throw", "yield_close"}.intersection(edge_types(cfg))
+    assert any("asend/athrow/aclose" in item for item in cfg.limitations)
+    assert_reachable_protocol_graph(cfg)

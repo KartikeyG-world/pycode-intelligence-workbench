@@ -233,3 +233,47 @@ def test_shadowed_materializer_is_not_treated_as_builtin_list():
         return list(itertools.product(a, b))
     """)
     assert not any("itertools.product: materialized" in p for p in row["patterns"])
+
+
+def test_product_outer_loop_propagates_to_nested_loop_cubic():
+    row = analyze("""
+    import itertools
+    def run(a: list[int], b: list[int], rows: list[int]):
+        total = 0
+        for pair in itertools.product(a, b):
+            for row in rows:
+                total += 1
+        return total
+    """)
+    assert "n^3" in row["time_complexity"] or "n³" in row["time_complexity"], row["time_complexity"]
+
+
+def test_product_loop_propagates_to_linear_helper_call():
+    row = analyze("""
+    import itertools
+    def scan(items: list[int]):
+        total = 0
+        for x in items:
+            total += x
+        return total
+    def run(a: list[int], b: list[int], items: list[int]):
+        total = 0
+        for pair in itertools.product(a, b):
+            total += scan(items)
+        return total
+    """)
+    assert "n^3" in row["time_complexity"] or "n³" in row["time_complexity"], row["time_complexity"]
+
+
+def test_unbounded_itertools_outer_loop_with_nested_loop_stays_partial():
+    row = analyze("""
+    import itertools
+    def run(rows: list[int]):
+        total = 0
+        for i in itertools.count():
+            for row in rows:
+                total += 1
+        return total
+    """)
+    assert row["unresolved_costs"]
+    assert row.get("analysis_status") == "PARTIAL" or not row.get("cost_model_complete", True)

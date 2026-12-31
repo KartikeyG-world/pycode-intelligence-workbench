@@ -2103,6 +2103,37 @@ async def async_nested(cm1, cm2):
             for e in cfg.edges
         )
 
+    def test_async_exit_failure_routes_from_normal_and_abrupt_cleanup_paths(self):
+        code = """
+async def async_exits(items, cm, flag, other):
+    try:
+        for item in items:
+            async with cm:
+                if item == 0:
+                    continue
+                if item < 0:
+                    break
+                if flag:
+                    raise ValueError()
+                if other:
+                    return 1
+    except RuntimeError:
+        pass
+"""
+        cfg = CFGBuilder.build_all(ast.parse(code))["async_exits@2"]
+        handler_id = next(b.block_id for b in cfg.nodes.values() if b.label == "except RuntimeError")
+        for suffix in ("", " (continue)", " (break)", " (raise (unhandled))", " (return)"):
+            cleanup = next(b for b in cfg.nodes.values() if b.label == f"AsyncWith Cleanup{suffix}")
+            assert any(
+                e.source == cleanup.block_id
+                and e.target == handler_id
+                and e.edge_type == "except_dispatch"
+                and "async_context_exit" in (e.label or "")
+                and "candidate" in e.label
+                for e in cfg.edges
+            )
+        assert cfg.graph_cyclomatic == max(1, cfg.reachable_edges - cfg.reachable_nodes + 2)
+
     def test_with_nested_try_except_handled_keeps_normal_continuation(self):
         code = """
 def with_handled(cm):

@@ -2058,3 +2058,407 @@ class TestAssertSuppressionRouting:
         fin_blocks = [b for b in _blocks_with_snippet(cfg, "inner_cleanup()") if not b.is_unreachable]
         assert len(fin_blocks) >= 1
         assert not _blocks_with_snippet(cfg, "return 1")[0].is_unreachable
+
+
+_UNPROVEN_LIMITATION = "exception suppression cannot be statically proven"
+
+
+def _manager(
+    exit_body: str,
+    header: str = "class Guard:",
+    exit_def: str = "def __exit__(self, exc_type, exc, tb):",
+) -> str:
+    """Source of a context-manager class whose exit method has the given body."""
+    body = "\n".join(f"        {line}" for line in dedent(exit_body).strip().splitlines())
+    return f"{header}\n    def __enter__(self):\n        return self\n    {exit_def}\n{body}\n"
+
+
+def _build_guarded(manager: str, with_item: str = "Guard()", before: str = "", func: str = "def subject():"):
+    """A function whose managed body always raises, followed by ``return 1``."""
+    keyword = "async with" if func.startswith("async") else "with"
+    setup = f"    {before}\n" if before else ""
+    return _build(f"{manager}\n{func}\n{setup}    {keyword} {with_item}:\n        raise ValueError()\n    return 1\n")
+
+
+def _assert_suppressed(cfg, provenance: str):
+    assert not _blocks_with_snippet(cfg, "return 1")[0].is_unreachable
+    assert not any(e.edge_type == "raise" for e in cfg.edges)
+    assert any(e.label == f"suppressed by {provenance}" for e in cfg.edges)
+
+
+def _assert_propagated(cfg, provenance: str):
+    assert _blocks_with_snippet(cfg, "return 1")[0].is_unreachable
+    assert any(e.edge_type == "raise" and e.target == cfg.exit_id for e in cfg.edges)
+    assert any(e.label == f"raise -> cleanup (not suppressed by {provenance})" for e in cfg.edges)
+
+
+def _assert_unproven(cfg):
+    _assert_partial_invariants(cfg)
+    assert any(_UNPROVEN_LIMITATION in lim for lim in cfg.limitations)
+    assert any(e.edge_type == "raise" and e.target == cfg.exit_id for e in cfg.edges)
+    assert not any("suppressed by" in (e.label or "") for e in cfg.edges)
+
+
+class TestSourceDefinedExitTruthValue:
+    @pytest.mark.parametrize(
+        "exit_body",
+        [
+            "return True",
+            "return 1",
+            "return 'handled'",
+            "return not False",
+            '"""Swallow everything."""\nreturn True',
+            "if exc_type is None:\n    return True\nelse:\n    return True",
+            "try:\n    return True\nfinally:\n    pass",
+        ],
+    )
+    def test_true_result_suppresses(self, exit_body):
+        cfg = _build_guarded(_manager(exit_body))
+        _assert_complete_invariants(cfg, expected_cc=1)
+        _assert_suppressed(cfg, "Guard.__exit__ (line 4)")
+
+    @pytest.mark.parametrize(
+        "exit_body",
+        [
+            "return False",
+            "return None",
+            "return 0",
+            "return not True",
+            "return",
+            "pass",
+            "if exc_type is None:\n    return False",
+        ],
+    )
+    def test_false_result_propagates(self, exit_body):
+        cfg = _build_guarded(_manager(exit_body))
+        _assert_complete_invariants(cfg, expected_cc=1)
+        _assert_propagated(cfg, "Guard.__exit__ (line 4)")
+
+    @pytest.mark.parametrize(
+        "exit_body",
+        [
+            "return self.quiet",
+            "return decide(exc)",
+            "return exc_type is ValueError",
+            "return issubclass(exc_type, ValueError)",
+            "return True and self.quiet",
+            "return NotImplemented",
+            # Different paths disagree, or one falls off the end.
+            "if exc_type is None:\n    return False\nreturn True",
+            "if self.quiet:\n    return True",
+            "for _ in self.items:\n    return True",
+            "with self.lock:\n    return True",
+            "try:\n    return True\nexcept OSError:\n    pass",
+            # No path returns a value at all.
+            "raise RuntimeError()",
+        ],
+    )
+    def test_unsupported_or_dynamic_result_stays_partial(self, exit_body):
+        _assert_unproven(_build_guarded(_manager(exit_body)))
+
+    def test_nested_function_return_is_not_the_exit_result(self):
+        cfg = _build_guarded(_manager("def helper():\n    return True\nreturn False"))
+        _assert_propagated(cfg, "Guard.__exit__ (line 4)")
+
+
+class TestSourceDefinedManagerResolution:
+    def test_name_bound_only_to_the_constructor(self):
+        cfg = _build_guarded(_manager("return True"), with_item="guard as g", before="guard = Guard()")
+        _assert_suppressed(cfg, "Guard.__exit__ (line 4)")
+
+    def test_inherited_exit_is_found(self):
+        cfg = _build_guarded(_manager("return True") + "class Child(Guard):\n    pass\n", with_item="Child()")
+        _assert_complete_invariants(cfg, expected_cc=1)
+        _assert_suppressed(cfg, "Guard.__exit__ (line 4)")
+
+    def test_overriding_exit_wins_over_the_base(self):
+        child = "class Child(Guard):\n    def __exit__(self, *exc_info):\n        return False\n"
+        cfg = _build_guarded(_manager("return True") + child, with_item="Child()")
+        _assert_propagated(cfg, "Child.__exit__ (line 7)")
+
+    def test_multiple_inheritance_follows_the_mro(self):
+        classes = (
+            _manager("return True")
+            + "class Loud(Guard):\n    def __exit__(self, *exc_info):\n        return False\n"
+            + "class Plain(Guard):\n    pass\n"
+            + "class Both(Plain, Loud):\n    pass\n"
+        )
+        _assert_propagated(_build_guarded(classes, with_item="Both()"), "Loud.__exit__ (line 7)")
+
+    def test_class_defined_in_the_same_function(self):
+        cfg = _build("""
+            def subject():
+                class Guard:
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *exc_info):
+                        return True
+                with Guard():
+                    raise ValueError()
+                return 1
+        """)
+        assert not _blocks_with_snippet(cfg, "return 1")[0].is_unreachable
+        assert not any(e.edge_type == "raise" for e in cfg.edges)
+
+    @pytest.mark.parametrize(
+        "with_item, before, func",
+        [
+            ("guard", "", "def subject(guard: Guard):"),
+            ("guard", "", "def subject(guard):"),
+            ("make()", "", "def subject():"),
+            ("guard", "guard = Guard() if flag else other()", "def subject(flag):"),
+            ("guard", "guard = Guard(); guard = other()", "def subject():"),
+            ("Guard", "", "def subject():"),
+            ("Guard()", "Guard = other", "def subject():"),
+            ("Guard()", "", "def subject(Guard):"),
+            # Binding the target can raise inside the managed region.
+            ("Guard() as (a, b)", "", "def subject():"),
+        ],
+    )
+    def test_ambiguous_receiver_stays_partial(self, with_item, before, func):
+        _assert_unproven(_build_guarded(_manager("return True"), with_item, before, func))
+
+    def test_name_rebound_by_a_nested_function_stays_partial(self):
+        cfg = _build(_manager("return True") + dedent("""
+            def subject():
+                guard = Guard()
+                def swap():
+                    nonlocal guard
+                    guard = other()
+                swap()
+                with guard:
+                    raise ValueError()
+                return 1
+        """))
+        _assert_unproven(cfg)
+
+    @pytest.mark.parametrize(
+        "manager",
+        [
+            _manager("return True", header="@register\nclass Guard:"),
+            _manager("return True", header="class Guard(metaclass=Meta):"),
+            _manager("return True", header="class Guard(ImportedBase):"),
+            _manager("return True", exit_def="@log\n    def __exit__(self, exc_type, exc, tb):"),
+            _manager("return True", exit_def="@staticmethod\n    def __exit__(exc_type, exc, tb):"),
+            _manager("return True") + "    def __new__(cls):\n        return other()\n",
+            _manager("return True") + "    __exit__ = other\n",
+            _manager("return True") + "    def __exit__(self, *exc_info):\n        return False\n",
+            _manager("return True") + _manager("return False"),
+            "if flag:\n    class Guard:\n        def __enter__(self): return self\n        def __exit__(self, *a): return True\n",
+            "class Guard:\n    def __exit__(self, *exc_info):\n        return True\n",
+            "class Guard:\n    def __enter__(self):\n        return self\n",
+        ],
+    )
+    def test_dynamic_or_incomplete_class_stays_partial(self, manager):
+        _assert_unproven(_build_guarded(manager))
+
+    @pytest.mark.parametrize(
+        "patch",
+        [
+            "Guard.__exit__ = other",
+            "del Guard.__exit__",
+            "setattr(Guard, '__exit__', other)",
+            "setattr(Guard, name, other)",
+            "type.__setattr__(Guard, '__exit__', other)",
+            "Alias = Guard\nAlias.__exit__ = other",
+            "Guard.__bases__ = (Other,)",
+            "mock.patch.object(Guard, '__exit__', other).start()",
+            "mock.patch('app.Guard.__exit__', other).start()",
+            "instrument(Guard)",
+            "instrument(target=Guard)",
+            "Guard = other",
+            "globals()['Guard'] = other",
+            "globals().update(names)",
+            "exec(source)",
+        ],
+    )
+    def test_patched_or_rebound_class_stays_partial(self, patch):
+        _assert_unproven(_build_guarded(_manager("return True") + patch + "\n"))
+
+    def test_reading_the_class_does_not_remove_the_proof(self):
+        manager = _manager("return True") + "print(isinstance(value, Guard), Guard())\n"
+        _assert_suppressed(_build_guarded(manager), "Guard.__exit__ (line 4)")
+
+    @pytest.mark.parametrize(
+        "exit_def, exit_body",
+        [
+            ("def __exit__(self):", "return True"),
+            ("def __exit__(self, exc_type, exc, tb, extra):", "return True"),
+            ("def __exit__(self, exc_type, exc, tb, *, extra):", "return True"),
+            ("async def __exit__(self, exc_type, exc, tb):", "return False"),
+            ("def __exit__(self, exc_type, exc, tb):", "yield\nreturn False"),
+        ],
+    )
+    def test_exit_that_the_protocol_call_does_not_run_to_its_return(self, exit_def, exit_body):
+        _assert_unproven(_build_guarded(_manager(exit_body, exit_def=exit_def)))
+
+
+class TestSourceDefinedAsyncManagers:
+    ASYNC_GUARD = (
+        "class Guard:\n    async def __aenter__(self):\n        return self\n"
+        "    async def __aexit__(self, exc_type, exc, tb):\n        return {result}\n"
+    )
+
+    def test_async_exit_results(self):
+        func = "async def subject():"
+        suppressed = _build_guarded(self.ASYNC_GUARD.format(result="True"), func=func)
+        _assert_complete_invariants(suppressed, expected_cc=1)
+        _assert_suppressed(suppressed, "Guard.__aexit__ (line 4)")
+        propagated = _build_guarded(self.ASYNC_GUARD.format(result="False"), func=func)
+        _assert_propagated(propagated, "Guard.__aexit__ (line 4)")
+
+    @pytest.mark.parametrize(
+        "manager, func",
+        [
+            # A plain def may return any awaitable.
+            (ASYNC_GUARD.format(result="True").replace("async def __aexit__", "def __aexit__"), "async def subject():"),
+            # Each statement kind uses only its own protocol.
+            (_manager("return True"), "async def subject():"),
+            (ASYNC_GUARD.format(result="True"), "def subject():"),
+            (ASYNC_GUARD.format(result="await decide()"), "async def subject():"),
+        ],
+    )
+    def test_unproven_async_dispatch_stays_partial(self, manager, func):
+        _assert_unproven(_build_guarded(manager, func=func))
+
+
+class TestSourceDefinedManagerRouting:
+    QUIET = _manager("return True", header="class Quiet:")
+    PLAIN = _manager("return False", header="class Plain:")
+
+    @pytest.mark.parametrize("manager", ["Quiet()", "Plain()"])
+    def test_cleanup_runs_on_normal_and_abrupt_exits(self, manager):
+        cfg = _build(self.QUIET + self.PLAIN + dedent(f"""
+            def subject(first, second, third, fourth):
+                while True:
+                    with {manager}:
+                        if first:
+                            return 1
+                        if second:
+                            break
+                        if third:
+                            continue
+                        if fourth:
+                            raise ValueError()
+                        value = 2
+                    after = 3
+                return 4
+        """))
+        assert cfg.cyclomatic_status == "COMPLETE"
+        labels = {b.label for b in cfg.nodes.values() if not b.is_unreachable}
+        abrupt = "suppressed" if manager == "Quiet()" else "raise"
+        assert {
+            "With Cleanup", "With Cleanup (return)", "With Cleanup (break)",
+            "With Cleanup (continue)", f"With Cleanup ({abrupt})",
+        } <= labels
+        # Only the exceptional exit depends on the result of __exit__.
+        assert sum("suppressed by" in (e.label or "") for e in cfg.edges) == 1
+        assert any(e.edge_type == "raise" for e in cfg.edges) is (manager == "Plain()")
+
+    def test_outer_handler_depends_on_the_inner_result(self):
+        source = """
+            def subject(guard):
+                try:
+                    with guard:
+                        pass
+                    with {manager}:
+                        raise ValueError()
+                    return 1
+                except ValueError:
+                    return 2
+        """
+        for manager, explicit_edge in [("Quiet()", False), ("Plain()", True)]:
+            cfg = _build(self.QUIET + self.PLAIN + dedent(source.format(manager=manager)))
+            assert any(e.label == "except_dispatch (matched)" for e in cfg.edges) is explicit_edge
+            assert _blocks_with_snippet(cfg, "return 1")[0].is_unreachable is explicit_edge
+
+    def test_unknown_exception_type_is_suppressed_too(self):
+        cfg = _build(self.QUIET + "\ndef subject(error):\n    with Quiet():\n        raise error\n    return 1\n")
+        assert not _blocks_with_snippet(cfg, "return 1")[0].is_unreachable
+        assert not any(e.edge_type == "raise" for e in cfg.edges)
+
+    @pytest.mark.parametrize(
+        "statement",
+        ["return work()", "import plugin; return 2", "yield from items", "return items[0]"],
+    )
+    def test_implicit_exceptions_reach_the_continuation(self, statement):
+        cfg = _build(self.QUIET + f"\ndef subject(items):\n    with Quiet():\n        {statement}\n    return 1\n")
+        _assert_partial_invariants(cfg)
+        assert not _blocks_with_snippet(cfg, "return 1")[0].is_unreachable
+        assert not any(e.edge_type == "raise" for e in cfg.edges)
+        assert not any(_UNPROVEN_LIMITATION in lim for lim in cfg.limitations)
+
+    def test_implicit_exception_passes_through_a_propagating_manager(self):
+        cfg = _build(self.PLAIN + "\ndef subject():\n    with Plain():\n        work()\n    return 1\n")
+        _assert_partial_invariants(cfg)
+        assert any(e.edge_type == "raise" and e.target == cfg.exit_id for e in cfg.edges)
+        assert any("source-defined context manager" in lim for lim in cfg.limitations)
+        assert not any(_UNPROVEN_LIMITATION in lim for lim in cfg.limitations)
+
+    def test_propagating_inner_manager_keeps_outer_suppress_proven(self):
+        cfg = _build("from contextlib import suppress\n" + self.PLAIN + dedent("""
+            def subject():
+                with suppress(ValueError), Plain():
+                    raise ValueError()
+                return 1
+        """))
+        assert not _blocks_with_snippet(cfg, "return 1")[0].is_unreachable
+        assert not any(e.edge_type == "raise" for e in cfg.edges)
+
+    def test_inner_suppression_hides_the_exception_from_an_unproven_outer_manager(self):
+        cfg = _build(self.QUIET + dedent("""
+            def subject(outer):
+                with outer:
+                    with Quiet():
+                        raise ValueError()
+                    return 1
+        """))
+        assert not _blocks_with_snippet(cfg, "return 1")[0].is_unreachable
+
+    def test_suppressed_implicit_exception_never_reaches_an_unproven_outer_manager(self):
+        cfg = _build(self.QUIET + "\ndef subject(outer):\n    with outer, Quiet():\n        work()\n    return 1\n")
+        assert not any(_UNPROVEN_LIMITATION in lim for lim in cfg.limitations)
+        assert not any(e.edge_type == "raise" for e in cfg.edges)
+
+    def test_later_item_is_entered_inside_the_earlier_manager(self):
+        cfg = _build(self.QUIET + "\ndef subject():\n    with Quiet(), connect():\n        return 2\n    return 1\n")
+        assert not _blocks_with_snippet(cfg, "return 1")[0].is_unreachable
+
+    def test_suppressing_exit_that_may_raise_keeps_both_outcomes(self):
+        manager = _manager("log(exc)\nreturn True")
+        cfg = _build_guarded(manager)
+        _assert_partial_invariants(cfg)
+        assert not _blocks_with_snippet(cfg, "return 1")[0].is_unreachable
+        assert any(e.label == "suppressed by Guard.__exit__ (line 4) (candidate)" for e in cfg.edges)
+        assert any(e.edge_type == "raise" and e.target == cfg.exit_id for e in cfg.edges)
+        assert any("proven to suppress exceptions, but its body may itself raise" in lim for lim in cfg.limitations)
+
+    def test_propagating_exit_that_may_raise_never_suppresses(self):
+        cfg = _build_guarded(_manager("self.close()\nreturn False"))
+        _assert_partial_invariants(cfg)
+        _assert_propagated(cfg, "Guard.__exit__ (line 4)")
+        assert any("proven to propagate exceptions, but its body may itself raise" in lim for lim in cfg.limitations)
+
+    def test_replacement_exception_makes_an_outer_suppress_uncertain(self):
+        cfg = _build("from contextlib import suppress\n" + _manager("self.close()") + dedent("""
+            def subject():
+                with suppress(ValueError):
+                    with Guard():
+                        raise ValueError()
+                return 1
+        """))
+        _assert_partial_invariants(cfg)
+        assert any(e.edge_type == "raise" and e.target == cfg.exit_id for e in cfg.edges)
+        assert any(e.label == "suppressed (candidate)" for e in cfg.edges)
+
+    def test_managers_are_never_instantiated_or_executed(self, tmp_path):
+        marker = tmp_path / "executed"
+        touch = f"open({str(marker)!r}, 'w').close()"
+        cfg = _build(
+            f"{touch}\nclass Guard:\n    {touch}\n    def __init__(self):\n        {touch}\n"
+            f"    def __enter__(self):\n        {touch}\n"
+            f"    def __exit__(self, *exc_info):\n        {touch}\n        return True\n"
+            "def subject():\n    with Guard():\n        raise ValueError()\n    return 1\n"
+        )
+        assert not _blocks_with_snippet(cfg, "return 1")[0].is_unreachable
+        assert not marker.exists()

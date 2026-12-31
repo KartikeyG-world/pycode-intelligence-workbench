@@ -207,7 +207,18 @@ Do not add project-wide sums of Halstead vocabulary/length, weighted Halstead to
 
 ## 9. Persistence and frontend boundaries
 
-Under Stage 1.0.2, Phase 1B.2 `scope_metrics` and `project_metrics` are computed dynamically and are not persisted in the existing `analysis_results` table. Historical retrieval therefore does not provide those fields from stored records. Any persistence change requires an explicit architecture decision and migration plan.
+`AnalysisService` saves `scope_metrics` and `project_metrics` in the same commit as the rest of the analysis result, inside the `comparison_snapshot` and `analysis_snapshot` JSON columns of `analysis_results`. The metrics schema version in force at that moment is saved as `metrics_schema_version` in the `provenance` column.
+
+Historical retrieval returns the stored values and never runs the analyzer. `classify_stored_metrics()` (`backend/app/services/metrics_persistence.py`) decides whether they can be trusted, and the history-detail API reports the outcome as `metrics_status`:
+
+| Status | Meaning |
+|---|---|
+| `AVAILABLE` | The version is supported, and the stored payload passes through its schema unchanged. |
+| `UNAVAILABLE_LEGACY` | The record has no provenance, so the schema version of any stored metrics is unknown. |
+| `UNSUPPORTED_VERSION` | The record names a metrics schema version this server does not support. |
+| `MALFORMED` | The version or the payload is missing or invalid, or the schema would alter the payload. |
+
+Raise `METRICS_SCHEMA_VERSION` when a schema or analyzer change alters what a stored payload means. Keep the previous version in `SUPPORTED_METRICS_SCHEMA_VERSIONS` only while its payloads can still be read without changing their meaning.
 
 Frontend integration is completed across Phase 1C Units 1–4 and merged into `main` via PR #27:
 - Unit 1: `MetricsOverview` and `ScopeMetricsTable`

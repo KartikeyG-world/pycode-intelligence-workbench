@@ -24,6 +24,7 @@ from app.schemas.project import (
 )
 from app.services.comparison_service import ComparisonService
 from app.services.history_trends_service import HistoryTrendsService
+from app.services.metrics_persistence import classify_stored_metrics
 
 
 router = APIRouter(prefix="/history", tags=["History"])
@@ -429,6 +430,8 @@ def get_history_detail(
                 "field_presence": stored_snapshot.get("field_presence", []),
             }
 
+    metrics_state = classify_stored_metrics(result.comparison_snapshot, result.provenance)
+
     return HistoryDetailResponse(
         id=result.id,
         submission_id=result.submission_id,
@@ -446,6 +449,9 @@ def get_history_detail(
         comparison_snapshot=result.comparison_snapshot,
         provenance=provenance,
         analysis_snapshot=restored_snapshot,
+        metrics_status=metrics_state.status,
+        metrics_schema_version=metrics_state.schema_version,
+        metrics_status_reason=metrics_state.reason,
         created_at=result.created_at,
     )
 

@@ -83,6 +83,14 @@ class ComplexityClass:
         return cls("custom", custom_str=desc)
 
     @classmethod
+    def minimum(cls, *symbols: str) -> "ComplexityClass":
+        """The smaller of independent sizes: ``min(n, m)``, a worst-case bound."""
+        ordered = sorted(set(symbols), key=lambda symbol: (symbol != "n", symbol))
+        if len(ordered) == 1:
+            return cls.linear(ordered[0])
+        return cls("custom", custom_str=f"min({', '.join(ordered)})", variables=tuple(ordered), is_tight=False)
+
+    @classmethod
     def unsupported(cls, reason: str = "Unsupported recurrence") -> "ComplexityClass":
         return cls("unsupported", custom_str=f"Unsupported ({reason})", is_tight=False)
 
@@ -316,6 +324,8 @@ class ComplexityClass:
             return 10.0 * self.poly_degree + 1.0 * self.log_degree
         if self.category == "custom":
             raw = self._raw_expression()
+            if "min(" in raw and "+" not in raw:
+                return min(alternative.rank_score() for alternative in self._min_alternatives(self))
             if "+" in raw:
                 terms = raw.split("+")
                 return max(ComplexityClass.from_big_o(f"O({t.strip()})").rank_score() for t in terms)
@@ -376,6 +386,8 @@ class ComplexityClass:
             s = str(s_or_c)
 
         clean = re.sub(r"^(?:O|Θ|Theta)\s*\((.*)\)$", r"\1", s.strip())
+        # Function names are not size variables.
+        clean = re.sub(r"\b(?:min|max)\b", " ", clean)
 
         # Stage 1: Factorials ([a-zA-Z]!)
         def _sub_fact(m: re.Match) -> str:
@@ -483,15 +495,41 @@ class ComplexityClass:
         return set(c.variables) if c.variables else {"n"}
 
     @classmethod
-    def _monomial_dominates(cls, c_b: "ComplexityClass", c_a: "ComplexityClass") -> bool:
+    def _min_alternatives(cls, c: "ComplexityClass") -> List["ComplexityClass"]:
+        """``c`` with each ``min(...)`` replaced by one of its arguments."""
+        raw = c._raw_expression()
+        match = re.search(r"\bmin\(([^()]*)\)", raw)
+        if match is None:
+            return [c]
+        alternatives: List["ComplexityClass"] = []
+        for argument in match.group(1).split(","):
+            expression = raw[:match.start()] + argument.strip() + raw[match.end():]
+            alternatives.extend(cls._min_alternatives(cls.from_big_o(f"O({expression})")))
+        return alternatives
+
+    @classmethod
+    def _monomial_dominates(
+        cls, c_b: "ComplexityClass", c_a: "ComplexityClass", n_is_placeholder: bool = True
+    ) -> bool:
         """Determines whether monomial/class B component-wise dominates monomial/class A
         over all independent variables v in vars(A) U vars(B), taking into account
         factorials, exponentials, polynomials, and logarithmic exponents lexicographically.
+
+        ``n_is_placeholder`` lets a bound in 'n' alone stand for unspecified inputs. Terms
+        of one explicit sum name real inputs, so there n² is not within n*m.
         """
         if c_a.category == "constant":
             return True
         if c_b.category == "constant":
             return False
+
+        if "min(" in c_b._raw_expression() or "min(" in c_a._raw_expression():
+            # min(n, m) is at most each argument, so A needs one dominated
+            # alternative, while B has to dominate whichever argument is smaller.
+            return all(
+                any(cls._monomial_dominates(b, a, n_is_placeholder) for a in cls._min_alternatives(c_a))
+                for b in cls._min_alternatives(c_b)
+            )
 
         fb, eb, pb, lb = cls._extract_term_components(c_b)
         fa, ea, pa, la = cls._extract_term_components(c_a)
@@ -502,7 +540,7 @@ class ComplexityClass:
 
         # Unparameterized dummy placeholder 'n' subsumed by multi-variable expression of >= degree
         if set(pa.keys()) == {"n"} and not fa and not ea and not la and len(pb.keys()) >= 2:
-            if sum(pb.values()) >= sum(pa.values()):
+            if n_is_placeholder and sum(pb.values()) >= sum(pa.values()):
                 return True
 
         # Component-wise lexicographical dominance across ALL variables in all_vars:
@@ -534,7 +572,8 @@ class ComplexityClass:
         return cls.multi_variable(f"{var}*{raw}")
 
     @classmethod
-    def dominant_of(cls, *classes: "ComplexityClass") -> "ComplexityClass":
+    def dominant_of(cls, *classes: "ComplexityClass", same_sum: bool = False) -> "ComplexityClass":
+        """The asymptotic sum of ``classes``; ``same_sum`` marks terms of one expression."""
         if not classes:
             return cls.unsupported()
 
@@ -555,15 +594,18 @@ class ComplexityClass:
 
         # Decompose any sum expressions into atomic constituent terms
         atomic_terms: List["ComplexityClass"] = []
-        for c in non_constants:
+        origins: List[int] = []
+        for origin, c in enumerate(non_constants):
             raw = c._raw_expression()
             if " + " in raw:
                 for sub in raw.split("+"):
                     clean_sub = sub.strip()
                     if clean_sub:
                         atomic_terms.append(cls.from_big_o(f"O({clean_sub})", is_tight=c.is_tight))
+                        origins.append(origin)
             else:
                 atomic_terms.append(c)
+                origins.append(origin)
 
         # Component-wise Pareto dominance: eliminate any term dominated by another
         surviving: List["ComplexityClass"] = []
@@ -572,9 +614,10 @@ class ComplexityClass:
             for j, other in enumerate(atomic_terms):
                 if i == j:
                     continue
-                if cls._monomial_dominates(other, cand):
+                placeholder = not same_sum and origins[i] != origins[j]
+                if cls._monomial_dominates(other, cand, placeholder):
                     # If mutually dominant (equivalent), keep only one (smaller index)
-                    if cls._monomial_dominates(cand, other):
+                    if cls._monomial_dominates(cand, other, placeholder):
                         if j < i:
                             subsumed = True
                             break
@@ -620,6 +663,21 @@ class ComplexityClass:
             return c1
         if c2.category in ("unknown", "unsupported"):
             return c2
+
+        raw_factors = (c1._raw_expression(), c2._raw_expression())
+        if any(" + " in raw for raw in raw_factors):
+            # Distribute over sums: n * (n + m) is n² + n*m.
+            tight = c1.is_tight and c2.is_tight
+            terms = [
+                [cls.from_big_o(f"O({term.strip()})", is_tight=tight) for term in raw.split(" + ")]
+                for raw in raw_factors
+            ]
+            return cls.dominant_of(
+                *(cls.multiply(left, right) for left in terms[0] for right in terms[1]), same_sum=True
+            )
+        if any("min(" in raw for raw in raw_factors):
+            return cls("custom", custom_str="*".join(raw_factors), variables=tuple(sorted(
+                cls._get_class_vars(c1) | cls._get_class_vars(c2))), is_tight=False)
 
         vars1 = cls._get_class_vars(c1)
         vars2 = cls._get_class_vars(c2)

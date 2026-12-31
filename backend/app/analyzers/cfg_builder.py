@@ -5,9 +5,11 @@ from collections import deque
 from typing import Dict, Any, List, Optional, Set, Tuple, Literal
 
 from app.analyzers.exception_types import ExceptionComposition, ExceptionTypes
+from app.analyzers.context_managers import ExitBehavior, SourceContextManagers
 from app.analyzers.implicit_exceptions import (
     IMPLICIT_EXCEPTION_TABLE_VERSION,
     ImplicitExceptionAnalyzer,
+    ImplicitSource,
 )
 from app.analyzers.generator_delegation import DelegationResolver, UNKNOWN
 from app.analyzers.comprehension_cfg import build_comprehension_cfg
@@ -303,6 +305,7 @@ class _CleanupContext:
         is_known_suppress: bool = False,
         suppressed_types: Tuple[Any, ...] = (),
         suppression_uncertain: bool = False,
+        exit_behavior: Optional[ExitBehavior] = None,
     ):
         self.loop_depth = loop_depth
         self.try_depth = try_depth
@@ -311,8 +314,12 @@ class _CleanupContext:
         self.is_known_suppress = is_known_suppress
         self.suppressed_types = suppressed_types
         self.suppression_uncertain = suppression_uncertain
+        # Proven result of a source-defined __exit__/__aexit__, if any.
+        self.exit_behavior = exit_behavior
         self.saw_arbitrary_exception = False
         self.saw_uncertain_suppression = False
+        self.saw_implicit_candidate = False
+        self.saw_raising_exit = False
         # Maps (edge_type, target_id, label, target_try_depth, may_suppress_ids) -> list of source block_ids
         self.pending_transfers: Dict[
             Tuple[str, str, str, Optional[int], Tuple[int, ...]], List[str]
@@ -376,6 +383,7 @@ class CFGBuilder:
         self.function_index = None
         self.scope_node = None
         self.delegation_resolver: Optional[DelegationResolver] = None
+        self.context_managers: Optional[SourceContextManagers] = None
         self.implicit_analyzer: Optional[ImplicitExceptionAnalyzer] = None
         # One frame per enclosing try statement while its body is built.
         self.implicit_try_frames: List[Dict[str, Any]] = []
@@ -1436,6 +1444,8 @@ class CFGBuilder:
         normal_cleanup_id: Optional[str] = None,
     ) -> None:
         suppress_target_id = f"__with_suppress_{id(cleanup_ctx)}__"
+        behavior = cleanup_ctx.exit_behavior
+        suppressed_label = f"suppressed by {behavior.provenance}" if behavior else "suppressed"
         for (edge_type, target_id, label, target_try_depth, may_suppress_ids), source_ids in cleanup_ctx.pending_transfers.items():
             if edge_type == "with_suppress" and target_id == suppress_target_id and normal_cleanup_id is not None:
                 abrupt_cleanup = self._create_block(
@@ -1453,7 +1463,7 @@ class CFGBuilder:
                     abrupt_cleanup.block_id,
                     normal_cleanup_id,
                     edge_type="fallthrough",
-                    label="suppressed",
+                    label=suppressed_label,
                 )
                 continue
 
@@ -1461,12 +1471,15 @@ class CFGBuilder:
                 block_type=block_type,
                 label=f"{label_prefix} ({label})",
             )
+            cleanup_edge_label = f"{label} -> cleanup"
+            if behavior and not behavior.suppresses and edge_type not in ("return", "break", "continue"):
+                cleanup_edge_label += f" (not suppressed by {behavior.provenance})"
             for src_id in source_ids:
                 self._add_edge(
                     src_id,
                     abrupt_cleanup.block_id,
                     edge_type=cleanup_ctx.edge_type,
-                    label=f"{label} -> cleanup",
+                    label=cleanup_edge_label,
                 )
             fin_final = (
                 self._build_statements(body_stmts, current_block=abrupt_cleanup)
@@ -1491,7 +1504,7 @@ class CFGBuilder:
                         fin_final.block_id,
                         normal_cleanup_id,
                         edge_type="fallthrough",
-                        label="suppressed (candidate)",
+                        label=f"{suppressed_label} (candidate)",
                     )
 
     def _handle_delegation(self, node: ast.YieldFrom, curr: BasicBlock) -> BasicBlock:
@@ -1524,17 +1537,64 @@ class CFGBuilder:
         )
         if profile.kind == "unknown":
             self._add_limitation(f"yield from delegation unresolved: {profile.description}")
+        cleanup_idx = len(self.cleanup_stack) - 1
+        may_suppress_ids: Tuple[int, ...] = ()
         for depth in range(len(self.try_stack), 0, -1):
+            suppressed, cleanup_idx, may_suppress_ids = self._pass_source_managers(
+                header, cleanup_idx, depth, may_suppress_ids
+            )
+            if suppressed:
+                return continuation
             context = self.try_stack[depth - 1]
             for handler, target in context.handlers:
                 self._route_abrupt_transfer(
                     header, "except_dispatch", target,
                     "delegate exception (candidate)", target_try_depth=depth,
+                    may_suppress_ids=may_suppress_ids,
                 )
                 if handler.type is None and not context.is_star:
                     return continuation
-        self._route_abrupt_transfer(header, "raise", self.exit_id, "delegate exception (unhandled candidate)")
+        suppressed, _, may_suppress_ids = self._pass_source_managers(header, cleanup_idx, 0, may_suppress_ids)
+        if not suppressed:
+            self._route_abrupt_transfer(
+                header, "raise", self.exit_id, "delegate exception (unhandled candidate)",
+                may_suppress_ids=may_suppress_ids,
+            )
         return continuation
+
+    def _pass_source_managers(
+        self,
+        source: BasicBlock,
+        cleanup_idx: int,
+        min_try_depth: int,
+        may_suppress_ids: Tuple[int, ...],
+    ) -> Tuple[bool, int, Tuple[int, ...]]:
+        """Take an implicit exception inside-out through proven source-defined managers.
+
+        Walks ``cleanup_stack`` from ``cleanup_idx`` down to ``min_try_depth``.
+        Returns whether a manager definitely suppressed the exception (it is
+        then routed), the next index to visit, and the managers that suppress
+        it unless their own exit method raises.
+        """
+        while cleanup_idx >= 0 and self.cleanup_stack[cleanup_idx].try_depth >= min_try_depth:
+            cleanup_ctx = self.cleanup_stack[cleanup_idx]
+            cleanup_idx -= 1
+            behavior = cleanup_ctx.exit_behavior
+            if behavior is None or not behavior.suppresses:
+                continue
+            if behavior.may_raise:
+                may_suppress_ids += (id(cleanup_ctx),)
+                continue
+            self._route_abrupt_transfer(
+                source,
+                "with_suppress",
+                f"__with_suppress_{id(cleanup_ctx)}__",
+                "raise",
+                target_try_depth=cleanup_ctx.try_depth,
+                may_suppress_ids=may_suppress_ids,
+            )
+            return True, cleanup_idx, may_suppress_ids
+        return False, cleanup_idx, may_suppress_ids
 
     # -- statement-level implicit exceptions -------------------------------
     @staticmethod
@@ -1581,6 +1641,10 @@ class CFGBuilder:
             if not isinstance(stmt, (ast.With, ast.AsyncWith)):
                 for frame in self.implicit_try_frames:
                     frame["unmodeled"].update(uncovered)
+            if any(ctx.exit_behavior is not None for ctx in self.cleanup_stack):
+                # A proven manager decides where control goes next, so an
+                # operation outside the table still needs a candidate edge.
+                sources = [*sources, ImplicitSource("unmodeled", None, ", ".join(uncovered))]
         if not sources:
             if not uncovered and not self._contains_nested_try(stmt):
                 for frame in self.implicit_try_frames:
@@ -1658,8 +1722,17 @@ class CFGBuilder:
     def _mark_implicit_cleanup_contexts(self, ancestors: Optional[Set[type]], unknown: bool) -> None:
         """Record that an implicit exception reached active with-cleanup contexts."""
         ancestor_tuple = tuple(ancestors) if ancestors is not None else None
-        for cleanup_ctx in self.cleanup_stack:
+        for cleanup_ctx in reversed(self.cleanup_stack):
             if cleanup_ctx.edge_type != "with_cleanup":
+                continue
+            behavior = cleanup_ctx.exit_behavior
+            if behavior is not None:
+                cleanup_ctx.saw_implicit_candidate = True
+                if behavior.may_raise:
+                    cleanup_ctx.saw_raising_exit = True
+                    unknown = True  # outer managers may see the replacement
+                elif behavior.suppresses:
+                    return  # the exception never reaches an outer manager
                 continue
             if not cleanup_ctx.is_known_suppress:
                 cleanup_ctx.saw_arbitrary_exception = True
@@ -1679,10 +1752,17 @@ class CFGBuilder:
         label: str,
     ) -> None:
         emitted: Set[Tuple[str, str]] = set()
+        cleanup_idx = len(self.cleanup_stack) - 1
+        may_suppress_ids: Tuple[int, ...] = ()
         for depth in range(len(self.try_stack), 0, -1):
+            suppressed, cleanup_idx, may_suppress_ids = self._pass_source_managers(
+                owner, cleanup_idx, depth, may_suppress_ids
+            )
+            if suppressed:
+                return
             context = self.try_stack[depth - 1]
             for handler, target in context.handlers:
-                if context.is_star or unknown:
+                if context.is_star or unknown or may_suppress_ids:
                     match = None
                 else:
                     match = self._implicit_handler_match(handler, ancestors)
@@ -1695,12 +1775,16 @@ class CFGBuilder:
                         owner, "except_dispatch", target,
                         f"{label} -> except" + (" (candidate)" if match is None else " (matched)"),
                         target_try_depth=depth,
+                        may_suppress_ids=may_suppress_ids,
                     )
                 if match is True:
                     return
+        suppressed, _, may_suppress_ids = self._pass_source_managers(owner, cleanup_idx, 0, may_suppress_ids)
         key = (owner.block_id, self.exit_id)
-        if key not in emitted:
-            self._route_abrupt_transfer(owner, "raise", self.exit_id, f"{label} -> unhandled")
+        if not suppressed and key not in emitted:
+            self._route_abrupt_transfer(
+                owner, "raise", self.exit_id, f"{label} -> unhandled", may_suppress_ids=may_suppress_ids
+            )
 
     def _implicit_handler_match(self, handler, ancestors: Optional[Set[type]]) -> Optional[bool]:
         """True if the handler catches every possible class, False if none, else None."""
@@ -1877,6 +1961,15 @@ class CFGBuilder:
             return True, tuple(suppressed), True, False
         return True, tuple(suppressed), False, True
 
+    def _resolve_source_manager(self, item: ast.withitem, is_async: bool) -> Optional[ExitBehavior]:
+        """The proven exit behavior of a source-defined manager, or ``None``."""
+        if self.context_managers is None:
+            return None
+        if item.optional_vars is not None and not isinstance(item.optional_vars, ast.Name):
+            # Binding ``as (a, b)`` or ``as obj.attr`` can raise inside the managed region.
+            return None
+        return self.context_managers.resolve(self.scope_id, item.context_expr, is_async)
+
     @staticmethod
     def _match_suppressed_types(
         ancestors: Optional[Tuple[Any, ...]],
@@ -1946,7 +2039,7 @@ class CFGBuilder:
         )
 
         def _unwind_cleanups_until(min_try_depth: int) -> Optional[_CleanupContext]:
-            nonlocal cleanup_idx, uncertain, saw_arbitrary_cm
+            nonlocal cleanup_idx, uncertain, saw_arbitrary_cm, residual_roots
             while (
                 cleanup_idx >= cleanup_floor
                 and self.cleanup_stack[cleanup_idx].try_depth >= min_try_depth
@@ -1954,6 +2047,20 @@ class CFGBuilder:
                 c_ctx = self.cleanup_stack[cleanup_idx]
                 cleanup_idx -= 1
                 if c_ctx.edge_type != "with_cleanup":
+                    continue
+                behavior = c_ctx.exit_behavior
+                if behavior is not None:
+                    if behavior.may_raise:
+                        c_ctx.saw_raising_exit = True
+                        saw_arbitrary_cm = True
+                        if behavior.suppresses:
+                            # Only an exception raised by the exit method
+                            # itself gets past it, and its type is unknown.
+                            may_suppress_ids.append(id(c_ctx))
+                            residual_roots = None
+                            uncertain = True
+                    elif behavior.suppresses:
+                        return c_ctx
                     continue
                 if not c_ctx.is_known_suppress:
                     c_ctx.saw_arbitrary_exception = True
@@ -2809,6 +2916,17 @@ class CFGBuilder:
             self._add_limitation(
                 "Context-manager __exit__/__aexit__ exception suppression cannot be statically proven without execution"
             )
+        if cleanup_ctx.saw_raising_exit:
+            self._add_limitation(
+                f"{cleanup_ctx.exit_behavior.provenance} is proven to "
+                f"{'suppress' if cleanup_ctx.exit_behavior.suppresses else 'propagate'} exceptions, "
+                "but its body may itself raise and replace the original exception"
+            )
+        if cleanup_ctx.saw_implicit_candidate:
+            self._add_limitation(
+                "Implicit exceptions inside a source-defined context manager "
+                "are conservative candidates: an operation may or may not raise at runtime"
+            )
         self._emit_specialized_cleanups(
             cleanup_ctx,
             block_type="basic_block",
@@ -2847,7 +2965,13 @@ class CFGBuilder:
             self._add_edge(entry_block.block_id, header.block_id, edge_type="fallthrough")
             entry_block = header
 
-            is_sup, sup_types, sup_uncertain, _ = self._resolve_with_item_suppression(item, is_async)
+            is_sup, sup_types, sup_uncertain, clean_args = self._resolve_with_item_suppression(item, is_async)
+            if not (is_sup and clean_args) and any(
+                ctx.exit_behavior is not None and ctx.exit_behavior.suppresses for ctx in item_contexts
+            ):
+                # A later item is entered under the protection of earlier ones.
+                self._mark_implicit_cleanup_contexts(None, unknown=True)
+                self._route_implicit_exception(header, None, True, "implicit context_entry (candidate)")
             cleanup_ctx = _CleanupContext(
                 len(self.loop_stack),
                 len(self.try_stack),
@@ -2855,6 +2979,7 @@ class CFGBuilder:
                 is_known_suppress=is_sup,
                 suppressed_types=sup_types,
                 suppression_uncertain=sup_uncertain,
+                exit_behavior=None if is_sup else self._resolve_source_manager(item, is_async),
             )
             self.cleanup_stack.append(cleanup_ctx)
             item_contexts.append(cleanup_ctx)
@@ -3251,6 +3376,9 @@ class CFGBuilder:
             elif isinstance(node, ast.ExceptHandler) and node.name:
                 bound_names.add(node.name)
         implicit_analyzer = ImplicitExceptionAnalyzer(bound_names)
+        context_managers = SourceContextManagers(
+            index, implicit_analyzer, exception_types.externally_bound
+        )
 
         # 1. Module-level CFG
         module_lineno = 1
@@ -3264,6 +3392,7 @@ class CFGBuilder:
         )
         mod_builder.exception_types = exception_types
         mod_builder.implicit_analyzer = implicit_analyzer
+        mod_builder.context_managers = context_managers
         mod_builder.exception_scope = exception_types.scopes[tree]
         mod_builder.function_index = index
         mod_builder.scope_node = tree
@@ -3289,6 +3418,7 @@ class CFGBuilder:
             )
             f_builder.exception_types = exception_types
             f_builder.implicit_analyzer = implicit_analyzer
+            f_builder.context_managers = context_managers
             f_builder.exception_scope = exception_types.scopes.get(f_node)
             f_builder.function_index = index
             f_builder.scope_node = f_node

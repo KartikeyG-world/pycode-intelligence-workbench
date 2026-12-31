@@ -4448,12 +4448,19 @@ class CostComposer:
                 f"{fname}() with starred/unpacked arguments has unresolved arity",
             )
 
-        if fname == "sum" and call and len(call.args) >= 2:
-            start_arg = call.args[1]
-            if isinstance(start_arg, (ast.List, ast.Tuple)) or (
-                isinstance(start_arg, ast.Call)
-                and isinstance(start_arg.func, ast.Name)
-                and start_arg.func.id in ("list", "tuple")
+        if fname == "sum" and call and call.args:
+            start_arg = (
+                call.args[1]
+                if len(call.args) >= 2
+                else next((kw.value for kw in call.keywords if kw.arg == "start"), None)
+            )
+            if start_arg is not None and (
+                isinstance(start_arg, (ast.List, ast.Tuple))
+                or (
+                    isinstance(start_arg, ast.Call)
+                    and isinstance(start_arg.func, ast.Name)
+                    and start_arg.func.id in ("list", "tuple")
+                )
             ):
                 first_arg = call.args[0]
                 if isinstance(first_arg, ast.ListComp):

@@ -421,6 +421,10 @@ def _loop_evidence(cost: "FunctionCost", loop: LoopInfo) -> CostEvidence:
             f"bound symbol: {loop.bound_symbol}" if loop.bound_symbol else None,
             loop.reasoning or None,
         ]
+        + [
+            f"helper update: {u.helper}() on line {u.helper_line} applies '{u.text}' on line {u.line}"
+            for u in loop.helper_updates if u.helper
+        ]
     )
     limitations = _clip_list([loop.reasoning] if unknown_bound else [])
     if multiplier is None:

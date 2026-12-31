@@ -296,6 +296,26 @@ class PropertyResolver:
             return target
         return None
 
+    def constructed_hierarchy(self, caller_id: str, expr: ast.expr) -> List[ClassInfo]:
+        """The complete lookup order of ``expr``'s class, or ``[]`` unless it is exactly proven.
+
+        Only constructor evidence counts: an annotation or ``self`` may denote
+        an instance of a subclass. A source that writes ``__class__`` or
+        ``__bases__``, or writes attributes under unknown names, can change what
+        the type provides, so it proves nothing.
+        """
+        if self._dynamic_state or self._stored_names & {"__class__", "__bases__"}:
+            return []
+        receiver = self._receiver(caller_id, expr, frozenset(), frozenset())
+        if receiver.kind != "instance" or receiver.cls is None or not receiver.exact:
+            return []
+        hierarchy, complete = self._hierarchy(receiver.cls)
+        return hierarchy if complete else []
+
+    def special_method(self, hierarchy: List[ClassInfo], name: str) -> Optional[FunctionInfo]:
+        """The plain, unpatched method an implicit lookup of ``name`` on the type finds."""
+        return self._special_method(hierarchy, name, ("method", "async_function")).accessor
+
     @staticmethod
     def access_kind(node: ast.Attribute, *, as_read: bool = False) -> str:
         """The accessor an attribute expression needs: getter, setter or deleter."""
@@ -722,7 +742,9 @@ class PropertyResolver:
             )
         return False
 
-    def _special_method(self, hierarchy: List[ClassInfo], name: str) -> PropertyAccess:
+    def _special_method(
+        self, hierarchy: List[ClassInfo], name: str, func_types: Tuple[str, ...] = ("method",)
+    ) -> PropertyAccess:
         """The plain method ``name`` that implicit lookup finds in ``hierarchy``."""
         if self._patched_all or name in self._stored_names:
             return PropertyAccess(reason="class_patched")
@@ -736,7 +758,7 @@ class PropertyResolver:
                 and bindings[0][1]
                 and len(infos) == 1
                 and infos[0].node is bindings[0][0]
-                and infos[0].func_type == "method"
+                and infos[0].func_type in func_types
                 and not infos[0].node.decorator_list
             ):
                 return PropertyAccess(accessor=infos[0])

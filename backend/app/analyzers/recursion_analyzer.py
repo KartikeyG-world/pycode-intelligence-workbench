@@ -254,6 +254,83 @@ class RecursionAnalyzer:
             return list(loop_node.body)
         return []
 
+    def _calculate_try_body_outcomes(
+        self, stmts: List[ast.stmt], func_name: str, eager_annotations: bool = True
+    ) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+        """Return max call counts for normal, return, and explicit-raise outcomes.
+
+        A try else suite is reachable only from normal completion. Keeping
+        return and raise outcomes separate prevents mutually exclusive paths
+        from being added together.
+        """
+        normal: Optional[int] = 0
+        returned: Optional[int] = None
+        raised: Optional[int] = None
+
+        def maximum(left: Optional[int], right: Optional[int]) -> Optional[int]:
+            if left is None:
+                return right
+            if right is None:
+                return left
+            return max(left, right)
+
+        for stmt in stmts:
+            if normal is None:
+                break
+
+            prefix = normal
+            if isinstance(stmt, ast.If):
+                test_calls = self._count_calls_in_expr(
+                    stmt.test, func_name, eager_annotations=eager_annotations
+                )
+                body = self._calculate_try_body_outcomes(
+                    stmt.body, func_name, eager_annotations=eager_annotations
+                )
+                otherwise = self._calculate_try_body_outcomes(
+                    stmt.orelse, func_name, eager_annotations=eager_annotations
+                )
+                normal = maximum(body[0], otherwise[0])
+                returned = maximum(returned, maximum(body[1], otherwise[1]))
+                raised = maximum(raised, maximum(body[2], otherwise[2]))
+                if normal is not None:
+                    normal += prefix + test_calls
+                if returned is not None:
+                    returned += prefix + test_calls
+                if raised is not None:
+                    raised += prefix + test_calls
+                continue
+
+            if isinstance(stmt, ast.Return):
+                value_calls = (
+                    self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
+                    if stmt.value else 0
+                )
+                returned = maximum(returned, prefix + value_calls)
+                normal = None
+                continue
+
+            if isinstance(stmt, ast.Raise):
+                exception_calls = (
+                    self._count_calls_in_expr(stmt.exc, func_name, eager_annotations=eager_annotations)
+                    if stmt.exc else 0
+                )
+                raised = maximum(raised, prefix + exception_calls)
+                normal = None
+                continue
+
+            if isinstance(stmt, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Expr, ast.Assert)):
+                expr = stmt.value if hasattr(stmt, "value") else stmt.test
+                calls = self._count_calls_in_expr(
+                    expr, func_name, eager_annotations=eager_annotations
+                ) if expr else 0
+            else:
+                calls = self._calculate_worst_case_branches(
+                    [stmt], func_name, eager_annotations=eager_annotations
+                )
+            normal = prefix + calls
+
+        return normal, returned, raised
+
     def _calculate_worst_case_branches(
         self, stmts: List[ast.stmt], func_name: str, eager_annotations: bool = True
     ) -> int:
@@ -311,8 +388,7 @@ class RecursionAnalyzer:
                 calls_on_path += ctx_calls + body_calls
 
             elif isinstance(stmt, try_types):
-                # An exception may occur after recursive calls in the try body.
-                body_calls = self._calculate_worst_case_branches(
+                normal_body, returned_body, raised_body = self._calculate_try_body_outcomes(
                     stmt.body, func_name, eager_annotations=eager_annotations
                 )
                 else_calls = self._calculate_worst_case_branches(
@@ -330,15 +406,20 @@ class RecursionAnalyzer:
                     if hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)
                     else max(handler_counts, default=0)
                 )
-                # Handler type expressions may be evaluated while searching.
+                # Handler type expressions execute only on an exceptional path.
                 handler_calls += sum(
                     self._count_calls_in_expr(h.type, func_name, eager_annotations=eager_annotations)
                     for h in stmt.handlers if h.type is not None
                 )
+                path_counts = [count for count in (normal_body, returned_body) if count is not None]
+                if normal_body is not None:
+                    path_counts.append(normal_body + else_calls)
+                if raised_body is not None and stmt.handlers:
+                    path_counts.append(raised_body + handler_calls)
                 final_calls = self._calculate_worst_case_branches(
                     stmt.finalbody, func_name, eager_annotations=eager_annotations
                 )
-                calls_on_path += body_calls + max(else_calls, handler_calls) + final_calls
+                calls_on_path += max(path_counts, default=0) + final_calls
 
             elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
                 subj_calls = self._count_calls_in_expr(stmt.subject, func_name, eager_annotations=eager_annotations)

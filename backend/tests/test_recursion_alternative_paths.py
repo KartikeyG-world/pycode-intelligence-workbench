@@ -97,6 +97,19 @@ def walk(n):
     if n <= 0:
         return 0
     try:
+        raise ValueError()
+    except walk(n - 1):
+        return walk(n - 1)
+""",
+            2,
+            "O(2^n)",
+        ),
+        (
+            """
+def walk(n):
+    if n <= 0:
+        return 0
+    try:
         raise ExceptionGroup("errors", [ValueError(), TypeError()])
     except* ValueError:
         walk(n - 1)

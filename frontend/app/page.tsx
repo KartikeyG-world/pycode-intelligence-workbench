@@ -308,6 +308,13 @@ export default function Home() {
         }
       }
 
+      // Metrics the backend cannot vouch for are shown as unavailable. A missing
+      // status means an older backend, whose records are restored as before.
+      if (detail.metrics_status && detail.metrics_status !== "AVAILABLE") {
+        restoredResult.scope_metrics = undefined;
+        restoredResult.project_metrics = null;
+      }
+
       const restoredIncludeSource = persisted?.source?.included === true;
       const restoredCode =
         restoredIncludeSource && typeof persisted?.source?.code === "string"

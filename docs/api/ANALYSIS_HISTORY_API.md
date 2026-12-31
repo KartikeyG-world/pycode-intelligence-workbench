@@ -238,9 +238,28 @@ The detail response includes all the following fields:
 | graph_data | object |
 | detected_patterns | array of strings |
 | optimization_suggestions | array of strings |
+| comparison_snapshot | object \| null |
+| provenance | object \| null |
+| analysis_snapshot | object \| null |
+| metrics_status | string |
+| metrics_schema_version | string \| null |
+| metrics_status_reason | string \| null |
 | created_at | datetime |
 
 Both response models use Pydantic from-attributes serialization.
+
+### Stored metrics status
+
+`scope_metrics` and `project_metrics` are returned inside `comparison_snapshot` and `analysis_snapshot.analysis`, exactly as they were saved. `metrics_status` says whether they can be trusted:
+
+| `metrics_status` | When | `metrics_schema_version` |
+|---|---|---|
+| `AVAILABLE` | The version is supported and the payload matches it | The stored version |
+| `UNAVAILABLE_LEGACY` | The record predates provenance, so its metrics have no known version | `null` |
+| `UNSUPPORTED_VERSION` | The server does not support the stored version | The stored version |
+| `MALFORMED` | The version or payload is missing, invalid, or would be altered by the schema | The stored version, or `null` if unreadable |
+
+`metrics_status_reason` explains every status except `AVAILABLE`, where it is `null`. Snapshots are returned unmodified in all cases, so clients must check `metrics_status` before showing the metrics in them. The server does not substitute zeros or recompute missing metrics.
 
 
 ## 6. Persistence Lifecycle

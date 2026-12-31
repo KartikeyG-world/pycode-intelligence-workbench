@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from app.analyzers.complexity_classes import ComplexityClass
 from app.analyzers.loop_analyzer import LoopInfo
+from app.analyzers.operand_costs import OPERAND_SIZED_OPERATIONS
 from app.analyzers.operation_analyzer import OperationReport
 from app.schemas.analysis import CostEvidence
 
@@ -333,6 +334,10 @@ def _call_evidence(
         receiver_evidence = _clip_list([description])
         if site.delegation.kind == "linear":
             assumptions = ["The range bound is a valid integer input size; delegated iteration is measured up to exhaustion."]
+    elif getattr(site, "property_lambda", None) is not None and complete:
+        source_kind = "resolved_user_function"
+        target = site.property_lambda.getter.func_id
+        receiver_evidence = _clip_list([description])
     elif site.is_builtin:
         source_kind, target, receiver_evidence, assumptions = _builtin_call_classification(
             composer, site, description
@@ -436,6 +441,8 @@ def _loop_evidence(cost: "FunctionCost", loop: LoopInfo) -> CostEvidence:
         )
     if loop.async_bound:
         limitations.extend(loop.async_bound.limitations)
+    if loop.iterator_bound:
+        limitations.extend(loop.iterator_bound.limitations)
     if loop.loop_type == "async_for" and unknown_bound:
         limitations = _clip_list(
             limitations
@@ -477,7 +484,13 @@ def _operation_evidence(
     is_membership = name == "membership"
     basis = op.get("basis") or "Detected by the operation scan."
     assumptions = []
-    if not is_membership:
+    is_operand_sized = name in OPERAND_SIZED_OPERATIONS
+    if is_operand_sized:
+        assumptions.append(
+            "Operand types come from literals, constructors, assignments and annotations; "
+            "element hashing and comparison are unit cost."
+        )
+    elif not is_membership:
         assumptions.append(
             "Operation scan models standard built-in sequence behavior; receiver dispatch "
             "is not proven."
@@ -509,7 +522,11 @@ def _operation_evidence(
         source_kind="inferred",
         line=op.get("line"),
         column=op.get("column"),
-        target="container.membership" if is_membership else "sequence.slice",
+        target=(
+            "container.membership" if is_membership
+            else f"container.{name}" if is_operand_sized
+            else "sequence.slice"
+        ),
         receiver_evidence=_clip_list([basis]),
         arguments=[],
         operation_bound=bound,
@@ -780,7 +797,7 @@ def _scope_evidence(
     for op in op_report.operations:
         if op.get("name") in _CALL_LIKE_OPERATION_NAMES:
             continue
-        if op.get("name") not in ("slice", "membership"):
+        if op.get("name") not in ("slice", "membership") and op.get("name") not in OPERAND_SIZED_OPERATIONS:
             continue
         add(_operation_evidence(cost, op))
 

@@ -289,15 +289,19 @@ class RecursionAnalyzer:
                 otherwise = self._calculate_try_body_outcomes(
                     stmt.orelse, func_name, eager_annotations=eager_annotations
                 )
-                normal = maximum(body[0], otherwise[0])
-                returned = maximum(returned, maximum(body[1], otherwise[1]))
-                raised = maximum(raised, maximum(body[2], otherwise[2]))
-                if normal is not None:
-                    normal += prefix + test_calls
-                if returned is not None:
-                    returned += prefix + test_calls
-                if raised is not None:
-                    raised += prefix + test_calls
+                branch_normal = maximum(body[0], otherwise[0])
+                branch_returned = maximum(body[1], otherwise[1])
+                branch_raised = maximum(body[2], otherwise[2])
+                normal = (
+                    prefix + test_calls + branch_normal
+                    if branch_normal is not None else None
+                )
+                if branch_returned is not None:
+                    branch_returned += prefix + test_calls
+                if branch_raised is not None:
+                    branch_raised += prefix + test_calls
+                returned = maximum(returned, branch_returned)
+                raised = maximum(raised, branch_raised)
                 continue
 
             if isinstance(stmt, ast.Return):

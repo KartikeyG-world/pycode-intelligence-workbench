@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React from "react";import Link from "next/link";
 import { Activity, History, FileText } from "lucide-react";
 
 interface NavbarProps {
@@ -64,7 +64,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             </span>
           </div>
 
-          {/* Export Report Button */}
+          <Link href="/project" className="flex items-center gap-1.5 px-3 py-1.5 text-xs text-zinc-300 hover:text-white bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 rounded-lg transition">Project graph</Link>{/* Export Report Button */}
           <button
             onClick={onOpenReport}
             disabled={!hasResult}

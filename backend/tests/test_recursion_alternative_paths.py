@@ -49,3 +49,83 @@ def test_review_path_regressions(suite, expected):
     analyzer = RecursionAnalyzer()
     assert analyzer._calculate_worst_case_branches(tree.body[0].body, "walk") == expected
     assert analyzer.analyze(tree)[0].branching_factor == expected
+
+
+
+def test_try_else_excludes_recursive_calls_after_early_return():
+    source = """
+def walk(n, flag):
+    if n <= 0:
+        return 0
+    try:
+        if flag:
+            return walk(n - 1, flag)
+    except ValueError:
+        pass
+    else:
+        walk(n - 1, flag)
+"""
+    tree = ast.parse(source)
+    analyzer = RecursionAnalyzer()
+
+    assert analyzer._calculate_worst_case_branches(tree.body[0].body, "walk") == 1
+    relation = analyzer.analyze(tree)[0]
+    assert relation.branching_factor == 1
+    assert relation.is_solved is True
+    assert relation.solved_complexity.big_o == "O(n)"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_branches", "expected_complexity"),
+    [
+        (
+            """
+def walk(n):
+    if n <= 0:
+        return 0
+    try:
+        raise ValueError()
+    except ValueError:
+        return walk(n - 1)
+""",
+            1,
+            "O(n)",
+        ),
+        (
+            """
+def walk(n):
+    if n <= 0:
+        return 0
+    try:
+        raise ExceptionGroup("errors", [ValueError(), TypeError()])
+    except* ValueError:
+        walk(n - 1)
+    except* TypeError:
+        walk(n - 1)
+""",
+            2,
+            "O(2^n)",
+        ),
+        (
+            """
+def walk(n):
+    if n <= 0:
+        return 0
+    match walk(n - 1):
+        case _:
+            return walk(n - 1)
+""",
+            2,
+            "O(2^n)",
+        ),
+    ],
+)
+def test_analyzer_reports_recurrence_for_match_and_exception_paths(
+    source, expected_branches, expected_complexity
+):
+    relation = RecursionAnalyzer().analyze(ast.parse(source))[0]
+
+    assert relation.branching_factor == expected_branches
+    assert relation.is_solved is True
+    assert "T(n)" in relation.recurrence_str
+    assert relation.solved_complexity.big_o == expected_complexity

@@ -13,26 +13,26 @@ const fn = (func_id: string, name: string, lineno: number) => ({
   is_recursive: false, complexity: "O(1)", parameters: [], decorators: [],
 });
 const site = (caller_id: string, callee_id: string, lineno: number) => ({
-  caller_id, callee_id, callee_name: callee_id, lineno, is_resolved: true,
+  caller_id, callee_id, callee_name: callee_id, lineno, col_offset: 0, is_resolved: true,
   is_recursive_call: false, in_loop: false, loop_depth: 0,
 });
 
 const project: ProjectAnalyzeResponse = {
-  success: true, entrypoint: "main.py", module_count: 3, function_count: 4, class_count: 0,
+  schema_version: "1", title: "Project", success: true, file_count: 3, total_bytes: 100, total_ast_nodes: 20,
   time_complexity: "O(n)", space_complexity: "O(1)", confidence: "high",
   analysis_status: "PARTIAL", circular_imports: [["alpha", "beta", "alpha"]],
   cross_module_edges: [
-    { caller_module: "alpha", caller_name: "run", callee_module: "beta", callee_name: "run", line_number: 8, is_resolved: true, resolution: "import", unresolved_reason: null },
-    { caller_module: "beta", caller_name: "run", callee_module: "alpha", callee_name: "run", line_number: 9, is_resolved: true, resolution: "import", unresolved_reason: null },
-    { caller_module: "alpha", caller_name: "run", callee_module: null, callee_name: "helper", line_number: 10, is_resolved: false, resolution: "unresolved", unresolved_reason: "Ambiguous: multiple candidates" },
+    { caller_module: "alpha", caller_id: "run", caller_qualified_name: "run", callee_module: "beta", callee_id: "run", callee_name: "run", lineno: 8, col_offset: 0, is_resolved: true, resolution_kind: "import", unresolved_reason: null },
+    { caller_module: "beta", caller_id: "run", caller_qualified_name: "run", callee_module: "alpha", callee_id: "run", callee_name: "run", lineno: 9, col_offset: 0, is_resolved: true, resolution_kind: "import", unresolved_reason: null },
+    { caller_module: "alpha", caller_id: "run", caller_qualified_name: "run", callee_module: null, callee_id: null, callee_name: "helper", lineno: 10, col_offset: 0, is_resolved: false, resolution_kind: "unresolved", unresolved_reason: "Ambiguous: multiple candidates" },
   ],
-  unresolved_calls: [{ caller_module: "gamma", caller_name: "start", callee_name: "missing", line_number: 4, reason: "No matching function" }],
+  unresolved_calls: [{ module: "gamma", caller_id: "start", callee_name: "missing", line: 4, resolution_kind: "unresolved", reason: "No matching function" }],
   modules: [
-    { module_id: "alpha", module_name: "alpha", filename: "alpha.py", is_entrypoint: true, limitations: [], analysis: analysis([fn("a1", "run", 3), fn("a2", "helper", 12)], [site("a1", "a2", 5)]) },
-    { module_id: "beta", module_name: "beta", filename: "beta.py", is_entrypoint: false, limitations: [], analysis: analysis([fn("b1", "run", 2), fn("b2", "helper", 14)], []) },
-    { module_id: "gamma", module_name: "gamma", filename: "gamma.py", is_entrypoint: false, limitations: [], analysis: analysis([fn("g1", "start", 1)], []) },
+    { path: "alpha.py", module_name: "alpha", is_package: false, imported_local_modules: ["beta"], imported_external_modules: [], unresolved_imports: [], analysis: analysis([fn("a1", "run", 3), fn("a2", "helper", 12)], [site("a1", "a2", 5)]) },
+    { path: "beta.py", module_name: "beta", is_package: false, imported_local_modules: ["alpha"], imported_external_modules: [], unresolved_imports: [], analysis: analysis([fn("b1", "run", 2), fn("b2", "helper", 14)], []) },
+    { path: "gamma.py", module_name: "gamma", is_package: false, imported_local_modules: [], imported_external_modules: [], unresolved_imports: [], analysis: analysis([fn("g1", "start", 1)], []) },
   ],
-  limitations: [],
+  limitations: [], provenance: {}, error: null,
 };
 
 describe("project call graph", () => {

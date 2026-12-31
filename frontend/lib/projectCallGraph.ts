@@ -97,7 +97,7 @@ export function buildProjectCallGraph(data: ProjectAnalyzeResponse): ProjectCall
   }
 
   for (const edge of data.cross_module_edges ?? []) {
-    const source = ensureNode(edge.caller_module, edge.caller_qualified_name);
+    const source = ensureNode(edge.caller_module, edge.caller_id);
     const targetLabel = edge.callee_module ? nodeId(edge.callee_module, edge.callee_name) : edge.callee_name;
     const target = edge.is_resolved && edge.callee_module ? ensureNode(edge.callee_module, edge.callee_name) : null;
     edges.push({

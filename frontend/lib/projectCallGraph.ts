@@ -73,7 +73,7 @@ export function buildProjectCallGraph(data: ProjectAnalyzeResponse): ProjectCall
     if (!graph) continue;
     const byFunctionId = new Map<string, ProjectGraphNode>();
     for (const fn of graph.functions ?? []) {
-      const node = ensureNode(summary.module_name, fn.qualified_name || fn.name, summary.filename, fn.lineno ?? null);
+      const node = ensureNode(summary.module_name, fn.qualified_name || fn.name, summary.path, fn.lineno ?? null);
       node.isRecursive = Boolean(fn.is_recursive);
       byFunctionId.set(fn.func_id, node);
     }
@@ -97,17 +97,17 @@ export function buildProjectCallGraph(data: ProjectAnalyzeResponse): ProjectCall
   }
 
   for (const edge of data.cross_module_edges ?? []) {
-    const source = ensureNode(edge.caller_module, edge.caller_name);
+    const source = ensureNode(edge.caller_module, edge.caller_qualified_name);
     const targetLabel = edge.callee_module ? nodeId(edge.callee_module, edge.callee_name) : edge.callee_name;
     const target = edge.is_resolved && edge.callee_module ? ensureNode(edge.callee_module, edge.callee_name) : null;
     edges.push({
-      id: `cross:${source.id}->${targetLabel}:${edge.line_number}`,
+      id: `cross:${source.id}->${targetLabel}:${edge.lineno}`,
       sourceId: source.id,
       targetId: target?.id ?? null,
       targetLabel,
       kind: edge.is_resolved ? "cross_module" : "unresolved",
       status: edge.is_resolved ? "resolved" : statusFor(edge.unresolved_reason),
-      line: edge.line_number,
+      line: edge.lineno,
       reason: edge.unresolved_reason,
       provenance: edge.resolution || "Project cross module edge",
     });

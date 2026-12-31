@@ -1,4 +1,5 @@
 import math
+from fractions import Fraction
 from typing import Dict, Any, List, Literal, Optional
 from app.analyzers.complexity_classes import ComplexityClass
 
@@ -49,6 +50,8 @@ class RecurrenceRelation:
         loop_branching: LoopBranching = None,
         memoization_status: str = "none",
         memoization_evidence: Optional[List[str]] = None,
+        subproblem_fractions: Optional[List[Fraction]] = None,
+        unsupported_reason: Optional[str] = None,
     ):
         self.func_name = func_name
         self.branching_factor = branching_factor
@@ -80,6 +83,10 @@ class RecurrenceRelation:
         self.has_cross_role_alias = has_cross_role_alias
         self.memoization_status = memoization_status
         self.memoization_evidence = list(memoization_evidence or [])
+        # Sizes of unequal subproblems as exact fractions of the input size,
+        # one per recursive call, for the Akra-Bazzi path.
+        self.subproblem_fractions = list(subproblem_fractions or [])
+        self.unsupported_reason = unsupported_reason
 
         # Output derivation artifacts
         self.is_solved: bool = False
@@ -158,6 +165,13 @@ class RecurrenceSolver:
         # 3. Multi-term decrement: T(n) = T(n-1) + T(n-2) + ...
         elif rel.reduction_type == "multi_term":
             cls._solve_multi_term(rel, var)
+
+        # Unequal subproblems: T(n) = T(b1 n) + T(b2 n) + ... + f(n)
+        elif rel.reduction_type == "unequal_divide":
+            cls._solve_unequal_divide(rel, var)
+
+        elif rel.reduction_type == "unsupported_unequal":
+            cls._report_unsupported_unequal(rel, var, rel.unsupported_reason or "preconditions not met")
 
         # 4. Divide-and-Conquer: T(n) = a T(n / c) + f(n)
         elif rel.reduction_type == "divide_and_conquer":
@@ -485,6 +499,100 @@ class RecurrenceSolver:
         ]
         rel.confidence_reasons = [
             f"Master Theorem applied with divisor {divisor} and local work {local_work_str}."
+        ]
+
+    @staticmethod
+    def _format_fraction_term(fraction: Fraction, var: str) -> str:
+        numerator = "" if fraction.numerator == 1 else str(fraction.numerator)
+        return f"T({numerator}{var}/{fraction.denominator})"
+
+    @classmethod
+    def _report_unsupported_unequal(cls, rel: RecurrenceRelation, var: str, reason: str):
+        unsupported = ComplexityClass.unsupported(f"unequal subproblems: {reason}")
+        terms = " + ".join(cls._format_fraction_term(f, var) for f in rel.subproblem_fractions)
+        rel.recurrence_str = f"T({var}) = {terms} + {cls._format_local_work(rel.local_work)}"
+        rel.solved_complexity = rel.traversal_complexity = unsupported
+        rel.stack_depth_class = rel.active_frames_class = unsupported
+        rel.auxiliary_space_class = rel.total_retained_space_class = unsupported
+        rel.is_solved = False
+        rel.confidence = "UNSUPPORTED"
+        message = f"The Akra-Bazzi method was not applied: {reason}."
+        rel.derivation_steps = [f"Extracted recurrence: {rel.recurrence_str}.", message]
+        rel.confidence_reasons = [message]
+
+    @classmethod
+    def _solve_unequal_divide(cls, rel: RecurrenceRelation, var: str):
+        """Akra-Bazzi for T(n) = sum T(b_i n) + Θ(n^d log^k n) with 0 < b_i < 1.
+
+        With p the root of sum b_i^p = 1, comparing sum b_i^d with 1 compares
+        d with p, because the sum strictly decreases as the exponent grows.
+        """
+        work = rel.local_work
+        if work.category not in _MASTER_THEOREM_WORK_CATEGORIES:
+            cls._report_unsupported_unequal(rel, var, f"local work {work.big_o} is not of the form n^d log^k n")
+            return
+
+        fractions = rel.subproblem_fractions
+        d, k = work.poly_degree, work.log_degree
+        if float(d).is_integer() and 0 <= d <= _MAX_EXACT_DEGREE:
+            total = sum(f ** int(d) for f in fractions)  # exact rational arithmetic
+            at_boundary = total == 1
+        else:
+            total = sum(float(f) ** d for f in fractions)
+            at_boundary = abs(total - 1) < 1e-9
+
+        low, high = 0.0, 1.0
+        while sum(float(f) ** high for f in fractions) > 1:
+            high *= 2
+        for _ in range(100):
+            middle = (low + high) / 2
+            if sum(float(f) ** middle for f in fractions) > 1:
+                low = middle
+            else:
+                high = middle
+        p = round(low, 9)
+
+        if at_boundary:
+            solved = ComplexityClass.polynomial(d, var, log_degree=k + 1.0)
+            case_step = f"sum b_i^{d:g} = 1, so p = d = {d:g}: every level does equal work, adding one logarithmic factor."
+        elif total > 1:
+            solved = ComplexityClass.polynomial(p, var)
+            case_step = f"sum b_i^{d:g} > 1, so p > d = {d:g}: the leaves of the recursion tree dominate."
+        else:
+            solved = ComplexityClass.polynomial(d, var, log_degree=k)
+            case_step = f"sum b_i^{d:g} < 1, so p < d = {d:g}: the local work at the root dominates."
+
+        # As in the Master Theorem path, a bound read off the local work is
+        # only as tight as the local work itself.
+        if (at_boundary or total < 1) and not work.is_tight:
+            solved = ComplexityClass(
+                solved.category,
+                poly_degree=solved.poly_degree,
+                log_degree=solved.log_degree,
+                exp_base=solved.exp_base,
+                variables=solved.variables,
+                is_tight=False,
+            )
+            case_step += " The local work is known only as an upper bound."
+
+        terms = " + ".join(cls._format_fraction_term(f, var) for f in fractions)
+        rel.recurrence_str = f"T({var}) = {terms} + {cls._format_local_work(work)}"
+        rel.solved_complexity = rel.traversal_complexity = solved
+        stack = ComplexityClass.logarithmic()
+        rel.stack_depth_class = rel.active_frames_class = stack
+        rel.auxiliary_space_class = rel.total_retained_space_class = stack
+        rel.is_solved = True
+        rel.confidence = "HIGH"
+        bound = solved.tight_bound if solved.is_tight else solved.big_o
+        rel.derivation_steps = [
+            f"Extracted recurrence with unequal subproblems: {rel.recurrence_str}.",
+            f"Akra-Bazzi exponent p solving sum b_i^p = 1 is p ≈ {p}.",
+            case_step,
+            f"T({var}) " + ("= " if solved.is_tight else "is ") + f"{bound}.",
+        ]
+        rel.confidence_reasons = [
+            "Each call shrinks the same parameter by a constant fraction below one.",
+            "Floor rounding of subproblem sizes does not change the Akra-Bazzi bound.",
         ]
 
     @staticmethod

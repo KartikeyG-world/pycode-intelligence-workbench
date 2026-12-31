@@ -75,16 +75,16 @@ def test_direct_update_is_still_logarithmic():
     assert process["time_complexity"] == "O(log n)"
 
 
-def test_called_helper_update_is_reported_not_assumed():
+def test_called_helper_update_is_proven_not_assumed():
+    """A called helper counts once its update is proven (issue #319)."""
     loop = _loop(CALLED_HELPER_SOURCE)
-    assert loop.is_halving is False
-    assert loop.complexity_class == "O(n)"
-    assert "Condition variable 'n' is updated only through nested callable 'halve'" in loop.reasoning
-    assert "Interprocedural loop-bound effects are not modelled" in loop.reasoning
+    assert loop.is_halving is True
+    assert loop.complexity_class == "O(log n)"
+    assert "helper 'halve' (line 4) applies 'n //= 2'" in loop.reasoning
 
 
 def test_uncalled_helper_gets_no_interprocedural_note():
-    assert "nested callable" not in _loop(ISSUE_SOURCE).reasoning
+    assert "helper" not in _loop(ISSUE_SOURCE).reasoning
 
 
 def test_issue_reproduction_via_analyze_endpoint():

@@ -1,31 +1,41 @@
 import type { AnalyzeResponse } from "./analysis";
 
+export interface ProjectFileInput {
+  path: string;
+  code: string;
+}
+
 export interface CrossModuleCallEdge {
   caller_module: string;
-  caller_name: string;
+  caller_id: string;
+  caller_qualified_name: string;
   callee_module: string | null;
+  callee_id: string | null;
   callee_name: string;
-  line_number: number;
+  lineno: number;
   is_resolved: boolean;
-  resolution: string;
+  resolution_kind: string;
   unresolved_reason: string | null;
 }
 
 export interface ModuleAnalysisSummary {
   module_id: string;
   module_name: string;
-  filename: string;
+  path: string;
+  is_package: boolean;
   is_entrypoint: boolean;
+  imports: string[];
   analysis: AnalyzeResponse | null;
   limitations: string[];
 }
 
 export interface ProjectAnalyzeResponse {
+  schema_version: string;
+  title: string;
   success: boolean;
-  entrypoint: string | null;
-  module_count: number;
-  function_count: number;
-  class_count: number;
+  file_count: number;
+  total_bytes: number;
+  total_ast_nodes: number;
   time_complexity: string;
   space_complexity: string;
   confidence: string;
@@ -35,4 +45,6 @@ export interface ProjectAnalyzeResponse {
   unresolved_calls: Record<string, unknown>[];
   modules: ModuleAnalysisSummary[];
   limitations: string[];
+  provenance: Record<string, unknown>;
+  error: string | null;
 }

@@ -25,46 +25,63 @@ Returns recent persisted analysis records.
 
 ### Query parameters
 
-| Parameter | Type | Default | Description |
+| Parameter | Type | Default | Constraints / Description |
 |---|---|---:|---|
-| limit | Integer | 20 | Maximum number of records requested by the current query |
+| `limit` | Integer | `20` | Page size (`1 <= limit <= 100`); values outside `[1, 100]` return HTTP `422` |
+| `cursor` | String \| null | `null` | Opaque keyset pagination cursor (max length `512`) returned by `next_cursor` |
+| `q` | String \| null | `null` | Case-insensitive substring match against `title` or `code` (max length `255`) |
+| `start_date` | Date \| null | `null` | Inclusive UTC calendar start date (`YYYY-MM-DD`) |
+| `end_date` | Date \| null | `null` | Inclusive UTC calendar end date (`YYYY-MM-DD`); must be `>= start_date` |
+| `time_complexity` | String \| null | `null` | Exact time complexity filter (max length `64`) |
+| `space_complexity` | String \| null | `null` | Exact space complexity filter (max length `64`) |
+| `confidence` | String \| null | `null` | Confidence filter (`HIGH`, `MEDIUM`, `LOW`, `UNSUPPORTED`) |
+| `analysis_status` | String \| null | `null` | Headline `analysis_status` filter (including `LEGACY_RECORD`) |
+| `project_id` | String \| null | `null` | Filter by owned `project_id` (foreign or missing project returns HTTP `404`) |
 
-The current route does not define explicit minimum or maximum validation constraints for limit. Validation and bounded history limits are tracked in issue #15.
+### Cursor semantics & query behavior
 
+The route uses deterministic keyset pagination:
 
-### Query behavior
-
-The route:
-
-1. Queries AnalysisResult records.
-2. Joins each result to its associated CodeSubmission.
-3. Orders results by AnalysisResult.created_at in descending order.
-4. Applies the requested limit.
-5. Constructs a HistoryItemResponse for each result.
+1. Queries `AnalysisResult` records inner-joined to `CodeSubmission`, scoped to `CodeSubmission.user_id == current_user.id`.
+2. Applies any supplied search/filter predicates.
+3. If `cursor` is provided, decodes and validates the URL-safe Base64 (unpadded) JSON payload `{"created_at": "<UTC ISO-8601 timestamp>", "id": "<analysis_result_id>"}` and filters to records strictly after the cursor in descending order:
+   - `AnalysisResult.created_at < cursor_created_at`, or
+   - `AnalysisResult.created_at == cursor_created_at AND AnalysisResult.id < cursor_id`.
+   Malformed, empty, non-JSON, missing-field, or timezone-naive cursors return HTTP `422 Unprocessable Entity` with `{"detail": "Invalid history cursor."}`.
+4. Orders deterministically by `(AnalysisResult.created_at DESC, AnalysisResult.id DESC)` so records sharing an identical timestamp keep a stable order across pages and concurrent insertions do not shift subsequent pages.
+5. Fetches `limit + 1` rows; if more than `limit` rows are returned, truncates `items` to `limit` and sets `next_cursor` to the encoded `(created_at, id)` of the last returned item; otherwise sets `next_cursor` to `null`.
 
 Because every `AnalysisResult` requires a valid `submission_id` (`NOT NULL` foreign key to `code_submissions.id`) and ownership is derived solely from `CodeSubmission.user_id`, the list query inner-joins `CodeSubmission` and every returned record has a matching submission. The `code_snippet` contains the first 120 characters of the associated submission's `code`, followed by `...` when the source is longer, and `title` is read directly from `CodeSubmission.title` without unreachable fallback placeholders.
 
 ### Response
 
-A successful request returns a JSON array of HistoryItemResponse objects.
+A successful request returns a `HistoryPageResponse` JSON object containing `items` (`HistoryItemResponse[]`) and `next_cursor` (`string | null`).
+
+> **Contract change note:** Legacy versions of `GET /api/history` returned a bare JSON array of `HistoryItemResponse` objects. Consumers must now read `response.items` for the page records and pass `response.next_cursor` back as `?cursor=...` to retrieve subsequent pages until `next_cursor` is `null`.
 
 Example structure (illustrative values):
 
 ```json
-[
-  {
-    "id": "analysis-result-uuid",
-    "submission_id": "submission-uuid",
-    "title": "Sorting example",
-    "code_snippet": "def sort_items(items): return sorted(items)",
-    "time_complexity": "O(n log n)",
-    "space_complexity": "O(n)",
-    "confidence": "HIGH",
-    "created_at": "2026-11-25T12:30:00"
-  }
-]
-
+{
+  "items": [
+    {
+      "id": "analysis-result-uuid",
+      "submission_id": "submission-uuid",
+      "title": "Sorting example",
+      "code_snippet": "def sort_items(items): return sorted(items)",
+      "time_complexity": "O(n log n)",
+      "space_complexity": "O(n)",
+      "confidence": "HIGH",
+      "created_at": "2026-11-25T12:30:00Z"
+    }
+  ],
+  "next_cursor": "eyJjcmVhdGVkX2F0IjoiMjAyNi0xMS0yNVQxMjozMDowMCswMDowMCIsImlkIjoiYW5hbHlzaXMtcmVzdWx0LXV1aWQifQ"
+}
 ```
+
+### Frontend pagination usage
+
+`frontend/lib/api.ts` exposes `getHistory(filters, cursor, limit = 20): Promise<HistoryPage>`, sending `limit`, any non-empty filters, and `cursor` when present. `frontend/components/HistoryDrawer.tsx` renders an incremental **Load more** control whenever `next_cursor` is non-null, tracks a loading-more state (`Loading...`, disabled button, single-flight guard), deduplicates incoming items by result `id` only (preserving distinct results that share a `submission_id`), and discards stale in-flight page responses if filters are changed or history is refreshed.
 
 
 
@@ -181,6 +198,13 @@ Deletion is owner-scoped: the backend deletes a submission only when it belongs 
 ## 5. Response Schemas
 
 The response models are defined in backend/app/schemas/project.py.
+
+### HistoryPageResponse
+
+| Field | Type | Description |
+|---|---|---|
+| `items` | array of `HistoryItemResponse` | Ordered page of history items for the current request |
+| `next_cursor` | string \| null | Opaque cursor for the next page, or `null` when no more items remain |
 
 ### HistoryItemResponse
 
@@ -315,39 +339,32 @@ Clients should not assume that every history timestamp includes an explicit UTC 
 
 ## 11. Test Coverage
 
-The inspected backend test suite includes history-list endpoint tests in `backend/tests/test_api.py` and dedicated persistence-reporting tests in `backend/tests/test_persistence_reporting.py`.
+The backend test suite includes history tests across `backend/tests/test_api.py`, `backend/tests/test_history_filters.py`, `backend/tests/test_history_pagination.py`, `backend/tests/test_history_timestamps.py`, `backend/tests/test_auth_ownership.py`, and `backend/tests/test_persistence_reporting.py`, and frontend tests in `frontend/lib/api.test.ts` and `frontend/components/HistoryDrawer.test.tsx`.
 
-The existing tests verify:
+These tests verify:
 
-- `GET /api/history` returns HTTP 200 and a JSON list.
+- `GET /api/history` returns HTTP 200 with a `HistoryPageResponse` (`items` list and `next_cursor`).
+- `limit` bounds (`1 <= limit <= 100`) accept boundary values and reject out-of-range values with HTTP `422`.
+- Cursor pagination covers empty history, multi-page traversal, exact-multiple end-of-list (`next_cursor` becomes `null`), equal timestamps with deterministic `(created_at, id)` tie-breaking, malformed/invalid cursors (`422`), records inserted or deleted between page requests, filter combinations, and owner isolation.
+- Frontend `HistoryDrawer` tests verify incremental **Load more** requests, loading-more state and single-flight protection, duplicate item protection across pages, recoverable load-more errors, and stale-response discarding on refresh.
 - `POST /api/analyze` returns `persistence_status: "saved"` and a valid `submission_id`, persists both `CodeSubmission` and `AnalysisResult`, and makes the entry retrievable via `GET /api/history` and `GET /api/history/{submission_id}`.
 - `AnalysisService.analyze_code()` sets `persistence_status: "skipped"` when `db=None`.
 - Database `flush()` and `commit()` failures trigger `db.rollback()`, log the server-side exception, avoid creating partial history rows, and return `persistence_status: "failed"` with a sanitized `persistence_warning`.
+- `GET /api/history/{submission_id}` and `DELETE /api/history/{submission_id}` enforce ownership (`404` for foreign or missing IDs) and preserve UTC-aware `created_at` timestamps.
 
-The backend test fixtures use a separate SQLite database for test execution.
-
-The inspected tests do not provide dedicated coverage for all remaining history behaviors, including:
-
-- Missing submission IDs on history detail (`GET /api/history/{submission_id}` 404).
-- Deleting a history entry and cascade behavior.
-- Minimum and maximum validation for the limit parameter.
-- Preservation of timezone offsets in returned timestamps.
-- Execution of the PostgreSQL migration workflow.
-
-These are test-coverage observations from the inspected repository snapshot, not claims that the behaviors are necessarily broken. Related implementation corrections are tracked in issues #15, #17, and #19.
+The backend test fixtures use an isolated per-session SQLite database for test execution.
 
 ## 12. Related Issues
 
 The following issues track corrections or improvements related to the analysis-history implementation:
 
-| Issue | Topic | Status / Documented limitation |
+| Issue | Topic | Status |
 |---|---|---|
-| [#15](https://github.com/KartikeyG-world/pycode-intelligence-workbench/issues/15) | History result limits | Missing explicit minimum and maximum validation for the limit parameter. |
+| [#15](https://github.com/KartikeyG-world/pycode-intelligence-workbench/issues/15) | History result limits | Addressed: `limit` is validated (`1 <= limit <= 100`) on `GET /api/history`. |
 | [#16](https://github.com/KartikeyG-world/pycode-intelligence-workbench/issues/16) | Persistence failures | Addressed: persistence exceptions roll back, log server-side, and report `persistence_status: "failed"` with `persistence_warning`. |
-| [#17](https://github.com/KartikeyG-world/pycode-intelligence-workbench/issues/17) | Timestamp offsets | UTC offset preservation is not guaranteed through the current database path. |
-| [#19](https://github.com/KartikeyG-world/pycode-intelligence-workbench/issues/19) | PostgreSQL migrations | A complete executable Alembic migration workflow is not established. |
-
-These references describe tracked work and do not imply that the proposed corrections have already been merged.
+| [#17](https://github.com/KartikeyG-world/pycode-intelligence-workbench/issues/17) | Timestamp offsets | Addressed: `UTCTimestamp` preserves UTC-aware offsets through SQLite and PostgreSQL. |
+| [#19](https://github.com/KartikeyG-world/pycode-intelligence-workbench/issues/19) | PostgreSQL migrations | Addressed: PostgreSQL Alembic upgrade/schema verification runs in CI. |
+| [#50](https://github.com/KartikeyG-world/pycode-intelligence-workbench/issues/50) | Cursor-based pagination | Addressed: `(created_at, id)` keyset cursor pagination, `HistoryPageResponse`, frontend incremental loading with deduplication, and pagination tests/docs. |
 
 ## 13. Implementation Source References
 

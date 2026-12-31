@@ -441,8 +441,25 @@ def get_or_create_user(
             .filter(User.issuer == issuer, User.subject == subject)
             .first()
         )
-        if user is None:
-            raise
+        if user is not None:
+            return user
+        # A different identity claimed the optional email first. Keep this
+        # verified identity and drop the conflicting profile attribute.
+        user = User(issuer=issuer, subject=subject, email=None)
+        db.add(user)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            user = (
+                db.query(User)
+                .filter(User.issuer == issuer, User.subject == subject)
+                .first()
+            )
+            if user is None:
+                raise
+            return user
+        db.refresh(user)
         return user
     db.refresh(user)
     return user

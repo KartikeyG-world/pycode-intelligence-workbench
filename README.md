@@ -122,7 +122,7 @@ For complete architectural details, see [System Architecture Overview](docs/arch
 - **`uv`** package manager with checked-in `uv.lock`
 
 ### Frontend
-- **Node.js `>=20.0.0`** (declared in `frontend/package.json`)
+- **Node.js `^22.22.2 || ^24.15.0 || >=26.0.0`** (declared in `frontend/package.json`)
 - **Next.js 16.3.6** (App Router, Turbopack dev, Webpack build) & **React 19.2.8**
 - **TypeScript 5** & **Tailwind CSS v4**
 - **Monaco Editor** (`@monaco-editor/react`) for code editing
@@ -144,7 +144,7 @@ See [DEVELOPMENT.md](DEVELOPMENT.md) for full developer instructions.
 
 ### Prerequisites
 - Python `>=3.11`
-- Node.js `>=20`
+- Node.js `^22.22.2 || ^24.15.0 || >=26.0.0`
 - `uv` (recommended for Python package management)
 - `npm`
 

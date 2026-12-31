@@ -7,7 +7,7 @@ This guide describes the repository's backend and frontend development workflow.
 | Tool | Repository requirement / source |
 |---|---|
 | Python | `>=3.11`, declared in `backend/pyproject.toml` |
-| Node.js | `>=20`, declared in `frontend/package.json` |
+| Node.js | `^22.22.2 || ^24.15.0 || >=26.0.0`, declared in `frontend/package.json` |
 | Python dependency manager | `uv` recommended; `backend/uv.lock` is checked in |
 | JavaScript package manager | npm; use `frontend/package-lock.json` via `npm ci` |
 | Git | Required for branch and commit workflows |

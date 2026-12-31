@@ -1,4 +1,5 @@
 import ast
+from fractions import Fraction
 from typing import Dict, Any, List, Optional, Tuple, Set
 from app.analyzers.complexity_classes import ComplexityClass
 from app.analyzers.function_index import (
@@ -163,6 +164,16 @@ class RecursionAnalyzer:
         else:
             loop_branching = None
 
+        # 5b. Unequal fractions of one size parameter need Akra-Bazzi rather
+        # than the single-divisor model above.
+        fractions = self._unequal_subproblem_fractions(func_node, recursive_calls, param_names)
+        unsupported_reason = None
+        if fractions and not has_memoization and not in_loop:
+            unsupported_reason = self._akra_bazzi_obstacle(
+                func_node, recursive_calls, param_names, worst_case_branches, eager_annotations=eager
+            )
+            reduction_type = "unsupported_unequal" if unsupported_reason else "unequal_divide"
+
         # 6. Check for leaf output materialization and full output retention
         # e.g. result.append(list(current)) -> leaf output work O(n), retains all outputs
         leaf_output_work, retains_all = self._inspect_leaf_and_output(
@@ -222,6 +233,8 @@ class RecursionAnalyzer:
             return_payload_class=ret_payload,
             has_cross_role_alias=has_cross_role_alias,
             loop_branching=loop_branching,
+            subproblem_fractions=fractions,
+            unsupported_reason=unsupported_reason,
         )
 
         return rel
@@ -2108,6 +2121,114 @@ class RecursionAnalyzer:
 
         # Default linear decrement
         return "linear_decrement", 1.0
+
+    @staticmethod
+    def _fraction_of(arg: ast.AST, parameter: str) -> Optional[Fraction]:
+        """``b`` when ``arg`` is ``parameter // m``, ``k * parameter // m`` or the ``/`` forms, with 0 < b < 1."""
+        if not (isinstance(arg, ast.BinOp) and isinstance(arg.op, (ast.FloorDiv, ast.Div))):
+            return None
+        divisor = _constant_int_value(arg.right)
+        top, multiplier = arg.left, 1
+        if isinstance(top, ast.BinOp) and isinstance(top.op, ast.Mult):
+            left, right = _constant_int_value(top.left), _constant_int_value(top.right)
+            if left is not None:
+                multiplier, top = left, top.right
+            elif right is not None:
+                multiplier, top = right, top.left
+        if not (isinstance(top, ast.Name) and top.id == parameter) or divisor is None:
+            return None
+        if not 0 < multiplier < divisor:
+            return None
+        return Fraction(multiplier, divisor)
+
+    def _unequal_subproblem_fractions(
+        self, func_node: ast.AST, recursive_calls: List[ast.Call], param_names: List[str]
+    ) -> List[Fraction]:
+        """One fraction per call when every call shrinks the first parameter and they are not all equal."""
+        if len(recursive_calls) < 2 or not param_names:
+            return []
+        fractions = [
+            self._fraction_of(call.args[0], param_names[0]) if call.args else None
+            for call in recursive_calls
+        ]
+        if any(f is None for f in fractions) or len(set(fractions)) < 2:
+            return []
+        return fractions
+
+    def _akra_bazzi_obstacle(
+        self,
+        func_node: ast.AST,
+        recursive_calls: List[ast.Call],
+        param_names: List[str],
+        worst_case_branches: int,
+        eager_annotations: bool = True,
+    ) -> Optional[str]:
+        """Why the unequal recurrence cannot be trusted, or None when every precondition holds."""
+        if len(param_names) != 1:
+            return "the function has more than one parameter"
+        parameter = param_names[0]
+        if any(len(call.args) != 1 or call.keywords for call in recursive_calls):
+            return "a recursive call does not pass exactly the size argument"
+        if worst_case_branches != len(recursive_calls) or not self._calls_always_all_run(
+            func_node, recursive_calls, parameter
+        ):
+            return "the recursive calls do not all run on one execution path"
+
+        recursive = {id(call) for call in recursive_calls}
+        conditional_forms = (ast.IfExp, ast.BoolOp, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+        for node in iter_execution_nodes(func_node.body, scope="function", eager_annotations=eager_annotations):
+            if isinstance(node, ast.Name) and node.id == parameter and not isinstance(node.ctx, ast.Load):
+                return "the size parameter is reassigned"
+            if isinstance(node, (ast.List, ast.Dict, ast.Set)) or (
+                isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Pow, ast.LShift))
+            ):
+                return "the local work builds a value with an unknown cost"
+            if isinstance(node, conditional_forms):
+                return "a conditional expression or comprehension hides how often work runs"
+            if isinstance(node, ast.Call) and id(node) not in recursive:
+                if not (isinstance(node.func, ast.Name) and node.func.id == "range"):
+                    return "the local work calls code with an unknown cost"
+
+        if not any(self._is_shrinking_base_case(stmt, parameter) for stmt in func_node.body):
+            return "no base case of the form 'if n <= c: return' was found"
+        return None
+
+    def _calls_always_all_run(
+        self, func_node: ast.AST, recursive_calls: List[ast.Call], parameter: str
+    ) -> bool:
+        """Every call sits in a plain top-level statement, with no early exit among them."""
+        simple = (ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return)
+        recursive = {id(call) for call in recursive_calls}
+        remaining = len(recursive)
+        for stmt in func_node.body:
+            if remaining == 0:
+                break
+            found = sum(id(node) in recursive for node in ast.walk(stmt))
+            if found:
+                if not isinstance(stmt, simple):
+                    return False
+                remaining -= found
+                if isinstance(stmt, ast.Return) and remaining:
+                    return False
+            elif not self._is_shrinking_base_case(stmt, parameter) and any(
+                isinstance(node, (ast.Return, ast.Raise)) for node in ast.walk(stmt)
+            ):
+                return False
+        return remaining == 0
+
+    @staticmethod
+    def _is_shrinking_base_case(stmt: ast.stmt, parameter: str) -> bool:
+        if not (isinstance(stmt, ast.If) and stmt.body and isinstance(stmt.body[-1], ast.Return)):
+            return False
+        test = stmt.test
+        if not (isinstance(test, ast.Compare) and len(test.ops) == 1):
+            return False
+        if not (isinstance(test.left, ast.Name) and test.left.id == parameter):
+            return False
+        limit = _constant_int_value(test.comparators[0])
+        if limit is None:
+            return False
+        return (isinstance(test.ops[0], ast.LtE) and limit >= 0) or (isinstance(test.ops[0], ast.Lt) and limit >= 1)
 
     def _inspect_leaf_and_output(
         self, func_node: ast.FunctionDef, param_names: List[str], eager_annotations: bool = True

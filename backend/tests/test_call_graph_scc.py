@@ -12,6 +12,7 @@ import os
 import random
 import subprocess
 import sys
+from pathlib import Path
 from typing import Dict, List, Set
 
 import pytest
@@ -246,6 +247,7 @@ def test_scc_and_complexity_deterministic_across_hash_seeds():
             text=True,
             capture_output=True,
             env=env,
+            cwd=Path(__file__).resolve().parents[1],
             check=True,
         )
         outputs.append(json.loads(proc.stdout))

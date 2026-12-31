@@ -97,7 +97,7 @@ export function buildProjectCallGraph(data: ProjectAnalyzeResponse): ProjectCall
   }
 
   for (const edge of data.cross_module_edges ?? []) {
-    const source = ensureNode(edge.caller_module, edge.caller_id);
+    const source = ensureNode(edge.caller_module, edge.caller_qualified_name);
     const targetLabel = edge.callee_module ? nodeId(edge.callee_module, edge.callee_name) : edge.callee_name;
     const target = edge.is_resolved && edge.callee_module ? ensureNode(edge.callee_module, edge.callee_name) : null;
     edges.push({
@@ -116,7 +116,7 @@ export function buildProjectCallGraph(data: ProjectAnalyzeResponse): ProjectCall
   const seenUnresolved = new Set(edges.filter((e) => e.status !== "resolved").map((e) => `${e.sourceId}|${e.targetLabel}|${e.line ?? ""}`));
   for (const call of data.unresolved_calls ?? []) {
     const callerModule = text(call.caller_module) ?? text(call.module) ?? "unknown";
-    const callerName = text(call.caller_name) ?? text(call.caller) ?? "unknown";
+    const callerName = text(call.caller_id) ?? text(call.caller) ?? "unknown";
     const calleeName = text(call.callee_name) ?? text(call.callee) ?? "unknown";
     const calleeModule = text(call.callee_module);
     const line = number(call.line_number) ?? number(call.lineno) ?? number(call.line);

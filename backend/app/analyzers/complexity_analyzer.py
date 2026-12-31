@@ -47,7 +47,7 @@ class ComplexityAnalyzer:
         call_graph = CallGraph(function_index)
 
         # 2. Extract global loop and recurrence objects for backward compatibility
-        loops = self.loop_analyzer.analyze(tree)
+        loops = self.loop_analyzer.analyze(tree, async_bounds=call_graph.async_bounds)
         recurrence_relations = self.recursion_analyzer.analyze(tree)
         # File-wide operation diagnostics (each scope analysed on its own) for
         # optimization suggestions; per-function costs come from CostComposer.

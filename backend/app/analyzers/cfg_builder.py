@@ -1,10 +1,18 @@
 import ast
+import builtins
 import copy
 from collections import deque
 from typing import Dict, Any, List, Optional, Set, Tuple, Literal
 
 from app.analyzers.exception_types import ExceptionComposition, ExceptionTypes
+from app.analyzers.context_managers import ExitBehavior, SourceContextManagers
+from app.analyzers.implicit_exceptions import (
+    IMPLICIT_EXCEPTION_TABLE_VERSION,
+    ImplicitExceptionAnalyzer,
+    ImplicitSource,
+)
 from app.analyzers.generator_delegation import DelegationResolver, UNKNOWN
+from app.analyzers.comprehension_cfg import build_comprehension_cfg
 
 _ASSERTION_ANCESTORS = tuple(
     base for base in AssertionError.__mro__ if issubclass(base, BaseException)
@@ -51,6 +59,32 @@ CFGEdgeType = Literal[
 def _is_atomic(node: ast.AST) -> bool:
     """Returns True if the AST node is an atomic literal or variable reference without side-effects."""
     return isinstance(node, (ast.Name, ast.Constant))
+
+
+def _contains_yield(node: ast.AST) -> bool:
+    """Whether evaluating this node can suspend the current scope."""
+    if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp,
+                         ast.DictComp, ast.GeneratorExp)):
+        return False
+    if isinstance(node, (ast.Yield, ast.YieldFrom)):
+        return True
+    return any(_contains_yield(child) for child in ast.iter_child_nodes(node))
+
+
+def _has_yielding_branch(node: ast.AST) -> bool:
+    """Whether a conditional-expression branch inside this node can suspend."""
+    return any(
+        isinstance(child, ast.IfExp)
+        and (_contains_yield(child.body) or _contains_yield(child.orelse))
+        for child in ast.walk(node)
+    )
+
+
+_IFEXP_YIELD_LIMITATION = (
+    "conditional-expression branches containing yield expressions "
+    "are conservatively lowered; suspension behavior is not fully "
+    "modeled, so the affected generator CFG is partial"
+)
 
 
 class InternalTempRef(ast.Name):
@@ -197,6 +231,7 @@ class ControlFlowGraph:
         self.reachable_edges: int = 0
         self.unreachable_basic_blocks: int = 0
         self.decision_points: Dict[str, int] = {}
+        self.comprehension_cfgs: List[Dict[str, Any]] = []
         self.limitations: List[str] = []
 
     def to_dict(self) -> Dict[str, Any]:
@@ -220,6 +255,7 @@ class ControlFlowGraph:
             "decision_points": self.decision_points,
             "nodes": [node.to_dict() for node in self.nodes.values()],
             "edges": [edge.to_dict() for edge in self.edges],
+            "comprehension_cfgs": self.comprehension_cfgs,
             "limitations": self.limitations,
         }
 
@@ -266,6 +302,7 @@ class _CleanupContext:
         is_known_suppress: bool = False,
         suppressed_types: Tuple[Any, ...] = (),
         suppression_uncertain: bool = False,
+        exit_behavior: Optional[ExitBehavior] = None,
     ):
         self.loop_depth = loop_depth
         self.try_depth = try_depth
@@ -274,8 +311,12 @@ class _CleanupContext:
         self.is_known_suppress = is_known_suppress
         self.suppressed_types = suppressed_types
         self.suppression_uncertain = suppression_uncertain
+        # Proven result of a source-defined __exit__/__aexit__, if any.
+        self.exit_behavior = exit_behavior
         self.saw_arbitrary_exception = False
         self.saw_uncertain_suppression = False
+        self.saw_implicit_candidate = False
+        self.saw_raising_exit = False
         # Maps (edge_type, target_id, label, target_try_depth, may_suppress_ids) -> list of source block_ids
         self.pending_transfers: Dict[
             Tuple[str, str, str, Optional[int], Tuple[int, ...]], List[str]
@@ -339,6 +380,12 @@ class CFGBuilder:
         self.function_index = None
         self.scope_node = None
         self.delegation_resolver: Optional[DelegationResolver] = None
+        self.context_managers: Optional[SourceContextManagers] = None
+        self.implicit_analyzer: Optional[ImplicitExceptionAnalyzer] = None
+        # One frame per enclosing try statement while its body is built.
+        self.implicit_try_frames: List[Dict[str, Any]] = []
+        self.modeled_implicit_sources: Set[str] = set()
+        self.unmodeled_implicit_ops: Set[str] = set()
 
     def _collect_scope_names(self, body: List[ast.stmt]) -> Set[str]:
         names: Set[str] = set()
@@ -522,38 +569,30 @@ class CFGBuilder:
         if not self._contains_branch(stmt):
             return None
 
-        # Do not decompose top-level BoolOp in Assert (handled directly by _handle_assert)
-        if isinstance(stmt, ast.Assert) and isinstance(stmt.test, ast.BoolOp):
+        # Do not decompose top-level BoolOp or (negated) chained Compare in Assert (handled directly by _handle_assert)
+        if isinstance(stmt, ast.Assert) and (
+            isinstance(stmt.test, ast.BoolOp)
+            or self._unwrap_negated_chained_compare(stmt.test) is not None
+        ):
             return None
         # Also do not decompose top-level not(BoolOp) in Assert (handled directly by _handle_assert)
         if (isinstance(stmt, ast.Assert) and isinstance(stmt.test, ast.UnaryOp)
                 and isinstance(stmt.test.op, ast.Not) and isinstance(stmt.test.operand, ast.BoolOp)):
             return None
-        # Do not decompose top-level BoolOp, IfExp, or chained Compare in If (handled directly by _handle_if)
+        # Do not decompose top-level BoolOp, IfExp, or (negated) chained Compare in If (handled directly by _handle_if)
         if isinstance(stmt, ast.If) and (
             isinstance(stmt.test, (ast.BoolOp, ast.IfExp))
-            or (isinstance(stmt.test, ast.Compare) and len(stmt.test.ops) > 1)
+            or self._unwrap_negated_chained_compare(stmt.test) is not None
         ):
             return None
 
         # Short-circuit expressions containing yields need conditional
         # suspension paths, which embedded-branch lowering cannot model.
-        def contains_yield(node):
-            if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp,
-                                 ast.DictComp, ast.GeneratorExp)):
-                return False
-            if isinstance(node, (ast.Yield, ast.YieldFrom)):
-                return True
-            return any(
-                contains_yield(child)
-                for child in ast.iter_child_nodes(node)
-            )
-
         def has_yielding_boolop(node):
             if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp,
                                  ast.DictComp, ast.GeneratorExp)):
                 return False
-            if isinstance(node, ast.BoolOp) and contains_yield(node):
+            if isinstance(node, ast.BoolOp) and _contains_yield(node):
                 return True
             return any(
                 has_yielding_boolop(child)
@@ -660,37 +699,32 @@ class CFGBuilder:
                 curr.add_statement(stmt)
                 continue
 
+            owner_before = curr
+
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 # Declarations count as atomic statements in enclosing scope; bodies are not traversed here
                 curr.add_statement(stmt)
                 continue
-
-            # Model generator suspension points before lowering the statement.
-            # Only expressions evaluated by this statement are inspected; nested
-            # statement bodies and nested generator scopes are handled separately.
-            for yield_node in self._get_statement_yields(stmt):
-                if isinstance(yield_node, ast.YieldFrom):
-                    curr = self._handle_delegation(yield_node, curr)
-                    continue
-                suspension = self._create_block(
-                    block_type="yield_suspension", label="yield suspension",
-                    lineno=getattr(yield_node, "lineno", getattr(stmt, "lineno", None)),
-                )
-                continuation = self._create_block(
-                    block_type="basic_block", label="resume after yield",
-                    lineno=getattr(yield_node, "lineno", getattr(stmt, "lineno", None)),
-                )
-                self._add_edge(curr.block_id, suspension.block_id, "yield_suspend", "generator suspended")
-                self._add_edge(suspension.block_id, continuation.block_id, "yield_resume", "next generator advancement")
-                curr = continuation
 
             # Check if this statement has an embedded branching expression requiring lowering
             branch_info = self._extract_first_branch(stmt)
             if branch_info is not None:
                 pre_stmts, branch_node, branch_temp, post_stmt = branch_info
 
-                # 1. Execute pre-statements in curr
+                # Assert messages and later chained-comparison operands may be
+                # skipped, which lowering does not represent.
+                skippable = [stmt.msg] if isinstance(stmt, ast.Assert) and stmt.msg else []
+                skippable += [
+                    operand for node in ast.walk(stmt)
+                    if isinstance(node, ast.Compare) for operand in node.comparators[1:]
+                ]
+                if any(_has_yielding_branch(node) for node in skippable):
+                    self._add_limitation(_IFEXP_YIELD_LIMITATION)
+
+                # 1. Execute pre-statements in curr. Yields after the branch stay
+                # in post_stmt and are modeled when it is built.
                 for pre in pre_stmts:
+                    curr = self._model_yields(pre, curr)
                     self._inspect_statement_expressions(pre)
                     curr.add_statement(pre)
 
@@ -708,6 +742,7 @@ class CFGBuilder:
                     if_node = ast.If(test=copy.deepcopy(branch_node.test), body=[assign_true], orelse=[assign_false])
                     ast.copy_location(if_node, branch_node)
                     if_node._decision_kind = "if_exp"
+                    curr = self._model_yields(if_node, curr)
 
                 elif isinstance(branch_node, ast.BoolOp):
                     first = branch_node.values[0]
@@ -743,6 +778,8 @@ class CFGBuilder:
                 # Continue building remaining statements from join_block
                 return self._build_statements([post_stmt] + stmts[i+1:], current_block=join_block)
 
+            curr = self._model_yields(stmt, curr)
+
             # Standard statement dispatch
             if isinstance(stmt, ast.Return):
                 curr = self._handle_return(stmt, curr)
@@ -777,6 +814,8 @@ class CFGBuilder:
             else:
                 self._inspect_statement_expressions(stmt)
                 curr.add_statement(stmt)
+
+            self._attach_statement_implicit_sources(stmt, owner_before)
 
         return curr
 
@@ -1035,13 +1074,37 @@ class CFGBuilder:
             if case.guard is not None and guard_outcome is None:
                 self._record_decision("match_guard", 1)
                 guard_text = ast.unparse(case.guard)
+                guard_chained = self._unwrap_negated_chained_compare(case.guard)
+                guard_decomposed_chain = False
                 if isinstance(case.guard, ast.BoolOp):
+                    guard_decomposed_chain = self._boolop_contains_chained_compare(case.guard)
                     guard_entry = self._build_boolean_expr(
                         expr=copy.deepcopy(case.guard),
                         true_target_id=case_body.block_id,
                         false_target_id=next_case_id,
+                        decompose_chained_compares=guard_decomposed_chain,
                     )
-                    guard_entry.label = f"match guard {index}: {guard_text}"
+                    guard_entry.label = (
+                        f"match guard {index}: {guard_entry.label}"
+                        if guard_decomposed_chain
+                        else f"match guard {index}: {guard_text}"
+                    )
+                    self._add_edge(
+                        pattern_block.block_id,
+                        guard_entry.block_id,
+                        edge_type="branch_true",
+                        label="Pattern matches",
+                    )
+                elif guard_chained is not None:
+                    guard_decomposed_chain = True
+                    cmp_node, negated = guard_chained
+                    guard_entry = self._build_chained_compare(
+                        expr=copy.deepcopy(cmp_node),
+                        true_target_id=case_body.block_id,
+                        false_target_id=next_case_id,
+                        negated=negated,
+                    )
+                    guard_entry.label = f"match guard {index}: {guard_entry.label}"
                     self._add_edge(
                         pattern_block.block_id,
                         guard_entry.block_id,
@@ -1074,7 +1137,8 @@ class CFGBuilder:
                         label="Guard false; try next case",
                     )
 
-                self._inspect_statement_expressions(ast.Expr(value=copy.deepcopy(case.guard)))
+                if not guard_decomposed_chain:
+                    self._inspect_statement_expressions(ast.Expr(value=copy.deepcopy(case.guard)))
             else:
                 self._add_edge(
                     pattern_block.block_id,
@@ -1112,6 +1176,24 @@ class CFGBuilder:
             return None
         return join_block
 
+    def _model_yields(self, stmt: ast.stmt, curr: BasicBlock) -> BasicBlock:
+        """Add suspend/resume paths for the yields this statement evaluates itself."""
+        for yield_node in self._get_statement_yields(stmt):
+            if isinstance(yield_node, ast.YieldFrom):
+                curr = self._handle_delegation(yield_node, curr)
+                continue
+            lineno = getattr(yield_node, "lineno", getattr(stmt, "lineno", None))
+            suspension = self._create_block(
+                block_type="yield_suspension", label="yield suspension", lineno=lineno,
+            )
+            continuation = self._create_block(
+                block_type="basic_block", label="resume after yield", lineno=lineno,
+            )
+            self._add_edge(curr.block_id, suspension.block_id, "yield_suspend", "generator suspended")
+            self._add_edge(suspension.block_id, continuation.block_id, "yield_resume", "next generator advancement")
+            curr = continuation
+        return curr
+
     def _get_statement_yields(self, stmt: ast.stmt) -> List[ast.AST]:
         """Return yield expressions evaluated by this statement, in evaluation order.
 
@@ -1137,11 +1219,14 @@ class CFGBuilder:
         elif isinstance(stmt, ast.AugAssign):
             roots.extend((stmt.target, stmt.value))
         elif isinstance(stmt, ast.If):
-            roots.append(stmt.test)
+            # _handle_if splits a conditional-expression test into nested ifs,
+            # which model each branch's yields on their own path.
+            test = stmt.test
+            while isinstance(test, ast.IfExp):
+                test = test.test
+            roots.append(test)
         elif isinstance(stmt, (ast.For, ast.AsyncFor)):
             roots.append(stmt.iter)
-        elif isinstance(stmt, ast.While):
-            roots.append(stmt.test)
         elif isinstance(stmt, ast.Assert):
             roots.append(stmt.test)
             if stmt.msg is not None:
@@ -1152,19 +1237,6 @@ class CFGBuilder:
             roots.append(stmt.subject)
 
         found = []
-
-        def contains_yield(node: ast.AST) -> bool:
-            if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp,
-                                 ast.DictComp, ast.GeneratorExp)):
-                return False
-
-            if isinstance(node, (ast.Yield, ast.YieldFrom)):
-                return True
-
-            return any(
-                contains_yield(child)
-                for child in ast.iter_child_nodes(node)
-            )
 
         def visit(node: ast.AST):
             if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp,
@@ -1177,7 +1249,7 @@ class CFGBuilder:
                 found.append(node)
                 return
 
-            if isinstance(node, ast.BoolOp) and contains_yield(node):
+            if isinstance(node, ast.BoolOp) and _contains_yield(node):
                 self._add_limitation(
                     "Yield expressions inside short-circuit Boolean expressions "
                     "are not modeled with conditional suspension paths; "
@@ -1188,12 +1260,8 @@ class CFGBuilder:
             if isinstance(node, ast.IfExp):
                 visit(node.test)
 
-                if contains_yield(node.body) or contains_yield(node.orelse):
-                    self._add_limitation(
-                        "conditional-expression branches containing yield expressions "
-                        "are conservatively lowered; suspension behavior is not fully "
-                        "modeled, so the affected generator CFG is partial"
-                    )
+                if _contains_yield(node.body) or _contains_yield(node.orelse):
+                    self._add_limitation(_IFEXP_YIELD_LIMITATION)
                     return
 
                 visit(node.body)
@@ -1204,15 +1272,6 @@ class CFGBuilder:
                 visit(child)
 
         for root in roots:
-            # A while condition is evaluated again on every loop iteration.
-            # The pre-statement suspension model cannot represent that path.
-            if isinstance(stmt, ast.While) and root is stmt.test and contains_yield(root):
-                self._add_limitation(
-                    "Yield expressions in while conditions are not modeled on "
-                    "the repeated loop-test path; the affected generator CFG is partial"
-                )
-                continue
-
             visit(root)
 
         return found
@@ -1234,6 +1293,9 @@ class CFGBuilder:
         for node in nodes:
 
             if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                self.cfg.comprehension_cfgs.append(
+                    build_comprehension_cfg(node, comp_index=len(self.cfg.comprehension_cfgs))
+                )
                 self._add_limitation("Comprehension loops and filters are summarized at basic-block level")
                 self._record_decision("comprehension_for", len(node.generators))
                 for gen in node.generators:
@@ -1325,6 +1387,8 @@ class CFGBuilder:
         normal_cleanup_id: Optional[str] = None,
     ) -> None:
         suppress_target_id = f"__with_suppress_{id(cleanup_ctx)}__"
+        behavior = cleanup_ctx.exit_behavior
+        suppressed_label = f"suppressed by {behavior.provenance}" if behavior else "suppressed"
         for (edge_type, target_id, label, target_try_depth, may_suppress_ids), source_ids in cleanup_ctx.pending_transfers.items():
             if edge_type == "with_suppress" and target_id == suppress_target_id and normal_cleanup_id is not None:
                 abrupt_cleanup = self._create_block(
@@ -1342,7 +1406,7 @@ class CFGBuilder:
                     abrupt_cleanup.block_id,
                     normal_cleanup_id,
                     edge_type="fallthrough",
-                    label="suppressed",
+                    label=suppressed_label,
                 )
                 continue
 
@@ -1350,12 +1414,15 @@ class CFGBuilder:
                 block_type=block_type,
                 label=f"{label_prefix} ({label})",
             )
+            cleanup_edge_label = f"{label} -> cleanup"
+            if behavior and not behavior.suppresses and edge_type not in ("return", "break", "continue"):
+                cleanup_edge_label += f" (not suppressed by {behavior.provenance})"
             for src_id in source_ids:
                 self._add_edge(
                     src_id,
                     abrupt_cleanup.block_id,
                     edge_type=cleanup_ctx.edge_type,
-                    label=f"{label} -> cleanup",
+                    label=cleanup_edge_label,
                 )
             fin_final = (
                 self._build_statements(body_stmts, current_block=abrupt_cleanup)
@@ -1380,7 +1447,7 @@ class CFGBuilder:
                         fin_final.block_id,
                         normal_cleanup_id,
                         edge_type="fallthrough",
-                        label="suppressed (candidate)",
+                        label=f"{suppressed_label} (candidate)",
                     )
 
     def _handle_delegation(self, node: ast.YieldFrom, curr: BasicBlock) -> BasicBlock:
@@ -1413,17 +1480,268 @@ class CFGBuilder:
         )
         if profile.kind == "unknown":
             self._add_limitation(f"yield from delegation unresolved: {profile.description}")
+        cleanup_idx = len(self.cleanup_stack) - 1
+        may_suppress_ids: Tuple[int, ...] = ()
         for depth in range(len(self.try_stack), 0, -1):
+            suppressed, cleanup_idx, may_suppress_ids = self._pass_source_managers(
+                header, cleanup_idx, depth, may_suppress_ids
+            )
+            if suppressed:
+                return continuation
             context = self.try_stack[depth - 1]
             for handler, target in context.handlers:
                 self._route_abrupt_transfer(
                     header, "except_dispatch", target,
                     "delegate exception (candidate)", target_try_depth=depth,
+                    may_suppress_ids=may_suppress_ids,
                 )
                 if handler.type is None and not context.is_star:
                     return continuation
-        self._route_abrupt_transfer(header, "raise", self.exit_id, "delegate exception (unhandled candidate)")
+        suppressed, _, may_suppress_ids = self._pass_source_managers(header, cleanup_idx, 0, may_suppress_ids)
+        if not suppressed:
+            self._route_abrupt_transfer(
+                header, "raise", self.exit_id, "delegate exception (unhandled candidate)",
+                may_suppress_ids=may_suppress_ids,
+            )
         return continuation
+
+    def _pass_source_managers(
+        self,
+        source: BasicBlock,
+        cleanup_idx: int,
+        min_try_depth: int,
+        may_suppress_ids: Tuple[int, ...],
+    ) -> Tuple[bool, int, Tuple[int, ...]]:
+        """Take an implicit exception inside-out through proven source-defined managers.
+
+        Walks ``cleanup_stack`` from ``cleanup_idx`` down to ``min_try_depth``.
+        Returns whether a manager definitely suppressed the exception (it is
+        then routed), the next index to visit, and the managers that suppress
+        it unless their own exit method raises.
+        """
+        while cleanup_idx >= 0 and self.cleanup_stack[cleanup_idx].try_depth >= min_try_depth:
+            cleanup_ctx = self.cleanup_stack[cleanup_idx]
+            cleanup_idx -= 1
+            behavior = cleanup_ctx.exit_behavior
+            if behavior is None or not behavior.suppresses:
+                continue
+            if behavior.may_raise:
+                may_suppress_ids += (id(cleanup_ctx),)
+                continue
+            self._route_abrupt_transfer(
+                source,
+                "with_suppress",
+                f"__with_suppress_{id(cleanup_ctx)}__",
+                "raise",
+                target_try_depth=cleanup_ctx.try_depth,
+                may_suppress_ids=may_suppress_ids,
+            )
+            return True, cleanup_idx, may_suppress_ids
+        return False, cleanup_idx, may_suppress_ids
+
+    # -- statement-level implicit exceptions -------------------------------
+    @staticmethod
+    def _contains_nested_try(stmt: ast.stmt) -> bool:
+        try_types = (ast.Try, getattr(ast, "TryStar", ast.Try))
+        return any(isinstance(node, try_types) for node in ast.walk(stmt))
+
+    def _attach_statement_implicit_sources(self, stmt: ast.stmt, before: BasicBlock) -> None:
+        """Emit conservative exceptional edges from the block that evaluates stmt."""
+        if self.implicit_analyzer is None:
+            return
+        if isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+            return
+        sources, uncovered = self.implicit_analyzer.statement_sources(stmt)
+        if isinstance(stmt, (ast.With, ast.AsyncWith)):
+            suppress_items = [
+                self._resolve_with_item_suppression(item, isinstance(stmt, ast.AsyncWith))
+                for item in stmt.items
+            ]
+            if suppress_items and all(is_sup and clean_args for is_sup, _, _, clean_args in suppress_items):
+                # Verified contextlib.suppress(...) entry does not raise, and the
+                # constructor call is a trusted stdlib helper rather than a
+                # dynamic protocol.
+                sources = [
+                    source for source in sources
+                    if source.kind not in ("context_entry", "call", "builtin_call")
+                ]
+        if isinstance(stmt, ast.Raise) and stmt.exc is not None and self._raised_type(stmt) is not None:
+            # A statically resolved explicit raise already dispatches the
+            # constructed exception; constructing it from literal arguments
+            # is not an additional implicit source.
+            sources = [source for source in sources if source.kind not in ("call", "builtin_call")]
+        elif isinstance(stmt, ast.Raise):
+            # An unresolved explicit raise already dispatches conservatively to
+            # every active handler and the unhandled path.
+            sources = []
+        if uncovered:
+            self.unmodeled_implicit_ops.update(uncovered)
+            if not isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for frame in self.implicit_try_frames:
+                    frame["unmodeled"].update(uncovered)
+            if any(ctx.exit_behavior is not None for ctx in self.cleanup_stack):
+                # A proven manager decides where control goes next, so an
+                # operation outside the table still needs a candidate edge.
+                sources = [*sources, ImplicitSource("unmodeled", None, ", ".join(uncovered))]
+        if not sources:
+            if not uncovered and not self._contains_nested_try(stmt):
+                for frame in self.implicit_try_frames:
+                    frame.setdefault("safe_statements", 0)
+                    frame["safe_statements"] += 1
+                    frame["analyzed_safe"] = frame.get("unsafe_statements", 0) == 0
+            return
+
+        for frame in self.implicit_try_frames:
+            frame["unsafe_statements"] = frame.get("unsafe_statements", 0) + 1
+            frame["analyzed_safe"] = False
+
+        if not (self.try_stack or self.cleanup_stack):
+            # Without an enclosing try/finally/with, implicit exceptions simply
+            # leave the scope; the graph keeps its existing normal-flow shape.
+            return
+        owner = self._implicit_owner_block(stmt, before)
+        if owner is None or owner.is_unreachable:
+            return
+
+        for frame in self.implicit_try_frames:
+            frame["modeled"] = True
+
+        unknown = any(source.exceptions is None for source in sources)
+        ancestors: Optional[Set[type]] = None
+        if not unknown:
+            ancestors = set()
+            for source in sources:
+                ancestors |= {getattr(builtins, name) for name in source.exceptions or ()}
+        kinds = sorted({source.kind for source in sources})
+        self.modeled_implicit_sources.update(kinds)
+        names = sorted({name for source in sources if source.exceptions for name in source.exceptions})
+        detail = "candidate" if unknown else "possible " + "/".join(names)
+        label = f"implicit {'/'.join(kinds)} ({detail})"
+        self._mark_implicit_cleanup_contexts(ancestors, unknown)
+        self._route_implicit_exception(owner, ancestors, unknown, label)
+
+    def _implicit_owner_block(self, stmt: ast.stmt, before: BasicBlock) -> Optional[BasicBlock]:
+        if isinstance(stmt, ast.If):
+            expr = getattr(stmt, "_condition_expr", stmt.test)
+        elif isinstance(stmt, ast.While):
+            expr = stmt.test
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            expr = stmt.iter
+        elif isinstance(stmt, ast.Assert):
+            return next(
+                (b for b in self.cfg.nodes.values()
+                 if b.block_type == "branch_header" and any(s is stmt for s in b.statements)),
+                before,
+            )
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            return next(
+                (b for b in self.cfg.nodes.values() if any(s is stmt for s in b.statements)),
+                before,
+            )
+        elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+            expr = stmt.subject
+        else:
+            return before if any(s is stmt for s in before.statements) else self._find_statement_block(stmt, before)
+
+        for block in self.cfg.nodes.values():
+            for stored in block.statements:
+                if stored is expr or getattr(stored, "_original_expr", None) is expr:
+                    return block
+                if isinstance(stored, ast.stmt) and any(n is expr for n in ast.walk(stored)):
+                    return block
+        return before
+
+    def _find_statement_block(self, stmt: ast.stmt, before: BasicBlock) -> BasicBlock:
+        for block in self.cfg.nodes.values():
+            if any(s is stmt for s in block.statements):
+                return block
+        return before
+
+    def _mark_implicit_cleanup_contexts(self, ancestors: Optional[Set[type]], unknown: bool) -> None:
+        """Record that an implicit exception reached active with-cleanup contexts."""
+        ancestor_tuple = tuple(ancestors) if ancestors is not None else None
+        for cleanup_ctx in reversed(self.cleanup_stack):
+            if cleanup_ctx.edge_type != "with_cleanup":
+                continue
+            behavior = cleanup_ctx.exit_behavior
+            if behavior is not None:
+                cleanup_ctx.saw_implicit_candidate = True
+                if behavior.may_raise:
+                    cleanup_ctx.saw_raising_exit = True
+                    unknown = True  # outer managers may see the replacement
+                elif behavior.suppresses:
+                    return  # the exception never reaches an outer manager
+                continue
+            if not cleanup_ctx.is_known_suppress:
+                cleanup_ctx.saw_arbitrary_exception = True
+                continue
+            match = None if unknown else self._match_suppressed_types(ancestor_tuple, cleanup_ctx)
+            if match is True:
+                continue
+            cleanup_ctx.saw_arbitrary_exception = True
+            if match is None:
+                cleanup_ctx.saw_uncertain_suppression = True
+
+    def _route_implicit_exception(
+        self,
+        owner: BasicBlock,
+        ancestors: Optional[Set[type]],
+        unknown: bool,
+        label: str,
+    ) -> None:
+        emitted: Set[Tuple[str, str]] = set()
+        cleanup_idx = len(self.cleanup_stack) - 1
+        may_suppress_ids: Tuple[int, ...] = ()
+        for depth in range(len(self.try_stack), 0, -1):
+            suppressed, cleanup_idx, may_suppress_ids = self._pass_source_managers(
+                owner, cleanup_idx, depth, may_suppress_ids
+            )
+            if suppressed:
+                return
+            context = self.try_stack[depth - 1]
+            for handler, target in context.handlers:
+                if context.is_star or unknown or may_suppress_ids:
+                    match = None
+                else:
+                    match = self._implicit_handler_match(handler, ancestors)
+                if match is False:
+                    continue
+                key = (owner.block_id, target)
+                if key not in emitted:
+                    emitted.add(key)
+                    self._route_abrupt_transfer(
+                        owner, "except_dispatch", target,
+                        f"{label} -> except" + (" (candidate)" if match is None else " (matched)"),
+                        target_try_depth=depth,
+                        may_suppress_ids=may_suppress_ids,
+                    )
+                if match is True:
+                    return
+        suppressed, _, may_suppress_ids = self._pass_source_managers(owner, cleanup_idx, 0, may_suppress_ids)
+        key = (owner.block_id, self.exit_id)
+        if not suppressed and key not in emitted:
+            self._route_abrupt_transfer(
+                owner, "raise", self.exit_id, f"{label} -> unhandled", may_suppress_ids=may_suppress_ids
+            )
+
+    def _implicit_handler_match(self, handler, ancestors: Optional[Set[type]]) -> Optional[bool]:
+        """True if the handler catches every possible class, False if none, else None."""
+        if handler.type is None:
+            return True
+        if ancestors is None or self.exception_types is None:
+            return None
+        expressions = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+        caught: List[type] = []
+        for expression in expressions:
+            resolved = self.exception_types.resolve(expression, self.exception_scope, handler.lineno)
+            if resolved is None:
+                return None
+            caught.append(resolved[0][0])
+        if all(any(issubclass(possible, c) for c in caught) for possible in ancestors):
+            return True
+        if not any(any(issubclass(possible, c) for c in caught) for possible in ancestors):
+            return False
+        return None
 
     def _handle_return(self, stmt: ast.Return, curr: BasicBlock) -> BasicBlock:
         self._inspect_statement_expressions(stmt)
@@ -1581,6 +1899,15 @@ class CFGBuilder:
             return True, tuple(suppressed), True, False
         return True, tuple(suppressed), False, True
 
+    def _resolve_source_manager(self, item: ast.withitem, is_async: bool) -> Optional[ExitBehavior]:
+        """The proven exit behavior of a source-defined manager, or ``None``."""
+        if self.context_managers is None:
+            return None
+        if item.optional_vars is not None and not isinstance(item.optional_vars, ast.Name):
+            # Binding ``as (a, b)`` or ``as obj.attr`` can raise inside the managed region.
+            return None
+        return self.context_managers.resolve(self.scope_id, item.context_expr, is_async)
+
     @staticmethod
     def _match_suppressed_types(
         ancestors: Optional[Tuple[Any, ...]],
@@ -1650,7 +1977,7 @@ class CFGBuilder:
         )
 
         def _unwind_cleanups_until(min_try_depth: int) -> Optional[_CleanupContext]:
-            nonlocal cleanup_idx, uncertain, saw_arbitrary_cm
+            nonlocal cleanup_idx, uncertain, saw_arbitrary_cm, residual_roots
             while (
                 cleanup_idx >= cleanup_floor
                 and self.cleanup_stack[cleanup_idx].try_depth >= min_try_depth
@@ -1658,6 +1985,20 @@ class CFGBuilder:
                 c_ctx = self.cleanup_stack[cleanup_idx]
                 cleanup_idx -= 1
                 if c_ctx.edge_type != "with_cleanup":
+                    continue
+                behavior = c_ctx.exit_behavior
+                if behavior is not None:
+                    if behavior.may_raise:
+                        c_ctx.saw_raising_exit = True
+                        saw_arbitrary_cm = True
+                        if behavior.suppresses:
+                            # Only an exception raised by the exit method
+                            # itself gets past it, and its type is unknown.
+                            may_suppress_ids.append(id(c_ctx))
+                            residual_roots = None
+                            uncertain = True
+                    elif behavior.suppresses:
+                        return c_ctx
                     continue
                 if not c_ctx.is_known_suppress:
                     c_ctx.saw_arbitrary_exception = True
@@ -2003,12 +2344,25 @@ class CFGBuilder:
         return curr
 
     def _handle_if(self, stmt: ast.If, curr: BasicBlock) -> BasicBlock:
+        # Split a conditional-expression test first: the nested ifs own the
+        # blocks and decisions, so this statement adds none of its own.
+        if isinstance(stmt.test, ast.IfExp):
+            if_exp = stmt.test
+            s_true = ast.If(test=if_exp.body, body=stmt.body, orelse=stmt.orelse)
+            s_false = ast.If(test=if_exp.orelse, body=stmt.body, orelse=stmt.orelse)
+            lowered = ast.If(test=if_exp.test, body=[s_true], orelse=[s_false])
+            for node in (s_true, s_false, lowered):
+                ast.copy_location(node, stmt)
+            lowered._decision_kind = "if_exp"
+            return self._handle_if(lowered, curr)
+
         decision_kind = getattr(stmt, "_decision_kind", "if")
         self._record_decision(decision_kind, 1)
 
         then_start = self._create_block(block_type="basic_block", label="Then")
         has_else = bool(stmt.orelse)
-        is_chained_compare = isinstance(stmt.test, ast.Compare) and len(stmt.test.ops) > 1
+        chained_info = self._unwrap_negated_chained_compare(stmt.test)
+        is_chained_compare = chained_info is not None
         is_short_circuit_test = isinstance(stmt.test, ast.BoolOp) or is_chained_compare
 
         if isinstance(stmt.test, ast.BoolOp):
@@ -2020,22 +2374,16 @@ class CFGBuilder:
                 decompose_chained_compares=self._boolop_contains_chained_compare(stmt.test),
             )
             self._add_edge(curr.block_id, entry_test.block_id, edge_type="fallthrough")
-        elif is_chained_compare:
+        elif chained_info is not None:
+            cmp_node, negated = chained_info
             else_start = self._create_block(block_type="basic_block", label="Else") if has_else else self._create_block(block_type="basic_block", label="Join")
             entry_test = self._build_chained_compare(
-                expr=stmt.test,
+                expr=cmp_node,
                 true_target_id=then_start.block_id,
                 false_target_id=else_start.block_id,
+                negated=negated,
             )
             self._add_edge(curr.block_id, entry_test.block_id, edge_type="fallthrough")
-        elif isinstance(stmt.test, ast.IfExp):
-            if_exp = stmt.test
-            s_true = ast.If(test=if_exp.body, body=stmt.body, orelse=stmt.orelse)
-            s_false = ast.If(test=if_exp.orelse, body=stmt.body, orelse=stmt.orelse)
-            lowered = ast.If(test=if_exp.test, body=[s_true], orelse=[s_false])
-            ast.copy_location(lowered, stmt)
-            lowered._decision_kind = "if_exp"
-            return self._handle_if(lowered, curr)
         else:
             self._inspect_statement_expressions(stmt)
             label_prefix = "if_exp" if decision_kind == "if_exp" else ("test" if decision_kind in ("and", "or") else "if")
@@ -2095,11 +2443,24 @@ class CFGBuilder:
                 "Embedded branching expressions inside chained comparison operands are summarized at basic-block level"
             )
 
+    @staticmethod
+    def _unwrap_negated_chained_compare(expr: ast.AST) -> Optional[Tuple[ast.Compare, bool]]:
+        """Returns (Compare, negated) when expr is a chained comparison with zero or more `not` prefixes."""
+        negated = False
+        curr = expr
+        while isinstance(curr, ast.UnaryOp) and isinstance(curr.op, ast.Not):
+            negated = not negated
+            curr = curr.operand
+        if isinstance(curr, ast.Compare) and len(curr.ops) > 1:
+            return curr, negated
+        return None
+
     def _build_chained_compare(
         self,
         expr: ast.Compare,
         true_target_id: str,
         false_target_id: str,
+        negated: bool = False,
     ) -> BasicBlock:
         """Decomposes a chained comparison into source-ordered short-circuit decision blocks."""
         op_count = len(expr.ops)
@@ -2182,10 +2543,19 @@ class CFGBuilder:
             left_eval = next_left_eval
             left_display = right_orig
 
+        short_circuit_target = true_target_id if negated else false_target_id
+        final_true_target = false_target_id if negated else true_target_id
+        final_false_target = true_target_id if negated else false_target_id
+        false_label = "False (negated -> True)" if negated else "False"
+        final_true_label = "True (negated -> False)" if negated else "True"
+
         for i, block in enumerate(blocks):
-            true_dest = blocks[i + 1].block_id if i < len(blocks) - 1 else true_target_id
-            self._add_edge(block.block_id, true_dest, edge_type="branch_true", label="True")
-            self._add_edge(block.block_id, false_target_id, edge_type="branch_false", label="False")
+            is_last = i == len(blocks) - 1
+            true_dest = final_true_target if is_last else blocks[i + 1].block_id
+            true_lbl = final_true_label if is_last else "True"
+            false_dest = final_false_target if is_last else short_circuit_target
+            self._add_edge(block.block_id, true_dest, edge_type="branch_true", label=true_lbl)
+            self._add_edge(block.block_id, false_dest, edge_type="branch_false", label=false_label)
 
         return blocks[0]
 
@@ -2238,13 +2608,16 @@ class CFGBuilder:
 
             return current_entry
         else:
-            if decompose_chained_compares and isinstance(expr, ast.Compare) and len(expr.ops) > 1:
-                return self._build_chained_compare(
-                    expr=expr,
-                    true_target_id=true_target_id,
-                    false_target_id=false_target_id,
-                )
             if decompose_chained_compares:
+                chained = self._unwrap_negated_chained_compare(expr)
+                if chained is not None:
+                    cmp_node, negated = chained
+                    return self._build_chained_compare(
+                        expr=cmp_node,
+                        true_target_id=true_target_id,
+                        false_target_id=false_target_id,
+                        negated=negated,
+                    )
                 leaf_copy = copy.deepcopy(expr)
                 self._inspect_statement_expressions(ast.Expr(value=leaf_copy), skip_nested_scopes=True)
                 if any(isinstance(child, (ast.BoolOp, ast.IfExp)) for child in self._iter_expr_nodes(leaf_copy)):
@@ -2262,11 +2635,27 @@ class CFGBuilder:
             self._add_edge(sb.block_id, false_target_id, edge_type="branch_false", label="False")
             return sb
 
+    def _build_yielding_loop_test(self, stmt: ast.While, curr: BasicBlock) -> Tuple[BasicBlock, str]:
+        """Evaluate a suspending while test on a path that every iteration re-enters.
+
+        Returns the block where evaluation finishes and the id of the block
+        that back edges and continue must target.
+        """
+        entry = self._create_block(block_type="basic_block", label="Loop Test", lineno=stmt.lineno)
+        self._add_edge(curr.block_id, entry.block_id, edge_type="fallthrough")
+        evaluate = ast.Assign(
+            targets=[ast.Name(id=self._next_expr_temp(), ctx=ast.Store())],
+            value=copy.deepcopy(stmt.test),
+        )
+        evaluate.is_synthetic = True
+        ast.copy_location(evaluate, stmt.test)
+        ast.fix_missing_locations(evaluate)
+        return self._build_statements([evaluate], current_block=entry), entry.block_id
+
     def _handle_loop(self, stmt: ast.stmt, curr: BasicBlock) -> BasicBlock:
         is_while = isinstance(stmt, ast.While)
-        is_chained_while = (
-            is_while and isinstance(stmt.test, ast.Compare) and len(stmt.test.ops) > 1
-        )
+        chained_while = self._unwrap_negated_chained_compare(stmt.test) if is_while else None
+        is_chained_while = chained_while is not None
         is_boolop_chained_while = (
             is_while
             and isinstance(stmt.test, ast.BoolOp)
@@ -2274,6 +2663,22 @@ class CFGBuilder:
         )
         is_decomposed_while = is_chained_while or is_boolop_chained_while
         self._record_decision("while" if is_while else "for", 1)
+
+        test_entry_id: Optional[str] = None
+        if is_while and _contains_yield(stmt.test):
+            short_circuits_yield = any(
+                (isinstance(node, ast.BoolOp) or (isinstance(node, ast.Compare) and len(node.ops) > 1))
+                and _contains_yield(node)
+                for node in ast.walk(stmt.test)
+            )
+            if short_circuits_yield:
+                self._add_limitation(
+                    "Yield expressions in while conditions with Boolean operators or chained "
+                    "comparisons are not modeled on the repeated loop-test path; "
+                    "the affected generator CFG is partial"
+                )
+            else:
+                curr, test_entry_id = self._build_yielding_loop_test(stmt, curr)
 
         header_block: Optional[BasicBlock] = None
         if not is_decomposed_while:
@@ -2304,11 +2709,13 @@ class CFGBuilder:
         exit_target_id = else_start.block_id if else_start else join_block.block_id
 
         if is_decomposed_while:
-            if is_chained_while:
+            if chained_while is not None:
+                cmp_node, negated = chained_while
                 entry_test = self._build_chained_compare(
-                    expr=stmt.test,
+                    expr=cmp_node,
                     true_target_id=body_start.block_id,
                     false_target_id=exit_target_id,
+                    negated=negated,
                 )
             else:
                 entry_test = self._build_boolean_expr(
@@ -2328,7 +2735,7 @@ class CFGBuilder:
                 )
             self._add_edge(header_block.block_id, body_start.block_id, edge_type="loop_body", label="Loop")
             self._add_edge(header_block.block_id, exit_target_id, edge_type="loop_exit", label="Exit")
-            loop_header_id = header_block.block_id
+            loop_header_id = test_entry_id or header_block.block_id
 
         self.loop_stack.append(
             _LoopContext(
@@ -2380,20 +2787,38 @@ class CFGBuilder:
             unhandled_label,
         )
 
+        chained_assert = self._unwrap_negated_chained_compare(stmt.test)
         if isinstance(stmt.test, ast.BoolOp):
             entry_test = self._build_boolean_expr(
                 expr=stmt.test,
                 true_target_id=next_block.block_id,
                 false_target_id=raise_block.block_id,
+                decompose_chained_compares=self._boolop_contains_chained_compare(stmt.test),
             )
             self._add_edge(curr.block_id, entry_test.block_id, edge_type="fallthrough")
+            if stmt.msg is not None:
+                self._inspect_statement_expressions(ast.Expr(value=copy.deepcopy(stmt.msg)))
         elif (isinstance(stmt.test, ast.UnaryOp) and isinstance(stmt.test.op, ast.Not) and isinstance(stmt.test.operand, ast.BoolOp)):
             entry_test = self._build_boolean_expr(
                 expr=stmt.test.operand,
                 true_target_id=raise_block.block_id,
                 false_target_id=next_block.block_id,
+                decompose_chained_compares=self._boolop_contains_chained_compare(stmt.test.operand),
             )
             self._add_edge(curr.block_id, entry_test.block_id, edge_type="fallthrough")
+            if stmt.msg is not None:
+                self._inspect_statement_expressions(ast.Expr(value=copy.deepcopy(stmt.msg)))
+        elif chained_assert is not None:
+            cmp_node, negated = chained_assert
+            entry_test = self._build_chained_compare(
+                expr=cmp_node,
+                true_target_id=next_block.block_id,
+                false_target_id=raise_block.block_id,
+                negated=negated,
+            )
+            self._add_edge(curr.block_id, entry_test.block_id, edge_type="fallthrough")
+            if stmt.msg is not None:
+                self._inspect_statement_expressions(ast.Expr(value=copy.deepcopy(stmt.msg)))
         else:
             self._inspect_statement_expressions(stmt)
             test_block = self._create_block(
@@ -2420,6 +2845,17 @@ class CFGBuilder:
         if cleanup_ctx.saw_arbitrary_exception or cleanup_ctx.saw_uncertain_suppression:
             self._add_limitation(
                 "Context-manager __exit__/__aexit__ exception suppression cannot be statically proven without execution"
+            )
+        if cleanup_ctx.saw_raising_exit:
+            self._add_limitation(
+                f"{cleanup_ctx.exit_behavior.provenance} is proven to "
+                f"{'suppress' if cleanup_ctx.exit_behavior.suppresses else 'propagate'} exceptions, "
+                "but its body may itself raise and replace the original exception"
+            )
+        if cleanup_ctx.saw_implicit_candidate:
+            self._add_limitation(
+                "Implicit exceptions inside a source-defined context manager "
+                "are conservative candidates: an operation may or may not raise at runtime"
             )
         self._emit_specialized_cleanups(
             cleanup_ctx,
@@ -2459,7 +2895,13 @@ class CFGBuilder:
             self._add_edge(entry_block.block_id, header.block_id, edge_type="fallthrough")
             entry_block = header
 
-            is_sup, sup_types, sup_uncertain, _ = self._resolve_with_item_suppression(item, is_async)
+            is_sup, sup_types, sup_uncertain, clean_args = self._resolve_with_item_suppression(item, is_async)
+            if not (is_sup and clean_args) and any(
+                ctx.exit_behavior is not None and ctx.exit_behavior.suppresses for ctx in item_contexts
+            ):
+                # A later item is entered under the protection of earlier ones.
+                self._mark_implicit_cleanup_contexts(None, unknown=True)
+                self._route_implicit_exception(header, None, True, "implicit context_entry (candidate)")
             cleanup_ctx = _CleanupContext(
                 len(self.loop_stack),
                 len(self.try_stack),
@@ -2467,6 +2909,7 @@ class CFGBuilder:
                 is_known_suppress=is_sup,
                 suppressed_types=sup_types,
                 suppression_uncertain=sup_uncertain,
+                exit_behavior=None if is_sup else self._resolve_source_manager(item, is_async),
             )
             self.cleanup_stack.append(cleanup_ctx)
             item_contexts.append(cleanup_ctx)
@@ -2479,10 +2922,63 @@ class CFGBuilder:
 
         return body_final
 
-    def _handle_try(self, stmt: ast.stmt, curr: BasicBlock) -> BasicBlock:
-        self._add_limitation("Exception flow does not represent all statement-level implicit exceptions")
-        is_star = not isinstance(stmt, ast.Try)
+    def _emit_except_star_implicit_candidates(
+        self,
+        stmt: ast.stmt,
+        try_start: BasicBlock,
+        handler_blocks: List[BasicBlock],
+        try_context: _TryContext,
+    ) -> None:
+        """Keep except* implicit exceptions as candidate subgroup matches."""
+        self._add_limitation(
+            "Implicit exceptions in exception-group try bodies use candidate subgroup matching"
+        )
+        active_handlers = list(zip(stmt.handlers, handler_blocks))
+        if self.exception_types is not None:
+            first_invalid = next(
+                (
+                    index
+                    for index, (handler, _block) in enumerate(active_handlers)
+                    if (
+                        self.exception_types.resolve_except_star_handler_types(
+                            handler, self.exception_scope
+                        )[0]
+                        and self.exception_types.resolve_except_star_handler_types(
+                            handler, self.exception_scope
+                        )[2]
+                    )
+                ),
+                None,
+            )
+            if first_invalid is not None:
+                active_handlers = active_handlers[:first_invalid]
+                try_context.outcome_uncertain = True
+                self._add_limitation(
+                    "except* handlers cannot catch exception-group classes; invalid handler types raise TypeError"
+                )
+        for _h, h_block in active_handlers:
+            self._add_edge(
+                try_start.block_id,
+                h_block.block_id,
+                edge_type="except_group_match",
+                label="except_group_match (implicit candidate)",
+            )
+        residual_block = self._create_block(
+            block_type="except_group_residual",
+            label="except* residual (implicit candidate)",
+            lineno=stmt.lineno,
+        )
+        self._add_edge(
+            try_start.block_id,
+            residual_block.block_id,
+            edge_type="except_group_residual",
+            label="except_group_residual (implicit candidate)",
+        )
+        try_context.outcome_blocks.append(residual_block.block_id)
+        try_context.outcome_uncertain = True
 
+    def _handle_try(self, stmt: ast.stmt, curr: BasicBlock) -> BasicBlock:
+        is_star = not isinstance(stmt, ast.Try)
         try_start = self._create_block(block_type="basic_block", label="Try Body", lineno=stmt.lineno)
         self._add_edge(curr.block_id, try_start.block_id, edge_type="fallthrough")
 
@@ -2499,14 +2995,11 @@ class CFGBuilder:
         )
 
         handler_blocks: List[BasicBlock] = []
-        implicit_candidate = self._may_raise_implicitly(stmt.body)
         for h in stmt.handlers:
-            prefix = "except" if isinstance(stmt, ast.Try) else "except*"
+            prefix = "except*" if is_star else "except"
             label = f"{prefix} {ast.unparse(h.type)}" if h.type is not None else prefix
             h_block = self._create_block(block_type="except_handler", label=label, lineno=h.lineno)
             handler_blocks.append(h_block)
-            if implicit_candidate and not is_star:
-                self._add_edge(try_start.block_id, h_block.block_id, edge_type="except_dispatch", label="except (implicit candidate)")
 
         try_context = _TryContext(
             [(handler, block.block_id) for handler, block in zip(stmt.handlers, handler_blocks)],
@@ -2526,57 +3019,46 @@ class CFGBuilder:
         if cleanup_ctx is not None:
             self.cleanup_stack.append(cleanup_ctx)
 
-        if is_star and implicit_candidate:
-            self._add_limitation(
-                "Implicit exceptions in exception-group try bodies use candidate subgroup matching"
-            )
-            active_handlers = list(zip(stmt.handlers, handler_blocks))
-            if self.exception_types is not None:
-                first_invalid = next(
-                    (
-                        index
-                        for index, (handler, _block) in enumerate(active_handlers)
-                        if (
-                            self.exception_types.resolve_except_star_handler_types(
-                                handler, self.exception_scope
-                            )[0]
-                            and self.exception_types.resolve_except_star_handler_types(
-                                handler, self.exception_scope
-                            )[2]
-                        )
-                    ),
-                    None,
-                )
-                if first_invalid is not None:
-                    active_handlers = active_handlers[:first_invalid]
-                    try_context.outcome_uncertain = True
-                    self._add_limitation(
-                        "except* handlers cannot catch exception-group classes; invalid handler types raise TypeError"
-                    )
-            for _h, h_block in active_handlers:
-                self._add_edge(
-                    try_start.block_id,
-                    h_block.block_id,
-                    edge_type="except_group_match",
-                    label="except_group_match (implicit candidate)",
-                )
-            residual_block = self._create_block(
-                block_type="except_group_residual",
-                label="except* residual (implicit candidate)",
-                lineno=stmt.lineno,
-            )
-            self._add_edge(
-                try_start.block_id,
-                residual_block.block_id,
-                edge_type="except_group_residual",
-                label="except_group_residual (implicit candidate)",
-            )
-            try_context.outcome_blocks.append(residual_block.block_id)
-            try_context.outcome_uncertain = True
-
+        frame: Dict[str, Any] = {
+            "start": try_start,
+            "handlers": list(zip(stmt.handlers, handler_blocks)),
+            "is_star": is_star,
+            "modeled": False,
+            "coarse": False,
+            "unmodeled": set(),
+            "analyzed_safe": False,
+        }
+        self.implicit_try_frames.append(frame)
         try_final = self._build_statements(stmt.body, current_block=try_start)
+        self.implicit_try_frames.pop()
         # Handler/else suites are protected only by enclosing try blocks and this try's finally.
         self.try_stack.pop()
+
+        needs_implicit_candidates = (
+            frame["modeled"]
+            or frame["unmodeled"]
+            or (not frame["analyzed_safe"] and self._may_raise_implicitly(stmt.body))
+        )
+        if not frame["modeled"] and not frame["analyzed_safe"] and self._may_raise_implicitly(stmt.body):
+            # No whitelisted statement-level source was found in the body, so
+            # keep the coarse try-entry candidate dispatch.
+            frame["coarse"] = True
+            if not is_star:
+                for _, h_block in frame["handlers"]:
+                    self._add_edge(try_start.block_id, h_block.block_id, edge_type="except_dispatch", label="except (implicit candidate)")
+        if is_star and needs_implicit_candidates:
+            self._emit_except_star_implicit_candidates(stmt, try_start, handler_blocks, try_context)
+        if frame["coarse"] or frame["unmodeled"] or is_star:
+            detail = ", ".join(sorted(frame["unmodeled"]))
+            self._add_limitation(
+                "Exception flow does not represent all statement-level implicit exceptions"
+                + (f" (not modeled in a try body: {detail})" if detail else "")
+            )
+        elif frame["modeled"]:
+            self._add_limitation(
+                f"Statement-level implicit exception edges (table v{IMPLICIT_EXCEPTION_TABLE_VERSION}) "
+                "are conservative candidates: an operation may or may not raise at runtime"
+            )
         if stmt.orelse:
             else_start = self._create_block(block_type="basic_block", label="Try Else")
             if try_final and not try_final.is_unreachable and try_final.terminator_type == "fallthrough":
@@ -2808,6 +3290,25 @@ class CFGBuilder:
         index = FunctionIndex.from_ast(tree)
         exception_types = ExceptionTypes(tree)
         delegation_resolver = DelegationResolver(index)
+        bound_names = {
+            node.id for node in ast.walk(tree)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
+        }
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bound_names.add(node.name)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    bound_names.update(
+                        arg.arg for arg in ast.walk(node.args) if isinstance(arg, ast.arg)
+                    )
+            elif isinstance(node, ast.alias):
+                bound_names.add((node.asname or node.name).split(".")[0])
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                bound_names.add(node.name)
+        implicit_analyzer = ImplicitExceptionAnalyzer(bound_names)
+        context_managers = SourceContextManagers(
+            index, implicit_analyzer, exception_types.externally_bound
+        )
 
         # 1. Module-level CFG
         module_lineno = 1
@@ -2820,6 +3321,8 @@ class CFGBuilder:
             end_lineno=module_end_lineno,
         )
         mod_builder.exception_types = exception_types
+        mod_builder.implicit_analyzer = implicit_analyzer
+        mod_builder.context_managers = context_managers
         mod_builder.exception_scope = exception_types.scopes[tree]
         mod_builder.function_index = index
         mod_builder.scope_node = tree
@@ -2844,6 +3347,8 @@ class CFGBuilder:
                 end_lineno=func_info.end_lineno,
             )
             f_builder.exception_types = exception_types
+            f_builder.implicit_analyzer = implicit_analyzer
+            f_builder.context_managers = context_managers
             f_builder.exception_scope = exception_types.scopes.get(f_node)
             f_builder.function_index = index
             f_builder.scope_node = f_node
@@ -2866,6 +3371,7 @@ class CFGBuilder:
                     end_lineno=getattr(node, "end_lineno", node.lineno),
                 )
                 cb_builder.exception_types = exception_types
+                cb_builder.implicit_analyzer = implicit_analyzer
                 cb_builder.exception_scope = exception_types.scopes.get(node)
                 cb_builder.function_index = index
                 cb_builder.scope_node = node

@@ -621,7 +621,11 @@ def test_setter_and_deleter_definitions_are_not_extra_getters():
 
 def test_setter_and_deleter_use_does_not_fabricate_a_getter():
     code = SETTER_CLASS + "\ndef probe(obj: Box):\n    obj.value = 2\n    del obj.value\n"
-    assert_no_site(code)
+    index, graph = build(code)
+    sites = property_sites(graph, index, "probe")
+    assert [s.property_access for s in sites] == ["setter", "deleter"]
+    getter = next(f.func_id for f in index.functions.values() if f.func_type == "property")
+    assert getter not in graph.adj_list[func_id(index, "probe")]
 
 
 def test_replacing_the_getter_with_a_getter_decorator_is_unresolved():
@@ -1339,7 +1343,9 @@ def test_api_inherited_getter(client):
 
 def test_api_write_does_not_report_a_getter_edge(client):
     data = _analyze_api(client, SETTER_CLASS + "\ndef write(obj: Box):\n    obj.value = 2\n")
-    assert [s for s in data["call_graph"]["call_sites"] if s["is_resolved"]] == []
+    setter_line = 1 + SETTER_CLASS.splitlines().index("    def value(self, new):")
+    resolved = [s["callee_id"] for s in data["call_graph"]["call_sites"] if s["is_resolved"]]
+    assert resolved == [f"Box.value@{setter_line}"]
 
 
 # --------------------------------------------------- self/cls inside class scopes

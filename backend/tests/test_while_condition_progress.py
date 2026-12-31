@@ -158,3 +158,32 @@ def test_analyze_endpoint_rejects_unrelated_while_log_bound():
     assert data["success"] is True
     assert data["time_complexity"] != "O(log n)"
     assert all(not lp["is_halving"] for lp in data["loops"])
+
+
+def test_noteq_halving_unreachable_targets_not_classified_logarithmic():
+    non_terminating_const = """
+    def loop_neq_three(n):
+        while n != 3:
+            n //= 2
+    """
+    reversed_neq = """
+    def loop_rev_neq(n):
+        while 3 != n:
+            n >>= 1
+    """
+    symbolic_neq = """
+    def loop_sym_neq(n, target):
+        while n != target:
+            n //= 2
+    """
+    negated_eq = """
+    def loop_neg_eq(n):
+        while not (n == 3):
+            n //= 2
+    """
+    for src in (non_terminating_const, reversed_neq, symbolic_neq, negated_eq):
+        loop = _first_loop(src)
+        assert loop.is_halving is False
+        assert loop.is_doubling is False
+        assert loop.complexity_class != "O(log n)"
+        assert _analyze(src).time_complexity != "O(log n)"

@@ -27,6 +27,21 @@ interface HistoryDrawerProps {
   onSelectSubmission: (submissionId: string) => void;
 }
 
+function mergeHistoryPages(current: HistoryItem[], incoming: HistoryItem[]): HistoryItem[] {
+  const seenIds = new Set(current.map((item) => item.id));
+  const appended: HistoryItem[] = [];
+
+  for (const item of incoming) {
+    if (seenIds.has(item.id)) {
+      continue;
+    }
+    seenIds.add(item.id);
+    appended.push(item);
+  }
+
+  return appended.length > 0 ? [...current, ...appended] : current;
+}
+
 export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
   isOpen,
   onClose,
@@ -65,6 +80,8 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
   const [deleteNotice, setDeleteNotice] = useState<{ kind: "success" | "info"; message: string } | null>(null);
   const deleteButtonRefs = React.useRef(new Map<string, HTMLButtonElement>());
   const cancelDeleteButtonRef = React.useRef<HTMLButtonElement | null>(null);
+  const requestEpochRef = React.useRef(0);
+  const isLoadingMoreRef = React.useRef(false);
 
   // Move focus into the confirmation when it opens; Cancel is the safe default.
   useEffect(() => {
@@ -74,38 +91,52 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
   }, [confirmingDeleteId]);
 
   const loadHistory = React.useCallback(async () => {
+    const epoch = ++requestEpochRef.current;
+    isLoadingMoreRef.current = false;
     setIsLoading(true);
+    setIsLoadingMore(false);
     setError(null);
     setDeleteNotice(null);
     setNextCursor(null);
     setLoadMoreError(null);
     try {
       const page = await getHistory(activeFilters);
-      setHistoryItems(page.items);
+      if (requestEpochRef.current !== epoch) return;
+      setHistoryItems(mergeHistoryPages([], page.items));
       setNextCursor(page.next_cursor);
     } catch (err: unknown) {
+      if (requestEpochRef.current !== epoch) return;
       const msg = err instanceof Error ? err.message : "Failed to load history";
       setError(msg);
     } finally {
-      setIsLoading(false);
+      if (requestEpochRef.current === epoch) {
+        setIsLoading(false);
+      }
     }
   }, [activeFilters]);
 
   const loadMoreHistory = async () => {
-    if (!nextCursor || isLoadingMore) return;
+    if (!nextCursor || isLoading || isLoadingMoreRef.current) return;
 
+    const epoch = requestEpochRef.current;
+    isLoadingMoreRef.current = true;
     setIsLoadingMore(true);
     setLoadMoreError(null);
 
     try {
       const page = await getHistory(activeFilters, nextCursor);
-      setHistoryItems((current) => [...current, ...page.items]);
+      if (requestEpochRef.current !== epoch) return;
+      setHistoryItems((current) => mergeHistoryPages(current, page.items));
       setNextCursor(page.next_cursor);
     } catch (err: unknown) {
+      if (requestEpochRef.current !== epoch) return;
       const msg = err instanceof Error ? err.message : "Failed to load more history";
       setLoadMoreError(msg);
     } finally {
-      setIsLoadingMore(false);
+      if (requestEpochRef.current === epoch) {
+        isLoadingMoreRef.current = false;
+        setIsLoadingMore(false);
+      }
     }
   };
 
@@ -185,6 +216,9 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
   };
 
   const handleClose = () => {
+    requestEpochRef.current += 1;
+    isLoadingMoreRef.current = false;
+    setIsLoadingMore(false);
     setConfirmingDeleteId(null);
     setDeleteError(null);
     setDeleteNotice(null);
@@ -527,18 +561,7 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                 return (
                   <div
                     key={item.id}
-                    data-testid={`history-item-${item.submission_id}`}
-                    onClick={() => {
-                      // An open delete confirmation owns the row until it is resolved.
-                      if (isConfirmingDelete) return;
-                      if (isCompareMode) {
-                        toggleSelectRun(item.submission_id);
-                      } else {
-                        onSelectSubmission(item.submission_id);
-                        handleClose();
-                      }
-                    }}
-                    className={`p-3 bg-zinc-950/60 border rounded-lg cursor-pointer transition group relative ${
+                    className={`p-3 bg-zinc-950/60 border rounded-lg transition group relative ${
                       isSelected
                         ? isBase
                           ? "border-emerald-500/80 bg-emerald-950/10"
@@ -567,9 +590,25 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                             )}
                           </div>
                         )}
-                        <span className="text-xs font-semibold text-zinc-200 group-hover:text-emerald-400 transition truncate max-w-[200px]">
-                          {item.title}
-                        </span>
+                        {/* The title's hit area spans the card; Delete stays a separate control above it. */}
+                        <button
+                          type="button"
+                          data-testid={`history-item-${item.submission_id}`}
+                          aria-label={`${isCompareMode ? "Compare" : "Restore"} analysis "${item.title}"`}
+                          aria-pressed={isCompareMode ? isSelected : undefined}
+                          disabled={isConfirmingDelete}
+                          onClick={() => {
+                            if (isCompareMode) {
+                              toggleSelectRun(item.submission_id);
+                            } else {
+                              onSelectSubmission(item.submission_id);
+                              handleClose();
+                            }
+                          }}
+                          className="min-w-0 cursor-pointer text-left text-xs font-semibold text-zinc-200 group-hover:text-emerald-400 transition after:absolute after:inset-0 after:rounded-lg focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-emerald-400 disabled:after:pointer-events-none"
+                        >
+                          <span className="block truncate max-w-[200px]">{item.title}</span>
+                        </button>
                       </div>
 
                       <div className="flex items-center gap-1.5">
@@ -597,17 +636,13 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                             if (el) deleteButtonRefs.current.set(item.submission_id, el);
                             else deleteButtonRefs.current.delete(item.submission_id);
                           }}
-                          onClick={(event) => {
-                            // Never let the delete control trigger the row's restore/select handler.
-                            event.stopPropagation();
-                            openDeleteConfirmation(item.submission_id);
-                          }}
+                          onClick={() => openDeleteConfirmation(item.submission_id)}
                           disabled={deletingId !== null}
                           aria-label={`Delete analysis "${item.title}"`}
                           aria-expanded={isConfirmingDelete}
                           aria-controls={isConfirmingDelete ? confirmPanelId : undefined}
                           title="Delete analysis"
-                          className="p-1 rounded text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-rose-400 disabled:opacity-40 disabled:hover:text-zinc-500 disabled:hover:bg-transparent transition"
+                          className="relative z-10 p-1 rounded text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-rose-400 disabled:opacity-40 disabled:hover:text-zinc-500 disabled:hover:bg-transparent transition"
                         >
                           <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                         </button>
@@ -627,10 +662,10 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                       </span>
                       {isCompareMode ? (
                         <span className="text-[11px] text-zinc-500 group-hover:text-zinc-300">
-                          {isSelected ? "Click to deselect" : "Click to select"}
+                          {isSelected ? "Deselect run" : "Select run"}
                         </span>
                       ) : (
-                        <div className="flex items-center gap-1 text-emerald-400 opacity-0 group-hover:opacity-100 transition">
+                        <div className="flex items-center gap-1 text-emerald-400 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition">
                           <span>Load to Editor</span>
                           <ArrowRight className="w-3 h-3" />
                         </div>
@@ -643,7 +678,6 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                         role="group"
                         aria-labelledby={`${confirmPanelId}-title`}
                         aria-describedby={`${confirmPanelId}-description`}
-                        onClick={(event) => event.stopPropagation()}
                         onKeyDown={(event) => {
                           event.stopPropagation();
                           if (event.key === "Escape") cancelDelete(item.submission_id);
@@ -713,7 +747,8 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                 <button
                   type="button"
                   onClick={() => void loadMoreHistory()}
-                  disabled={isLoadingMore}
+                  disabled={isLoading || isLoadingMore}
+                  aria-busy={isLoadingMore}
                   className="px-4 py-2 rounded-md border border-zinc-700 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
                 >
                   {isLoadingMore ? "Loading..." : "Load more"}

@@ -3,9 +3,11 @@ import pytest
 from pydantic import ValidationError
 
 from app.analyzers.ast_parser import SafeASTParser
+from app.analyzers.project_analyzer import ProjectAnalyzer
 from app.core import python_version as pv
 from app.core.config import settings
 from app.schemas.analysis import AnalyzeRequest
+from app.schemas.multi_module import ProjectAnalyzeRequest, ProjectFileInput
 from app.services.analysis_service import AnalysisService
 
 
@@ -193,3 +195,185 @@ def test_37_accepted_when_runtime_is_313_or_314(monkeypatch, runtime_tuple):
     assert pv.validate_target_python_version("3.7") == (3, 7)
     req = AnalyzeRequest(code="x = 1\n", target_python_version="3.7")
     assert req.target_python_version == "3.7"
+
+
+def test_project_default_parse_remains_backward_compatible():
+    req = ProjectAnalyzeRequest(
+        files=[
+            ProjectFileInput(path="helpers.py", code="def helper(x):\n    return x\n"),
+            ProjectFileInput(path="main.py", code=MATCH_SOURCE),
+        ]
+    )
+    res = ProjectAnalyzer().analyze_project(req)
+    expected_runtime = f"{sys.version_info.major}.{sys.version_info.minor}"
+
+    assert res.success is True
+    assert res.provenance is not None
+    assert res.provenance.target_python_syntax_version == expected_runtime
+    assert res.provenance.target_python_syntax_explicit is False
+    for mod in res.modules:
+        assert mod.analysis.provenance is not None
+        assert mod.analysis.provenance.target_python_syntax_version == expected_runtime
+        assert mod.analysis.provenance.target_python_syntax_explicit is False
+
+
+def test_paired_single_and_project_honor_default_target_and_explicit_override(monkeypatch):
+    monkeypatch.setattr(settings, "DEFAULT_TARGET_PYTHON_VERSION", "3.9")
+    single_service = AnalysisService()
+    project_analyzer = ProjectAnalyzer()
+
+    # Non-first module uses 3.10+ match syntax to prove every module is validated
+    project_files = [
+        ProjectFileInput(path="helpers.py", code="def identity(x):\n    return x\n"),
+        ProjectFileInput(path="classifier.py", code=MATCH_SOURCE),
+    ]
+
+    single_default = single_service.analyze_code(AnalyzeRequest(code=MATCH_SOURCE))
+    project_default = project_analyzer.analyze_project(ProjectAnalyzeRequest(files=project_files))
+
+    assert single_default.success is False
+    assert project_default.success is False
+    assert single_default.error is not None
+    assert project_default.error is not None
+    assert project_default.error.line == single_default.error.line
+    assert project_default.provenance is not None
+    assert project_default.provenance.target_python_syntax_version == "3.9"
+    assert project_default.provenance.target_python_syntax_explicit is True
+
+    # Explicit request target_python_version="3.10" overrides DEFAULT_TARGET_PYTHON_VERSION="3.9"
+    single_override = single_service.analyze_code(
+        AnalyzeRequest(code=MATCH_SOURCE, target_python_version="3.10")
+    )
+    project_override = project_analyzer.analyze_project(
+        ProjectAnalyzeRequest(files=project_files, target_python_version="3.10")
+    )
+
+    assert single_override.success is True
+    assert project_override.success is True
+    assert project_override.provenance is not None
+    assert project_override.provenance.target_python_syntax_version == "3.10"
+    assert project_override.provenance.target_python_syntax_explicit is True
+    for mod in project_override.modules:
+        assert mod.analysis.provenance is not None
+        assert mod.analysis.provenance.target_python_syntax_version == "3.10"
+        assert mod.analysis.provenance.target_python_syntax_explicit is True
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="PEP 695 requires Python 3.12+ runtime")
+def test_paired_single_and_project_pep695_rejected_under_311_default(monkeypatch):
+    monkeypatch.setattr(settings, "DEFAULT_TARGET_PYTHON_VERSION", "3.11")
+    single_res = AnalysisService().analyze_code(AnalyzeRequest(code=PEP695_TYPE_ALIAS_SOURCE))
+    project_res = ProjectAnalyzer().analyze_project(
+        ProjectAnalyzeRequest(
+            files=[
+                ProjectFileInput(path="ok.py", code="x = 1\n"),
+                ProjectFileInput(path="types_mod.py", code=PEP695_TYPE_ALIAS_SOURCE),
+            ]
+        )
+    )
+
+    assert single_res.success is False
+    assert project_res.success is False
+    assert single_res.error is not None
+    assert project_res.error is not None
+    assert project_res.provenance is not None
+    assert project_res.provenance.target_python_syntax_version == "3.11"
+    assert project_res.provenance.target_python_syntax_explicit is True
+    assert any("types_mod.py" in lim for lim in project_res.limitations)
+
+    project_312 = ProjectAnalyzer().analyze_project(
+        ProjectAnalyzeRequest(
+            files=[
+                ProjectFileInput(path="ok.py", code="x = 1\n"),
+                ProjectFileInput(path="types_mod.py", code=PEP695_TYPE_ALIAS_SOURCE),
+            ],
+            target_python_version="3.12",
+        )
+    )
+    assert project_312.success is True
+    assert project_312.provenance is not None
+    assert project_312.provenance.target_python_syntax_version == "3.12"
+    assert project_312.provenance.target_python_syntax_explicit is True
+
+
+@pytest.mark.parametrize(
+    "bad_version",
+    [
+        f"3.{sys.version_info.minor + 1}",
+        "3.99",
+        "2.7",
+        "3.3",
+        "3",
+        "3.11.1",
+        "invalid",
+        "",
+    ],
+)
+def test_project_request_rejects_unsupported_or_malformed_target_version(bad_version):
+    with pytest.raises(ValidationError):
+        ProjectAnalyzeRequest(
+            files=[ProjectFileInput(path="a.py", code="x = 1\n")],
+            target_python_version=bad_version,
+        )
+
+
+def test_project_invalid_default_target_setting_returns_structured_error(monkeypatch):
+    monkeypatch.setattr(settings, "DEFAULT_TARGET_PYTHON_VERSION", "3.99")
+    res = ProjectAnalyzer().analyze_project(
+        ProjectAnalyzeRequest(files=[ProjectFileInput(path="a.py", code="x = 1\n")])
+    )
+    assert res.success is False
+    assert res.analysis_status == "UNSUPPORTED"
+    assert res.error is not None
+    assert "3.99" in res.error.message
+    assert any("Unsupported target Python syntax version" in lim for lim in res.limitations)
+
+
+def test_api_analyze_project_target_python_version_paired_with_single_file(client, monkeypatch):
+    monkeypatch.setattr(settings, "DEFAULT_TARGET_PYTHON_VERSION", "3.9")
+
+    single_default_resp = client.post("/api/analyze", json={"code": MATCH_SOURCE})
+    project_default_resp = client.post(
+        "/api/analyze/project",
+        json={
+            "files": [
+                {"path": "a.py", "code": "x = 1\n"},
+                {"path": "b.py", "code": MATCH_SOURCE},
+            ]
+        },
+    )
+    assert single_default_resp.status_code == 200
+    assert project_default_resp.status_code == 200
+    assert single_default_resp.json()["success"] is False
+    project_default_body = project_default_resp.json()
+    assert project_default_body["success"] is False
+    assert project_default_body["error"] is not None
+    assert project_default_body["provenance"]["target_python_syntax_version"] == "3.9"
+    assert project_default_body["provenance"]["target_python_syntax_explicit"] is True
+
+    ok_resp = client.post(
+        "/api/analyze/project",
+        json={
+            "files": [
+                {"path": "a.py", "code": "x = 1\n"},
+                {"path": "b.py", "code": MATCH_SOURCE},
+            ],
+            "target_python_version": "3.10",
+        },
+    )
+    assert ok_resp.status_code == 200
+    ok_body = ok_resp.json()
+    assert ok_body["success"] is True
+    assert ok_body["provenance"]["target_python_syntax_version"] == "3.10"
+    assert ok_body["provenance"]["target_python_syntax_explicit"] is True
+
+    future_version = f"3.{sys.version_info.minor + 1}"
+    bad_resp = client.post(
+        "/api/analyze/project",
+        json={
+            "files": [{"path": "a.py", "code": "x = 1\n"}],
+            "target_python_version": future_version,
+        },
+    )
+    assert bad_resp.status_code == 422
+    assert "detail" in bad_resp.json()

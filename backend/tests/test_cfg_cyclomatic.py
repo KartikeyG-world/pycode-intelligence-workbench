@@ -181,7 +181,7 @@ def safe_div(a, b):
         cfg = cfgs["safe_div@2"]
 
         assert cfg.cyclomatic_status == "PARTIAL"
-        assert "Exception flow does not represent all statement-level implicit exceptions" in cfg.limitations
+        assert any(l.startswith("Statement-level implicit exception edges (table v") for l in cfg.limitations)
         # 2 except handlers
         assert cfg.decision_points == {"except_handler": 2}
         assert cfg.decision_cyclomatic == 3
@@ -271,7 +271,7 @@ def try_finally_check(x):
         assert cfg.cyclomatic_status == "PARTIAL"
         assert "Finally cleanup transitions on abrupt control transfers (return/break/raise/continue) are summarized" not in cfg.limitations
         assert any(e.edge_type == "finally_cleanup" for e in cfg.edges)
-        assert "Exception flow does not represent all statement-level implicit exceptions" in cfg.limitations
+        assert any(l.startswith("Statement-level implicit exception edges (table v") for l in cfg.limitations)
         # Verify candidate dispatch edge exists
         edge_types = [e.edge_type for e in cfg.edges]
         assert "finally_cleanup" in edge_types or "raise" in edge_types
@@ -323,20 +323,20 @@ def uncaught_assert(flag):
         cfgs = CFGBuilder.build_all(ast.parse(code))
 
         caught = cfgs["caught_assert@2"]
-        assert caught.cyclomatic_status == "PARTIAL"
-        assert caught.is_provisional is True
+        assert caught.cyclomatic_status == "COMPLETE"
+        assert caught.is_provisional is False
         assert caught.decision_points == {"except_handler": 1, "assert": 1}
-        assert caught.graph_cyclomatic == 3
+        assert caught.graph_cyclomatic == 2
         assert caught.decision_cyclomatic == 3
         assert caught.cyclomatic_discrepancy == 0
         assert caught.unreachable_basic_blocks == 0
-        assert "Exception flow does not represent all statement-level implicit exceptions" in caught.limitations
+        assert "Exception flow does not represent all statement-level implicit exceptions" not in caught.limitations
 
         uncaught = cfgs["uncaught_assert@9"]
-        assert uncaught.cyclomatic_status == "PARTIAL"
-        assert uncaught.is_provisional is True
-        assert uncaught.decision_points == {"except_handler": 1, "assert": 1}
-        assert uncaught.graph_cyclomatic == 3
-        assert uncaught.decision_cyclomatic == 3
+        assert uncaught.cyclomatic_status == "COMPLETE"
+        assert uncaught.is_provisional is False
+        assert uncaught.decision_points == {"assert": 1}
+        assert uncaught.graph_cyclomatic == 2
+        assert uncaught.decision_cyclomatic == 2
         assert uncaught.cyclomatic_discrepancy == 0
-        assert uncaught.unreachable_basic_blocks == 0
+        assert uncaught.unreachable_basic_blocks == 1

@@ -13,20 +13,20 @@ export interface CrossModuleCallEdge {
   callee_id: string | null;
   callee_name: string;
   lineno: number;
+  col_offset: number;
   is_resolved: boolean;
   resolution_kind: string;
   unresolved_reason: string | null;
 }
 
 export interface ModuleAnalysisSummary {
-  module_id: string;
-  module_name: string;
   path: string;
+  module_name: string;
   is_package: boolean;
-  is_entrypoint: boolean;
-  imports: string[];
-  analysis: AnalyzeResponse | null;
-  limitations: string[];
+  imported_local_modules: string[];
+  imported_external_modules: string[];
+  unresolved_imports: Record<string, unknown>[];
+  analysis: AnalyzeResponse;
 }
 
 export interface ProjectAnalyzeResponse {
@@ -46,5 +46,5 @@ export interface ProjectAnalyzeResponse {
   modules: ModuleAnalysisSummary[];
   limitations: string[];
   provenance: Record<string, unknown>;
-  error: string | null;
+  error: { line: number; column: number; message: string; snippet?: string | null } | null;
 }

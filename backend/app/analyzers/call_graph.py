@@ -23,7 +23,12 @@ from app.analyzers.property_resolution import (
 from app.analyzers.generator_delegation import AsyncBound, Delegation, DelegationResolver
 from app.analyzers.iterator_state import collect_iterator_bounds
 
-from app.analyzers.container_receivers import BUILTIN_CONTAINER_METHODS, ContainerReceivers, Receiver
+from app.analyzers.container_receivers import (
+    BUILTIN_CONTAINER_METHODS,
+    CONTAINER_METHODS,
+    ContainerReceivers,
+    Receiver,
+)
 
 
 def _in_async_loop(loops: List[ast.AST]) -> bool:
@@ -698,7 +703,10 @@ class CallGraph:
                     if target is not None:
                         callee_info, unresolved_reason = target, None
                     elif receiver is not None:
-                        unresolved_reason = f"builtin_container:{receiver.kind}.{callee_name}"
+                        if receiver.kind in CONTAINER_METHODS:
+                            unresolved_reason = f"builtin_container:{receiver.kind}.{callee_name}"
+                        else:
+                            unresolved_reason = f"abstract_interface:{receiver.kind}.{callee_name}"
 
                 if (callee_info is None and not class_depth[0]
                         and not any(isinstance(p, (ast.Lambda, ast.ListComp, ast.SetComp,
@@ -707,9 +715,12 @@ class CallGraph:
                         and self.outer.container_receivers.is_deque_constructor(node)):
                     unresolved_reason = "builtin:deque_constructor"
 
+                # An abstract interface is an established receiver,
+                # never a proven built-in one: its implementation is unknown, so
+                # the call stays in the unresolved list.
                 is_builtin = bool(
                     (unresolved_reason and unresolved_reason.startswith("builtin:"))
-                    or receiver is not None
+                    or (receiver is not None and receiver.kind in CONTAINER_METHODS)
                 )
 
                 active_property_lambdas: Set[int] = set()

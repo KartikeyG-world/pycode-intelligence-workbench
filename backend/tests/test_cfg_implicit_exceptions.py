@@ -50,11 +50,18 @@ def kinds(statement):
 # -- table ------------------------------------------------------------------
 
 def test_table_is_versioned_and_documents_unknown_candidates():
-    assert IMPLICIT_EXCEPTION_TABLE_VERSION == "1.2"
-    for kind in ("subscription", "attribute", "iteration", "unpacking", "call", "context_entry"):
+    assert IMPLICIT_EXCEPTION_TABLE_VERSION == "1.4"
+    for kind in (
+        "subscription", "attribute", "iteration", "async_iterator_acquisition", "async_iteration", "unpacking",
+        "call", "context_entry", "async_context_entry", "async_context_exit",
+    ):
         assert kind in IMPLICIT_EXCEPTION_TABLE
     assert IMPLICIT_EXCEPTION_TABLE["call"] is None
     assert IMPLICIT_EXCEPTION_TABLE["context_entry"] is None
+    assert IMPLICIT_EXCEPTION_TABLE["async_iterator_acquisition"] is None
+    assert IMPLICIT_EXCEPTION_TABLE["async_iteration"] is None
+    assert IMPLICIT_EXCEPTION_TABLE["async_context_entry"] is None
+    assert IMPLICIT_EXCEPTION_TABLE["async_context_exit"] is None
     assert "IndexError" in IMPLICIT_EXCEPTION_TABLE["subscription"]
     assert IMPLICIT_EXCEPTION_TABLE["attribute"] == ("AttributeError",)
 
@@ -89,6 +96,81 @@ def test_table_is_versioned_and_documents_unknown_candidates():
 def test_statement_source_classification(statement, expected):
     found, _, _ = kinds(statement.replace("\\n", "\n"))
     assert found == expected
+
+
+def test_async_protocol_sources_are_explicit_unknown_candidates():
+    assert kinds("async for item in stream:\n    pass")[0] == [
+        "async_iteration", "async_iterator_acquisition",
+    ]
+    assert kinds("async with manager:\n    pass")[0] == ["async_context_entry"]
+    found, uncovered, sources = kinds("return [item async for item in stream]")
+    assert found == ["async_iteration", "async_iterator_acquisition"]
+    assert uncovered == []
+    assert all(source.exceptions is None for source in sources)
+
+
+def test_unconsumed_async_generator_expression_models_eager_acquisition_only():
+    cfg = build("""
+async def subject(stream):
+    try:
+        pending = (1 / item async for item in stream)
+    except RuntimeError:
+        handled = True
+""")
+    handler = next(b for b in cfg.nodes.values() if b.label == "except RuntimeError")
+    acquisition_edges = [
+        e for e in implicit_edges(cfg) if "async_iterator_acquisition" in (e.label or "")
+    ]
+    assert any(e.target == handler.block_id and "candidate" in e.label for e in acquisition_edges)
+    assert not any("async_iteration" in (e.label or "") for e in implicit_edges(cfg))
+    assert not any("binary_arithmetic" in (e.label or "") for e in implicit_edges(cfg))
+    assert not handler.is_unreachable
+    assert cfg.graph_cyclomatic == max(1, cfg.reachable_edges - cfg.reachable_nodes + 2)
+
+
+def test_sync_consumer_does_not_advance_async_generator_expression():
+    for expression in (
+        "list(1 / item async for item in stream)",
+        "list(await transform(item) for item in stream)",
+    ):
+        cfg = build(f"""
+async def subject(stream):
+    try:
+        values = {expression}
+    except RuntimeError:
+        handled = True
+""")
+        if "async for" in expression:
+            assert any(
+                "async_iterator_acquisition" in (e.label or "") for e in implicit_edges(cfg)
+            )
+            assert not any("binary_arithmetic" in (e.label or "") for e in implicit_edges(cfg))
+        assert not any("async_iteration" in (e.label or "") for e in implicit_edges(cfg))
+        assert not any("implicit await" in (e.label or "") for e in implicit_edges(cfg))
+        assert cfg.graph_cyclomatic == max(1, cfg.reachable_edges - cfg.reachable_nodes + 2)
+
+
+def test_async_consumption_models_async_generator_expression_advancement():
+    cfg = build("""
+async def subject(stream):
+    try:
+        async for item in (1 / value async for value in stream):
+            pass
+    except ZeroDivisionError:
+        handled = True
+""")
+    handler = next(b for b in cfg.nodes.values() if b.label == "except ZeroDivisionError")
+    advancement_edges = [
+        e for e in implicit_edges(cfg) if "async_iteration" in (e.label or "")
+    ]
+    assert any(e.target == handler.block_id and "candidate" in e.label for e in advancement_edges)
+    assert any("binary_arithmetic" in (e.label or "") for e in implicit_edges(cfg))
+    assert any(
+        e.edge_type == "loop_exit" and "StopAsyncIteration (exhausted)" in (e.label or "")
+        for e in cfg.edges
+    )
+    assert not handler.is_unreachable
+    assert cfg.graph_cyclomatic == max(1, cfg.reachable_edges - cfg.reachable_nodes + 2)
 
 
 def test_literal_failures_are_still_sources():
@@ -356,6 +438,215 @@ def subject(data):
         assert all(e.edge_type in ("except_dispatch", "raise") for e in outgoing)
 
 
+def test_async_iteration_failure_reaches_enclosing_handler_as_candidate():
+    cfg = build("""
+async def subject(stream):
+    try:
+        async for item in stream:
+            pass
+    except RuntimeError:
+        handled = True
+""")
+    edges = [e for e in implicit_edges(cfg) if "async_iteration" in e.label]
+    assert any(cfg.nodes[e.target].label == "except RuntimeError" and "candidate" in e.label for e in edges)
+    assert any(e.edge_type == "raise" and e.target == cfg.exit_id for e in edges)
+    assert all("StopAsyncIteration" not in e.label for e in edges)
+    assert any(
+        e.edge_type == "loop_exit" and "StopAsyncIteration (exhausted)" in e.label
+        for e in cfg.edges
+    )
+
+
+def test_stop_async_iteration_from_aiter_reaches_enclosing_handler():
+    cfg = build("""
+class StopsDuringAcquisition:
+    def __aiter__(self):
+        raise StopAsyncIteration
+    async def __anext__(self):
+        raise StopAsyncIteration
+
+async def subject():
+    try:
+        async for item in StopsDuringAcquisition():
+            pass
+    except StopAsyncIteration:
+        handled = True
+""")
+    handler = next(b for b in cfg.nodes.values() if b.label == "except StopAsyncIteration")
+    acquisition_edges = [
+        e for e in implicit_edges(cfg) if "async_iterator_acquisition" in e.label
+    ]
+    assert any(
+        e.target == handler.block_id and "candidate" in e.label
+        for e in acquisition_edges
+    )
+    assert not handler.is_unreachable
+
+
+def test_stop_async_iteration_from_anext_is_consumed_as_loop_exhaustion():
+    cfg = build("""
+class StopsDuringAdvancement:
+    def __aiter__(self):
+        return self
+    async def __anext__(self):
+        raise StopAsyncIteration
+
+async def subject():
+    try:
+        async for item in StopsDuringAdvancement():
+            pass
+    except StopAsyncIteration:
+        handled = True
+""")
+    handler = next(b for b in cfg.nodes.values() if b.label == "except StopAsyncIteration")
+    advancement_edges = [e for e in implicit_edges(cfg) if "async_iteration" in e.label]
+    assert not any(e.target == handler.block_id for e in advancement_edges)
+    assert any(
+        e.edge_type == "loop_exit" and "StopAsyncIteration (exhausted)" in e.label
+        for e in cfg.edges
+    )
+    assert any(
+        e.edge_type == "raise" and e.target == cfg.exit_id
+        for e in advancement_edges
+    )
+
+
+def test_async_comprehension_advancement_reaches_enclosing_handler():
+    cfg = build("""
+async def subject(stream):
+    try:
+        values = [item async for item in stream]
+    except RuntimeError:
+        handled = True
+""")
+    edges = [e for e in implicit_edges(cfg) if "async_iteration" in e.label]
+    assert any(cfg.nodes[e.target].label == "except RuntimeError" and "candidate" in e.label for e in edges)
+    assert cfg.comprehension_cfgs[0]["status"] == "PARTIAL"
+    assert cfg.graph_cyclomatic == max(1, cfg.reachable_edges - cfg.reachable_nodes + 2)
+
+
+def test_async_context_entry_failure_does_not_run_same_cleanup():
+    cfg = build("""
+async def subject(manager):
+    try:
+        async with manager:
+            pass
+    except RuntimeError:
+        handled = True
+""")
+    entry = [e for e in implicit_edges(cfg) if "async_context_entry" in e.label]
+    assert any(cfg.nodes[e.target].label == "except RuntimeError" for e in entry)
+    assert not any(e.edge_type == "with_cleanup" for e in entry)
+
+
+def test_async_with_target_unpacking_failure_runs_current_cleanup():
+    cfg = build("""
+async def subject(manager):
+    try:
+        async with manager as (left, right):
+            pass
+    except RuntimeError:
+        handled = True
+""")
+    target_failure = [e for e in implicit_edges(cfg) if "unpacking" in e.label]
+    cleanup_ids = {e.target for e in target_failure if e.edge_type == "with_cleanup"}
+    handler = next(b for b in cfg.nodes.values() if b.label == "except RuntimeError")
+    assert any(
+        e.source in cleanup_ids
+        and e.target == handler.block_id
+        and e.edge_type == "except_dispatch"
+        and "unpacking" in (e.label or "")
+        for e in cfg.edges
+    )
+
+
+def test_async_context_exit_failure_routes_out_and_replaces_return():
+    cfg = build("""
+async def subject(manager):
+    try:
+        async with manager:
+            return 1
+    except RuntimeError:
+        return 2
+""")
+    exit_edges = [e for e in implicit_edges(cfg) if "async_context_exit" in e.label]
+    return_cleanup = next(b for b in cfg.nodes.values() if b.label == "AsyncWith Cleanup (return)")
+    assert any(e.source == return_cleanup.block_id and cfg.nodes[e.target].label == "except RuntimeError" for e in exit_edges)
+    # A successful exit keeps the pending return; a failing exit takes the handler edge.
+    assert any(e.source == return_cleanup.block_id and e.edge_type == "return" for e in cfg.edges)
+    assert all("StopAsyncIteration" not in e.label for e in exit_edges)
+    assert cfg.graph_cyclomatic == max(1, cfg.reachable_edges - cfg.reachable_nodes + 2)
+
+
+def test_async_context_exit_failure_routes_through_enclosing_finally():
+    cfg = build("""
+async def subject(manager):
+    try:
+        async with manager:
+            pass
+    finally:
+        cleanup()
+""")
+    exit_edges = [e for e in implicit_edges(cfg) if "async_context_exit" in e.label]
+    cleanup = next(b for b in cfg.nodes.values() if b.label == "AsyncWith Cleanup")
+    fin_edges = [e for e in exit_edges if e.source == cleanup.block_id and e.edge_type == "finally_cleanup"]
+    assert fin_edges
+    fin = cfg.nodes[fin_edges[0].target]
+    assert fin.label.startswith("Finally (implicit async_context_exit")
+    assert any(e.source == fin.block_id and e.edge_type == "raise" and e.target == cfg.exit_id for e in cfg.edges)
+
+
+def test_async_with_items_unwind_in_reverse_order_after_partial_entry():
+    cfg = build("""
+async def subject(first, second):
+    try:
+        async with first, second:
+            return 1
+    except RuntimeError:
+        return 2
+""")
+    headers = [b for b in cfg.nodes.values() if b.label.startswith("async with ")]
+    assert len(headers) == 2
+    first_entry, second_entry = [
+        [e for e in implicit_edges(cfg) if "async_context_entry" in e.label and e.source == header.block_id]
+        for header in headers
+    ]
+    assert first_entry and second_entry
+    assert not any(e.edge_type == "with_cleanup" for e in first_entry)
+    assert any(e.edge_type == "with_cleanup" for e in second_entry)
+
+    cleanup_blocks = [b for b in cfg.nodes.values() if b.label == "AsyncWith Cleanup (return)"]
+    assert len(cleanup_blocks) == 2
+    inner_to_outer = [
+        e for e in cfg.edges
+        if e.edge_type == "with_cleanup"
+        and e.source in {b.block_id for b in cleanup_blocks}
+        and e.target in {b.block_id for b in cleanup_blocks}
+    ]
+    assert len(inner_to_outer) == 1
+    assert any(e.source == inner_to_outer[0].target and e.edge_type == "return" for e in cfg.edges)
+    assert cfg.graph_cyclomatic == max(1, cfg.reachable_edges - cfg.reachable_nodes + 2)
+
+
+def test_async_protocol_implementations_are_not_executed():
+    build("""
+class Manager:
+    async def __aenter__(self):
+        raise AssertionError("user async code executed")
+    async def __aexit__(self, *exc):
+        raise AssertionError("user async code executed")
+    def __aiter__(self):
+        raise AssertionError("user async code executed")
+    async def __anext__(self):
+        raise AssertionError("user async code executed")
+
+async def subject(manager):
+    async with manager:
+        async for item in manager:
+            pass
+""")
+
+
 def test_nested_finally_blocks_are_visited_inside_out():
     cfg = build("""
 def subject(data):
@@ -447,7 +738,7 @@ def subject(data):
         pass
 """)
     assert cfg.cyclomatic_status == "PARTIAL"
-    assert any(l.startswith("Statement-level implicit exception edges (table v1.2)") for l in cfg.limitations)
+    assert any(l.startswith("Statement-level implicit exception edges (table v1.4)") for l in cfg.limitations)
     assert not any(l.startswith("Exception flow does not represent") for l in cfg.limitations)
 
 
@@ -626,3 +917,127 @@ async def subject(data):
         pass
 """)
     assert cfg.entry_id in cfg.nodes
+
+
+def test_async_iteration_with_a_handler_for_a_source_defined_exception():
+    cfg = build("""
+class MyError(Exception):
+    pass
+
+async def subject(stream):
+    try:
+        async for item in stream:
+            seen = 1
+    except MyError:
+        handled = 1
+""")
+    assert "except MyError" in handler_targets(cfg)
+
+
+# -- async protocol sources inside source-defined managers (issues #321, #325) --
+
+def _async_guard(result, check=""):
+    return f"""
+class Guard:
+    async def __aenter__(self):
+        return self
+    async def __aexit__(self, exc_type, exc, tb):
+        {check}return {result}
+"""
+
+
+def _label_targets(cfg, kind):
+    """Final targets of the edges labelled with one implicit source kind."""
+    return {
+        cfg.nodes[e.target].label
+        for e in implicit_edges(cfg)
+        if e.label.startswith(f"implicit {kind} ") and e.edge_type != "with_cleanup"
+    }
+
+
+@pytest.mark.parametrize("result", ["True", "False"])
+def test_aexit_proven_not_to_raise_adds_no_exit_failure(result):
+    cfg = build(_async_guard(result) + """
+async def subject():
+    try:
+        async with Guard():
+            work()
+    except ValueError:
+        handled = 1
+""")
+    assert not any("async_context_exit" in (e.label or "") for e in cfg.edges)
+
+
+@pytest.mark.parametrize("result", ["True", "False"])
+def test_aexit_that_may_raise_keeps_the_exit_failure(result):
+    cfg = build(_async_guard(result, check="check(); ") + """
+async def subject():
+    try:
+        async with Guard():
+            work()
+    except ValueError:
+        handled = 1
+""")
+    assert "except ValueError" in _label_targets(cfg, "async_context_exit")
+
+
+def test_suppressing_aexit_stops_async_iteration_failures():
+    cfg = build(_async_guard("True") + """
+async def subject(stream):
+    try:
+        async with Guard():
+            async for item in stream:
+                seen = 1
+        after = 1
+    except ValueError:
+        handled = 1
+""")
+    assert _label_targets(cfg, "async_iteration") == set()
+    assert any(e.label == "suppressed by Guard.__aexit__ (line 4)" for e in cfg.edges)
+
+
+def test_propagating_aexit_still_consumes_stop_async_iteration():
+    cfg = build(_async_guard("False") + """
+async def subject(stream):
+    try:
+        async with Guard():
+            async for item in stream:
+                seen = 1
+    except StopAsyncIteration:
+        stopped = 1
+    except ValueError:
+        handled = 1
+""")
+    targets = _label_targets(cfg, "async_iteration")
+    assert "except ValueError" in targets
+    assert "except StopAsyncIteration" not in targets
+
+
+def test_raising_aexit_can_replace_a_loop_failure_with_stop_async_iteration():
+    cfg = build(_async_guard("True", check="check(); ") + """
+async def subject(stream):
+    try:
+        async with Guard():
+            async for item in stream:
+                seen = 1
+    except StopAsyncIteration:
+        stopped = 1
+""")
+    assert "except StopAsyncIteration" in _label_targets(cfg, "async_iteration")
+
+
+def test_later_async_item_entry_is_protected_once_by_an_earlier_manager():
+    cfg = build(_async_guard("True", check="check(); ") + """
+async def subject(other):
+    async with Guard(), other:
+        raise ValueError()
+    after = 1
+""")
+    later_entry = next(b for b in cfg.nodes.values() if b.label == "async with other")
+    entry_labels = [
+        e.label for e in cfg.edges
+        if e.source == later_entry.block_id and "context_entry" in (e.label or "")
+    ]
+    assert entry_labels == ["implicit async_context_entry (candidate) -> unhandled -> cleanup"]
+    after = next(b for b in cfg.nodes.values() if "after = 1" in b.statement_snippets())
+    assert not after.is_unreachable

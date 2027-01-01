@@ -45,7 +45,7 @@ Evaluated against canonical `main` at merge commit `e298ebb` (Phase 1C completed
 | CFG construction & cyclomatic analysis | Implemented & integrated | Basic-block CFG generation with reachable edge/node accounting, decision point categorization, discrepancy checks, and risk ranking. |
 | Phase 1B.2 unified metrics pipeline | Implemented & integrated | `UnifiedMetricsPipeline` coordinates scope discovery, structural metrics, Halstead analysis, procedural CFGs, correlation analysis, and project aggregation. |
 | Phase 1C frontend dashboard | Implemented & integrated | `MetricsOverview`, `ScopeMetricsTable`, `ScopeInspector`, `ProjectCorrelationSection`, and workspace UX refinements across 4 viewports. |
-| Analysis history persistence | Implemented (legacy fields) | Persists core complexity, legacy statistics, AST structure, and theoretical graph data to SQLite/PostgreSQL. Dynamic Phase 1B.2 metrics are not persisted. |
+| Analysis history persistence | Implemented | Persists core complexity, statistics, AST structure, theoretical graph data, and versioned Phase 1B.2 metrics to SQLite/PostgreSQL. |
 | Authentication & per-record ownership | Implemented | Provider-agnostic OIDC bearer authentication, `(issuer, subject)` identity, `get_current_user` dependency, submission/project ownership enforced in SQL queries, and 404 for foreign records. See [SECURITY.md](SECURITY.md). |
 | Runtime profiling / execution | Not implemented (by design) | Zero-execution static analysis boundary: submitted code is never executed; no runtime wall-clock benchmarks are generated. |
 | Automatic code rewriting | Not implemented | Optimization suggestions are static analytical hints; no semantic AST rewrite engine is present. |
@@ -133,7 +133,7 @@ For complete architectural details, see [System Architecture Overview](docs/arch
 ### Persistence
 - **SQLite Fallback:** Default local database (`sqlite+pysqlite:///./complexity.db`) created automatically via SQLAlchemy metadata.
 - **PostgreSQL:** Supported through SQLAlchemy connection strings configured in `DATABASE_URL`.
-- **Persistence Boundary:** Legacy complexity fields are stored in `AnalysisResult`; Phase 1B.2 scope and project metrics are dynamically computed per analysis and are not stored in historical tables.
+- **Persistence Boundary:** Complexity results and Phase 1B.2 scope and project metrics are saved in `AnalysisResult`. History returns the stored metrics without recomputing them and reports whether they can be trusted in `metrics_status`.
 - **Ownership Boundary:** `CodeSubmission.user_id` and `Project.user_id` scope every history and analysis operation to the authenticated user. Records created before authentication existed keep NULL ownership and stay inaccessible to regular users.
 
 ---

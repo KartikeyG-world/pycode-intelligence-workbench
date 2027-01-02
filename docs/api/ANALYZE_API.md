@@ -1254,21 +1254,30 @@ The Next.js client interacts with the analysis API via `frontend/lib/api.ts` and
 ```typescript
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api";
 
-export async function analyzeCode(code: string, title?: string): Promise<AnalyzeResponse> {
+export async function analyzeCode(
+  code: string,
+  title?: string,
+  includeSource = false,
+  projectId?: string | null
+): Promise<AnalyzeResponse> {
   const response = await fetch(`${API_BASE}/analyze`, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
+    headers: await jsonHeaders(),
     body: JSON.stringify({
       code,
       title: title || "Analysis Session",
+      include_source: includeSource,
+      ...(projectId ? { project_id: projectId } : {}),
     }),
   });
 
+  if (response.status === 401) {
+    throw new AuthenticationRequiredError("Sign in to analyze and save code.");
+  }
+
   if (!response.ok) {
-    const errorData = await response.json().catch(() => ({ detail: "Network request failed" }));
-    throw new Error(errorData.detail || `Server error: ${response.status}`);
+    const detail = await readErrorDetail(response, "Network request failed");
+    throw new Error(detail);
   }
 
   return response.json();
@@ -1278,7 +1287,7 @@ export async function analyzeCode(code: string, title?: string): Promise<Analyze
 ### 10.2 Contract Differences between Frontend and Backend
 
 1. **Title Default Fallback**: The backend schema defaults `title` to `"Untitled Snippet"`. The frontend client helper `analyzeCode` defaults an omitted title to `"Analysis Session"` before sending the JSON body.
-2. **`project_id` Field**: The backend schema accepts an optional `project_id`. The current frontend `analyzeCode()` client does not transmit `project_id`.
+2. **`project_id` Field**: The backend schema accepts an optional `project_id`. The frontend `analyzeCode()` helper accepts `projectId?: string | null` and conditionally includes `project_id` in the JSON request body when a non-empty project ID is supplied. The analysis page passes the selected project ID to this helper; when no project is selected, the field is omitted. The backend validates that the project exists and belongs to the authenticated user before associating the single-source analysis with it. Missing, foreign, and legacy ownerless projects are rejected with `404 Project not found.` The separate `POST /api/analyze/project` endpoint handles multi-module source analysis and is not the single-source project-association mechanism.
 3. **Type Constraints**: In `frontend/types/analysis.ts`, `confidence` is strongly typed as `"HIGH" | "MEDIUM" | "LOW" | "UNSUPPORTED"`, aligning with backend analyzer behavior even though the backend Pydantic model declares `confidence: str`.
 
 ---

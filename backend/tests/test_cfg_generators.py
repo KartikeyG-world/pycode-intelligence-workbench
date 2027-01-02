@@ -153,19 +153,44 @@ def gen():
 
     assert cfgs["gen@2"].cyclomatic_status == "COMPLETE"
 
-def test_short_circuit_boolean_yields_mark_cfg_partial():
-    _, cfg = build_generator("""
-def gen():
-    result = (yield "first") and (yield "second")
-""")
+@pytest.mark.parametrize("statement, suspensions", [
+    ('result = (yield "a") and (yield "b")', 2),
+    ('result = (yield "a") or (yield "b")', 2),
+    ('return ready or (yield "b")', 1),
+    ('consume(ready and (yield "b"))', 1),
+    ('result = (yield "a") and ((yield "b") or (yield "c"))', 3),
+    ('result = ready and (yield "b") and (yield "c")', 2),
+])
+def test_short_circuit_boolean_yields_are_modeled(statement, suspensions):
+    _, cfg = build_generator(f"\ndef gen():\n    {statement}\n")
+
+    assert cfg.cyclomatic_status == "COMPLETE"
+    assert len(edges_of(cfg, "yield_suspend")) == suspensions
+    assert len(edges_of(cfg, "yield_resume")) == suspensions
+
+
+@pytest.mark.parametrize("operator", ["and", "or"])
+def test_short_circuit_path_skips_the_later_yield(operator):
+    _, cfg = build_generator(f"\ndef gen():\n    result = ready {operator} (yield 1)\n")
+
+    (suspension,) = [n for n, b in cfg.nodes.items() if b.block_type == "yield_suspension"]
+    seen, stack = set(), [cfg.entry_id]
+    while stack:
+        current = stack.pop()
+        if current != suspension and current not in seen:
+            seen.add(current)
+            stack.extend(e.target for e in cfg.edges if e.source == current)
+    assert cfg.exit_id in seen
+
+
+@pytest.mark.parametrize("statement", [
+    'assert ready, fallback or (yield "why")',
+    'result = low < value < (ready or (yield "high"))',
+])
+def test_skippable_boolean_yields_stay_partial(statement):
+    _, cfg = build_generator(f"\ndef gen():\n    {statement}\n")
 
     assert cfg.cyclomatic_status == "PARTIAL"
-    assert "yield_suspend" not in edge_types(cfg)
-    assert "yield_resume" not in edge_types(cfg)
-    assert any(
-        "short-circuit Boolean expressions" in item
-        for item in cfg.limitations
-    )
 
 
 def test_short_circuit_boolean_yields_in_if_condition_mark_cfg_partial():

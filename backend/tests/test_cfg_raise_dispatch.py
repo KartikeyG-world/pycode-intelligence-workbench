@@ -1,22 +1,26 @@
 import ast
-from textwrap import dedent
+from textwrap import dedent, indent
 
 import pytest
 
 from app.analyzers.cfg_builder import CFGBuilder
+from app.analyzers.exception_types import ExceptionTypes
 
 
 def build(source):
     tree = ast.parse(dedent(source).strip())
     original = ast.dump(tree, include_attributes=True)
-    cfg = next(cfg for cfg in CFGBuilder.build_all(tree).values() if cfg.name == "subject")
+    cfg = next(
+        cfg for cfg in CFGBuilder.build_all(tree).values() if cfg.name == "subject"
+    )
     assert ast.dump(tree, include_attributes=True) == original
     return cfg
 
 
 def raises(cfg):
     return [
-        block for block in cfg.nodes.values()
+        block
+        for block in cfg.nodes.values()
         if block.terminator_type == "raise" and not block.is_unreachable
     ]
 
@@ -24,7 +28,8 @@ def raises(cfg):
 def outgoing(cfg, block):
     return [
         (edge.edge_type, cfg.nodes[edge.target])
-        for edge in cfg.edges if edge.source == block.block_id
+        for edge in cfg.edges
+        if edge.source == block.block_id
     ]
 
 
@@ -34,7 +39,8 @@ def targets(cfg, block):
 
 def reachable_handlers(cfg):
     return [
-        block.label for block in cfg.nodes.values()
+        block.label
+        for block in cfg.nodes.values()
         if block.block_type == "except_handler" and not block.is_unreachable
     ]
 
@@ -53,7 +59,9 @@ def test_known_builtin_uses_first_compatible_tuple_and_recomputes_metrics():
             except:
                 pass
     """)
-    assert targets(cfg, raises(cfg)[0]) == [("except_dispatch", "except (TypeError, ArithmeticError)")]
+    assert targets(cfg, raises(cfg)[0]) == [
+        ("except_dispatch", "except (TypeError, ArithmeticError)")
+    ]
     assert reachable_handlers(cfg) == ["except (TypeError, ArithmeticError)"]
     assert cfg.graph_cyclomatic == 1
     assert cfg.decision_points == {"except_handler": 1}
@@ -92,7 +100,9 @@ def test_catch_all_consumes_non_exception_builtin(handler):
                 pass
     """)
     assert len(reachable_handlers(cfg)) == 1
-    assert targets(cfg, raises(cfg)[0]) == [("except_dispatch", reachable_handlers(cfg)[0])]
+    assert targets(cfg, raises(cfg)[0]) == [
+        ("except_dispatch", reachable_handlers(cfg)[0])
+    ]
 
 
 def test_unmatched_known_raise_exits_when_no_outer_handler_matches():
@@ -107,20 +117,26 @@ def test_unmatched_known_raise_exits_when_no_outer_handler_matches():
     assert reachable_handlers(cfg) == []
 
 
-@pytest.mark.parametrize("cleanup", ["", "\n                finally:\n                    pass"])
+@pytest.mark.parametrize(
+    "cleanup", ["", "\n                finally:\n                    pass"]
+)
 def test_unmatched_inner_raise_propagates_to_outer_compatible_handler(cleanup):
-    cfg = build("""
+    cfg = build(
+        """
         def subject():
             try:
                 try:
                     raise ValueError()
                 except TypeError:
-                    pass""" + cleanup + """
+                    pass"""
+        + cleanup
+        + """
             except ValueError:
                 pass
             except Exception:
                 pass
-    """)
+    """
+    )
     block = raises(cfg)[0]
     [(kind, target)] = outgoing(cfg, block)
     if cleanup:
@@ -164,7 +180,8 @@ def test_handler_and_else_exceptions_skip_sibling_handlers(clause):
     assert kind == "except_dispatch"
     assert handler.label == "except ValueError"
     assert handler.lineno > max(
-        block.lineno for block in cfg.nodes.values()
+        block.lineno
+        for block in cfg.nodes.values()
         if block.label == "except ValueError" and block.is_unreachable
     )
 
@@ -231,7 +248,9 @@ def test_unknown_raises_preserve_all_candidates_and_the_unhandled_path(source):
         ("raise", "EXIT"),
     ]
     assert cfg.cyclomatic_status == "PARTIAL"
-    assert any("could not be resolved statically" in reason for reason in cfg.limitations)
+    assert any(
+        "could not be resolved statically" in reason for reason in cfg.limitations
+    )
 
 
 def test_unresolved_earlier_handler_prevents_claiming_a_definite_match():
@@ -247,7 +266,10 @@ def test_unresolved_earlier_handler_prevents_claiming_a_definite_match():
                 pass
     """)
     edges = [edge for edge in cfg.edges if edge.source == raises(cfg)[0].block_id]
-    assert [cfg.nodes[edge.target].label for edge in edges] == ["except dynamic", "except ValueError"]
+    assert [cfg.nodes[edge.target].label for edge in edges] == [
+        "except dynamic",
+        "except ValueError",
+    ]
     assert all("candidate" in edge.label for edge in edges)
     assert cfg.cyclomatic_status == "PARTIAL"
 
@@ -286,11 +308,19 @@ def test_finally_return_overrides_pending_exception():
 
 
 def group_residual_blocks(cfg):
-    return [block for block in cfg.nodes.values() if block.block_type == "except_group_residual"]
+    return [
+        block
+        for block in cfg.nodes.values()
+        if block.block_type == "except_group_residual"
+    ]
 
 
 def continuation_blocks(cfg):
-    return [block for block in cfg.nodes.values() if block.block_type == "except_group_continuation"]
+    return [
+        block
+        for block in cfg.nodes.values()
+        if block.block_type == "except_group_continuation"
+    ]
 
 
 def assert_partial_invariants(cfg):
@@ -301,7 +331,8 @@ def assert_partial_invariants(cfg):
     assert cfg.cyclomatic_discrepancy == cfg.decision_cyclomatic - cfg.graph_cyclomatic
     assert cfg.graph_cyclomatic == max(1, cfg.reachable_edges - cfg.reachable_nodes + 2)
     actual_unreachable = sum(
-        1 for block in cfg.nodes.values()
+        1
+        for block in cfg.nodes.values()
         if block.is_unreachable and block.block_type not in ("entry", "exit")
     )
     assert cfg.unreachable_basic_blocks == actual_unreachable
@@ -323,7 +354,9 @@ def test_single_except_star_matches_only_compatible_handler_and_continues():
     assert not group_residual_blocks(cfg)
     [continuation] = continuation_blocks(cfg)
     assert not continuation.is_unreachable
-    handler = next(block for block in cfg.nodes.values() if block.label == "except* ValueError")
+    handler = next(
+        block for block in cfg.nodes.values() if block.label == "except* ValueError"
+    )
     assert ("fallthrough", continuation) in outgoing(cfg, handler)
     join = next(block for block in cfg.nodes.values() if block.label == "Try Join")
     assert ("fallthrough", join) in outgoing(cfg, continuation)
@@ -372,7 +405,8 @@ def test_mixed_matched_and_unmatched_group_members_propagate_residual():
     assert not residual.is_unreachable
     assert targets(cfg, residual) == [("raise", "EXIT")]
     unreachable_handlers = [
-        block for block in cfg.nodes.values()
+        block
+        for block in cfg.nodes.values()
         if block.block_type == "except_handler" and block.is_unreachable
     ]
     assert [block.label for block in unreachable_handlers] == ["except* KeyError"]
@@ -398,7 +432,9 @@ def test_nested_exception_groups_and_outer_except_star():
     ]
     assert sorted(reachable_handlers(cfg)) == ["except* KeyError", "except* ValueError"]
     inner_residual = next(
-        block for block in group_residual_blocks(cfg) if block.label == "except* residual"
+        block
+        for block in group_residual_blocks(cfg)
+        if block.label == "except* residual"
     )
     assert targets(cfg, inner_residual) == [("except_group_match", "except* KeyError")]
     assert cfg.unreachable_basic_blocks == 0
@@ -436,7 +472,9 @@ def test_invalid_except_star_group_wrapper_handler_is_not_matched():
         ("except_group_residual", "except* residual (candidate)")
     ]
     invalid = next(
-        block for block in cfg.nodes.values() if block.label == "except* BaseExceptionGroup"
+        block
+        for block in cfg.nodes.values()
+        if block.label == "except* BaseExceptionGroup"
     )
     assert invalid.is_unreachable
     assert any("invalid handler types" in reason for reason in cfg.limitations)
@@ -455,7 +493,9 @@ def test_valid_except_star_before_invalid_group_wrapper_stays_reachable():
     """)
     assert reachable_handlers(cfg) == ["except* ValueError"]
     invalid = next(
-        block for block in cfg.nodes.values() if block.label == "except* BaseExceptionGroup"
+        block
+        for block in cfg.nodes.values()
+        if block.label == "except* BaseExceptionGroup"
     )
     assert invalid.is_unreachable
     assert any("invalid handler types" in reason for reason in cfg.limitations)
@@ -497,7 +537,9 @@ def test_unknown_raised_type_keeps_all_group_candidates_and_residual_path():
     assert reachable_handlers(cfg) == ["except* ValueError", "except* TypeError"]
     [residual] = group_residual_blocks(cfg)
     assert targets(cfg, residual) == [("raise", "EXIT")]
-    assert any("could not be resolved statically" in reason for reason in cfg.limitations)
+    assert any(
+        "could not be resolved statically" in reason for reason in cfg.limitations
+    )
     assert_partial_invariants(cfg)
 
 
@@ -533,7 +575,10 @@ def test_unknown_except_star_handler_type_stays_conservative():
         ("except_group_residual", "except* residual (candidate)"),
     ]
     assert reachable_handlers(cfg) == ["except* dynamic"]
-    assert any("handler matching could not be resolved statically" in reason for reason in cfg.limitations)
+    assert any(
+        "handler matching could not be resolved statically" in reason
+        for reason in cfg.limitations
+    )
     assert_partial_invariants(cfg)
 
 
@@ -596,9 +641,16 @@ def test_except_star_handler_raise_and_residual_reach_outer_handler():
     assert sorted(reachable_handlers(cfg)) == ["except Exception", "except* ValueError"]
     [outcome] = group_residual_blocks(cfg)
     assert not outcome.is_unreachable
-    assert ("except_dispatch", cfg.nodes[next(
-        block.block_id for block in cfg.nodes.values() if block.label == "except Exception"
-    )]) in outgoing(cfg, outcome)
+    assert (
+        "except_dispatch",
+        cfg.nodes[
+            next(
+                block.block_id
+                for block in cfg.nodes.values()
+                if block.label == "except Exception"
+            )
+        ],
+    ) in outgoing(cfg, outcome)
     assert any("combine in an ExceptionGroup" in reason for reason in cfg.limitations)
     assert_partial_invariants(cfg)
 
@@ -623,6 +675,7 @@ def test_implicit_exceptions_in_except_star_try_keep_candidate_subgroups():
     )
     assert_partial_invariants(cfg)
 
+
 def test_suppress_inside_except_star_handler_cancels_deferred_handler_outcome():
     cfg = build("""
         from contextlib import suppress
@@ -636,11 +689,13 @@ def test_suppress_inside_except_star_handler_cancels_deferred_handler_outcome():
             except* TypeError:
                 pass
     """)
-    assert sorted(reachable_handlers(cfg)) == ["except* TypeError", "except* ValueError"]
+    assert sorted(reachable_handlers(cfg)) == [
+        "except* TypeError",
+        "except* ValueError",
+    ]
     assert not group_residual_blocks(cfg)
     assert not any(
-        edge.edge_type == "raise" and edge.target == cfg.exit_id
-        for edge in cfg.edges
+        edge.edge_type == "raise" and edge.target == cfg.exit_id for edge in cfg.edges
     )
     [continuation] = continuation_blocks(cfg)
     assert not continuation.is_unreachable
@@ -664,11 +719,168 @@ def test_outer_suppress_cancels_deferred_except_star_outcome():
     assert outcome.label == "except* handler outcome"
     assert not outcome.is_unreachable
     assert not any(
-        edge.edge_type == "raise" and edge.target == cfg.exit_id
-        for edge in cfg.edges
+        edge.edge_type == "raise" and edge.target == cfg.exit_id for edge in cfg.edges
     )
     assert any(
         block.terminator_type == "return" and not block.is_unreachable
         for block in cfg.nodes.values()
     )
     assert_partial_invariants(cfg)
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_local_and_inline_ordered_nested_group_dispatch(local):
+    setup = (
+        """
+        members = (ValueError(), KeyError())
+        inner = ExceptionGroup("inner", (*members, TypeError()))
+        group: BaseExceptionGroup = BaseExceptionGroup("g", [inner] + [KeyboardInterrupt()])
+    """
+        if local
+        else ""
+    )
+    raised = (
+        "group"
+        if local
+        else (
+            'BaseExceptionGroup("g", [ExceptionGroup("inner", '
+            "[ValueError(), KeyError(), TypeError()]), KeyboardInterrupt()])"
+        )
+    )
+    cfg = build(f"""
+        def subject():
+            {indent(dedent(setup), " " * 12).strip()}
+            try:
+                try:
+                    raise {raised}
+                except* LookupError:
+                    pass
+                except* KeyError:
+                    pass
+                except* Exception:
+                    pass
+            except* KeyboardInterrupt:
+                pass
+    """)
+    assert targets(cfg, raises(cfg)[0]) == [
+        ("except_group_match", "except* LookupError"),
+        ("except_group_match", "except* Exception"),
+        ("except_group_residual", "except* residual"),
+    ]
+    [residual] = group_residual_blocks(cfg)
+    assert targets(cfg, residual) == [
+        ("except_group_match", "except* KeyboardInterrupt")
+    ]
+    assert "except* KeyError" not in reachable_handlers(cfg)
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        'group = ExceptionGroup("g", [ValueError()]); group = other',
+        'group = ExceptionGroup("g", [ValueError()]); group.attr = 1',
+        'group = ExceptionGroup("g", [ValueError()]); alias = group',
+        'group = ExceptionGroup("g", [ValueError()]); mutate(group)',
+        'items = [ValueError()]; items.append(other); group = ExceptionGroup("g", items)',
+        'items = (ValueError(),); leak(items); group = ExceptionGroup("g", items)',
+        'if other: group = ExceptionGroup("g", [ValueError()])',
+        'group = ExceptionGroup("g", [ValueError(), other()])',
+        'group = ExceptionGroup("g", [ValueError(), *other])',
+        'group = ExceptionGroup("g", other)',
+        'group = ExceptionGroup("g", [ValueError()] * 2)',
+        "group = external()",
+        'group = ExceptionGroup("g", [ValueError()]).split(TypeError)',
+    ],
+)
+def test_ambiguous_local_group_keeps_candidates(setup):
+    cfg = build(f"""
+        def subject(other):
+            {setup}
+            try:
+                raise group
+            except* ValueError:
+                pass
+            except* TypeError:
+                pass
+    """)
+    assert targets(cfg, raises(cfg)[0]) == [
+        ("except_group_match", "except* ValueError"),
+        ("except_group_match", "except* TypeError"),
+        ("except_group_residual", "except* residual (candidate)"),
+    ]
+    assert_partial_invariants(cfg)
+
+
+def test_local_group_handler_raise_and_residual_run_cleanup():
+    cfg = build("""
+        def subject():
+            group = ExceptionGroup("g", [ValueError(), KeyError()])
+            try:
+                raise group
+            except* ValueError:
+                raise RuntimeError()
+            except* RuntimeError:
+                pass
+            finally:
+                cleanup()
+    """)
+    assert reachable_handlers(cfg) == ["except* ValueError"]
+    [outcome] = group_residual_blocks(cfg)
+    assert not outcome.is_unreachable
+    [(kind, cleanup)] = outgoing(cfg, outcome)
+    assert kind == "finally_cleanup"
+    assert targets(cfg, cleanup) == [("raise", "EXIT")]
+    assert any("combine in an ExceptionGroup" in reason for reason in cfg.limitations)
+    assert_partial_invariants(cfg)
+
+
+def test_local_group_preserves_order_and_partial_evidence_without_running_constructors():
+    tree = ast.parse(
+        dedent("""
+        class Custom(Exception):
+            def __init__(self):
+                raise AssertionError("must never execute")
+
+        def subject():
+            inner = BaseExceptionGroup("inner", (TypeError(), LookupError()))
+            group = ExceptionGroup("g", [ValueError(), inner, Custom(), KeyError()])
+            raise group
+    """)
+    )
+    index = ExceptionTypes(tree)
+    function = tree.body[-1]
+    assert isinstance(function, ast.FunctionDef)
+    stmt = function.body[-1]
+    assert isinstance(stmt, ast.Raise)
+    root = index.resolve_composition(stmt.exc, index.scopes[function], stmt.lineno)
+    assert root and root.unknown_children and root.children
+    assert [item.ancestors[0] for item in root.children] == [
+        ValueError,
+        ExceptionGroup,
+        KeyError,
+    ]
+    assert root.children[1].children
+    assert [item.ancestors[0] for item in root.children[1].children] == [
+        TypeError,
+        LookupError,
+    ]
+
+
+@pytest.mark.parametrize("raised", ['ExceptionGroup("g", [ValueError()])', "group"])
+def test_fully_handled_literal_and_local_group_have_no_residual(raised):
+    cfg = build(f"""
+        def subject():
+            group = ExceptionGroup("g", [ValueError()])
+            try:
+                raise {raised}
+            except* TypeError:
+                pass
+            except* ValueError:
+                pass
+    """)
+    [source] = raises(cfg)
+    assert targets(cfg, source) == [("except_group_match", "except* ValueError")]
+    assert reachable_handlers(cfg) == ["except* ValueError"]
+    assert not group_residual_blocks(cfg)
+    [continuation] = continuation_blocks(cfg)
+    assert not continuation.is_unreachable

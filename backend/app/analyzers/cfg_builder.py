@@ -590,20 +590,24 @@ class CFGBuilder:
         ):
             return None
 
-        # Short-circuit expressions containing yields need conditional
-        # suspension paths, which embedded-branch lowering cannot model.
-        def has_yielding_boolop(node):
-            if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp,
-                                 ast.DictComp, ast.GeneratorExp)):
-                return False
-            if isinstance(node, ast.BoolOp) and _contains_yield(node):
-                return True
-            return any(
-                has_yielding_boolop(child)
-                for child in ast.iter_child_nodes(node)
-            )
-
-        if has_yielding_boolop(stmt):
+        # An assert message, a later chained-comparison operand or a conditional
+        # branch may be skipped.
+        # Hoisting a yielding Boolean expression out of one would claim that it
+        # always runs, so leave those for _model_yields to mark partial.
+        skippable = [stmt.msg] if isinstance(stmt, ast.Assert) and stmt.msg else []
+        skippable += [
+            operand for node in ast.walk(stmt)
+            if isinstance(node, ast.Compare) for operand in node.comparators[1:]
+        ]
+        # Conditional-expression branches stay conservatively partial.
+        skippable += [
+            branch for node in ast.walk(stmt)
+            if isinstance(node, ast.IfExp) for branch in (node.body, node.orelse)
+        ]
+        if any(
+            isinstance(node, ast.BoolOp) and _contains_yield(node)
+            for root in skippable for node in ast.walk(root)
+        ):
             return None
 
         pre_stmts: List[ast.stmt] = []
@@ -755,6 +759,8 @@ class CFGBuilder:
                     assign_init.is_synthetic = True
                     ast.copy_location(assign_init, first)
                     ast.fix_missing_locations(assign_init)
+                    # The first operand always runs, so any suspension in it does too.
+                    curr = self._model_yields(assign_init, curr)
                     self._inspect_statement_expressions(assign_init)
                     curr.add_statement(assign_init)
 

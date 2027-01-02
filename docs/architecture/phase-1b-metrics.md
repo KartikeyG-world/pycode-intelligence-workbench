@@ -1,7 +1,7 @@
 # Phase 1B Metrics: Contracts and Integration Status
 
 **Specification family:** Stage 0.7 metric contract and Stage 1.0.2 architecture contract.  
-**Canonical repository baseline:** `main`, `e298ebba14b69a5c494e4b07308d3bd40aae1cd5` (post-Phase 1C PR #27 integration).
+**Historical implementation snapshot:** `main`, `e298ebba14b69a5c494e4b07308d3bd40aae1cd5` (post-Phase 1C PR #27 integration).
 **Phase 1B.2 merged integration baseline:** `main`, `c26fdd36837bc0782c9e840b370f478e306857a2` (Unit 6, `64adf3d256f04ff43796b933875887b2f34d3179` via PR #26).
 
 ## 1. Phase 1B.2 completion and integration status

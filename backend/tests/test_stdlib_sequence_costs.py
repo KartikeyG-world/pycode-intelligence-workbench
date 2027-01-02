@@ -191,3 +191,45 @@ def test_user_defined_same_name_uses_its_body():
     """)
     assert row["time_complexity"] == "O(1)"
     assert not any("Standard-library" in p for p in row["patterns"])
+
+@pytest.mark.parametrize("operation", ["bisect", "bisect_left", "bisect_right", "insort", "insort_left", "insort_right"])
+@pytest.mark.parametrize("value", ["item", "0"])
+def test_constant_bisect_key(operation, value):
+    row = analyze(f'''
+        from bisect import {operation}
+        def key(item):
+            return {value}
+        def run(items: list[int]):
+            return {operation}(items, 1, key=key)
+    ''')
+    expected = "O(n)" if operation.startswith("insort") else "O(log n)"
+    assert row["time_complexity"] == expected
+    assert row["unresolved_costs"] == []
+    assert any("constant-cost key" in p for p in row["patterns"])
+
+
+@pytest.mark.parametrize("source", [
+    '''
+    from bisect import bisect_left
+    def key(item):
+        return str(item)
+    def run(items: list[int]):
+        return bisect_left(items, 1, key=key)
+    ''',
+    '''
+    from bisect import bisect_left
+    def key(item):
+        return item
+    def run(items: list[int], key):
+        return bisect_left(items, 1, key=key)
+    ''',
+    '''
+    from bisect import bisect_left
+    def run(items: list[int]):
+        return bisect_left(items, 1, key=lambda item: item)
+    ''',
+])
+def test_unproven_bisect_keys_remain_unresolved(source):
+    row = analyze(source)
+    assert row["unresolved_costs"]
+

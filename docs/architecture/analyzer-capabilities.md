@@ -725,7 +725,7 @@ In addition to algorithmic asymptotic analysis, the workbench integrates a compr
 |---|---|---|
 | **CFG Builder** | `backend/app/analyzers/cfg_builder.py` | Basic block graph construction, branch edges, short-circuit boolean sub-blocks, cyclomatic complexity calculations ($M = E - N + 2P$). |
 | **Structural Analyzer** | `backend/app/analyzers/structural_analyzer.py` | AST node distribution, statements, expressions, parameter counts, and control nesting depth. |
-| **Halstead Analyzer** | `backend/app/analyzers/halstead_analyzer.py` | AST-normalized token inventories ($\eta_1, \eta_2, N_1, N_2$), volume, difficulty, theoretical effort, and bug estimates. |
+| **Halstead Analyzer** | `backend/app/analyzers/halstead_analyzer.py` | AST-normalized token inventories ($\eta_1, \eta_2, N_1, N_2$), volume, difficulty, theoretical effort, and bug estimates. | Includes PEP 695/696 `type_params` (`TypeVar`, `ParamSpec`, `TypeVarTuple`, bounds, and defaults) on generic functions and classes in the enclosing declaration scope.
 | **Correlation Engine** | `backend/app/analyzers/correlation_engine.py` | Pearson and Spearman rank correlation across 5 metric dimensions. |
 | **Project Summary** | `backend/app/analyzers/project_summary.py` | Project-wide aggregation, procedural averages, and diagnostic segregation. |
 

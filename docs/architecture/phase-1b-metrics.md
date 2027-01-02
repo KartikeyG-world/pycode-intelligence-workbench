@@ -70,6 +70,8 @@ The authoritative implementation is `structural_analyzer.py`; schema fields and 
 
 ## 5. Halstead metrics
 
+Generic `def`, `async def`, and `class` declarations on Python 3.12+ own their PEP 695 `type_params` (`TypeVar`, `ParamSpec`, `TypeVarTuple`, plus bounds and Python 3.13+ PEP 696 defaults) in the enclosing scope's Halstead inventory (`op:type_var`, `op:type_var_bound`, `op:param_spec`, `op:type_var_tuple`, `op:type_param_default`), counted once without re-traversing child bodies. Unrecognized future type-parameter AST variants are recorded as unclassified syntax.
+
 The analyzer produces normalized operator/operand inventories and computes the standard derived quantities where their dependencies are available:
 
 - Vocabulary: `eta = eta1 + eta2`.

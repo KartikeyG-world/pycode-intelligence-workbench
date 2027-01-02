@@ -578,16 +578,16 @@ class TestGenericClassHalsteadOwnership:
         return analyzer.analyze_all(scopes)
 
     def test_container_module_scope(self, results):
-        """Module owns op:class (1) and id:Container (1)."""
+        """Module owns op:class (1), op:type_var (1), id:Container (1), and id:T (1)."""
         m = results["<module>"]
-        assert m.operator_inventory == {"op:class": 1}
-        assert m.operand_inventory == {"id:Container": 1}
-        assert m.distinct_operators == 1
-        assert m.total_operators == 1
-        assert m.distinct_operands == 1
-        assert m.total_operands == 1
-        assert pytest.approx(m.volume, rel=1e-3) == 2.00
-        assert pytest.approx(m.difficulty, rel=1e-3) == 0.50
+        assert m.operator_inventory == {"op:class": 1, "op:type_var": 1}
+        assert m.operand_inventory == {"id:Container": 1, "id:T": 1}
+        assert m.distinct_operators == 2
+        assert m.total_operators == 2
+        assert m.distinct_operands == 2
+        assert m.total_operands == 2
+        assert pytest.approx(m.volume, rel=1e-3) == 8.00
+        assert pytest.approx(m.difficulty, rel=1e-3) == 1.00
 
     def test_container_class_body_scope(self, results):
         """Class body owns method declaration op:def (1) and id:get (1)."""
@@ -1064,3 +1064,150 @@ def c(): pass"""
         for s in scopes:
             assert s.scope_id in res
             assert isinstance(res[s.scope_id], ScopeHalsteadMetrics)
+
+
+# ==============================================================================
+# Group 7: PEP 695 Type Parameters on Generic Functions & Classes (Issue #376)
+# ==============================================================================
+
+_requires_pep696 = pytest.mark.skipif(
+    sys.version_info < (3, 13), reason="PEP 696 type-parameter defaults require Python 3.13+"
+)
+
+
+@_requires_pep695
+class TestPep695TypeParametersHalstead:
+    """Verifies PEP 695/696 type_params counting on FunctionDef, AsyncFunctionDef, and ClassDef."""
+
+    def test_generic_function_with_typevar_paramspec_and_typevartuple(self):
+        code = """def transform[T: Bound, **P, *Ts](value: T) -> T:
+    return value"""
+        tree = ast.parse(code)
+        scopes = discover_scopes(tree)
+        results = HalsteadAnalyzer().analyze_all(scopes)
+
+        mod = results["<module>"]
+        assert mod.syntax_coverage_status == "FULL"
+        assert mod.operator_inventory == {
+            "op:def": 1,
+            "op:type_var": 1,
+            "op:type_var_bound": 1,
+            "op:param_spec": 1,
+            "op:type_var_tuple": 1,
+        }
+        assert mod.operand_inventory == {
+            "id:transform": 1,
+            "id:T": 1,
+            "id:Bound": 1,
+            "id:P": 1,
+            "id:Ts": 1,
+        }
+
+        # Child function scope does not double-count type parameters or bounds
+        fn = results["transform@1"]
+        assert fn.operator_inventory == {"op:return": 1}
+        assert fn.operand_inventory == {"id:value": 2}
+
+    def test_generic_async_function_and_class_type_params(self):
+        code = """class Store[T: (int, str), *Ts]:
+    async def fetch[U: T](self, key: U) -> U:
+        return key"""
+        tree = ast.parse(code)
+        scopes = discover_scopes(tree)
+        results = HalsteadAnalyzer().analyze_all(scopes)
+
+        mod = results["<module>"]
+        assert mod.syntax_coverage_status == "FULL"
+        assert mod.operator_inventory == {
+            "op:class": 1,
+            "op:type_var": 1,
+            "op:type_var_bound": 1,
+            "op:tuple_display": 1,
+            "op:type_var_tuple": 1,
+        }
+        assert mod.operand_inventory == {
+            "id:Store": 1,
+            "id:T": 1,
+            "id:int": 1,
+            "id:str": 1,
+            "id:Ts": 1,
+        }
+
+        cls_body = results["class_body:Store@1"]
+        assert cls_body.syntax_coverage_status == "FULL"
+        assert cls_body.operator_inventory == {
+            "op:async_def": 1,
+            "op:type_var": 1,
+            "op:type_var_bound": 1,
+        }
+        assert cls_body.operand_inventory == {
+            "id:fetch": 1,
+            "id:U": 1,
+            "id:T": 1,
+        }
+
+        method = results["Store.fetch@2"]
+        assert method.operator_inventory == {"op:return": 1}
+        assert method.operand_inventory == {"id:self": 1, "id:key": 2}
+
+    def test_non_generic_and_generic_differ_only_by_type_param_syntax(self):
+        plain_code = """def identity(value):
+    return value"""
+        generic_code = """def identity[T: int](value: T) -> T:
+    return value"""
+        analyzer = HalsteadAnalyzer()
+        plain = analyzer.analyze_all(discover_scopes(ast.parse(plain_code)))
+        generic = analyzer.analyze_all(discover_scopes(ast.parse(generic_code)))
+
+        assert plain["identity@1"].operator_inventory == generic["identity@1"].operator_inventory
+        assert plain["identity@1"].operand_inventory == generic["identity@1"].operand_inventory
+        assert plain["<module>"].operator_inventory == {"op:def": 1}
+        assert generic["<module>"].operator_inventory == {
+            "op:def": 1,
+            "op:type_var": 1,
+            "op:type_var_bound": 1,
+        }
+        assert generic["<module>"].operand_inventory == {
+            "id:identity": 1,
+            "id:T": 1,
+            "id:int": 1,
+        }
+
+    @_requires_pep696
+    def test_pep696_type_param_defaults_counted(self):
+        code = """class Box[T: int = int, **P = [str], *Ts = tuple[int]]:
+    pass"""
+        tree = ast.parse(code)
+        scopes = discover_scopes(tree)
+        results = HalsteadAnalyzer().analyze_all(scopes)
+        mod = results["<module>"]
+        assert mod.syntax_coverage_status == "FULL"
+        assert mod.operator_inventory["op:type_param_default"] == 3
+        assert mod.operator_inventory["op:type_var"] == 1
+        assert mod.operator_inventory["op:param_spec"] == 1
+        assert mod.operator_inventory["op:type_var_tuple"] == 1
+
+    def test_unrecognized_type_param_variant_is_reported_unclassified(self):
+        class FutureTypeParam(ast.AST):
+            _fields = ()
+
+        code = "def f():\n    return 1"
+        tree = ast.parse(code)
+        func_node = tree.body[0]
+        func_node.type_params = [FutureTypeParam()]
+        scopes = discover_scopes(tree)
+        mod = HalsteadAnalyzer().analyze(scopes[0])
+
+        assert mod.syntax_coverage_status == "PARTIAL"
+        assert len(mod.unclassified_syntax_nodes) == 1
+        assert mod.unclassified_syntax_nodes[0].node_class == "FutureTypeParam"
+
+    def test_target_python_version_gate_for_pep695(self):
+        code = "def identity[T](value: T) -> T:\n    return value"
+        with pytest.raises(SyntaxError):
+            ast.parse(code, feature_version=(3, 11))
+        tree = ast.parse(code, feature_version=(3, 12))
+        mod = HalsteadAnalyzer().analyze(discover_scopes(tree)[0])
+        assert mod.syntax_coverage_status == "FULL"
+        assert mod.operator_inventory == {"op:def": 1, "op:type_var": 1}
+        assert mod.operand_inventory == {"id:identity": 1, "id:T": 1}

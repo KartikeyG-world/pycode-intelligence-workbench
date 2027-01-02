@@ -388,6 +388,38 @@ class _HalsteadCollector:
             else:
                 self.visit_expr(node.format_spec)
 
+    def visit_type_param(self, param: ast.AST) -> None:
+        """Visits a PEP 695/696 type-parameter node on a generic function or class."""
+        if hasattr(ast, "TypeVar") and isinstance(param, ast.TypeVar):
+            self.add_operator("op:type_var")
+            self.add_operand(f"id:{param.name}")
+            bound = getattr(param, "bound", None)
+            if bound is not None:
+                self.add_operator("op:type_var_bound")
+                self.visit_expr(bound)
+            default_value = getattr(param, "default_value", None)
+            if default_value is not None:
+                self.add_operator("op:type_param_default")
+                self.visit_expr(default_value)
+        elif hasattr(ast, "ParamSpec") and isinstance(param, ast.ParamSpec):
+            self.add_operator("op:param_spec")
+            self.add_operand(f"id:{param.name}")
+            default_value = getattr(param, "default_value", None)
+            if default_value is not None:
+                self.add_operator("op:type_param_default")
+                self.visit_expr(default_value)
+        elif hasattr(ast, "TypeVarTuple") and isinstance(param, ast.TypeVarTuple):
+            self.add_operator("op:type_var_tuple")
+            self.add_operand(f"id:{param.name}")
+            default_value = getattr(param, "default_value", None)
+            if default_value is not None:
+                self.add_operator("op:type_param_default")
+                self.visit_expr(default_value)
+        else:
+            self.add_unclassified(
+                param, f"Unrecognized type parameter AST node: {type(param).__name__}"
+            )
+
     def visit_stmt(self, stmt: ast.stmt, scope_type: str) -> None:
         """Visits a statement AST node owned by the scope."""
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -407,6 +439,8 @@ class _HalsteadCollector:
                     if def_val is not None:
                         self.add_operator("op:default_arg")
                         self.visit_expr(def_val)
+            for tp in getattr(stmt, "type_params", ()):
+                self.visit_type_param(tp)
             # Parameters, annotations, and body pruned (owned by child scope)
         elif isinstance(stmt, ast.ClassDef):
             # Child class declaration statement owned by enclosing scope
@@ -421,7 +455,9 @@ class _HalsteadCollector:
                 if kw.arg is not None:
                     self.add_operand(f"kw:{kw.arg}")
                 self.visit_expr(kw.value)
-            # type_params and body pruned (owned by child class_body scope)
+            for tp in getattr(stmt, "type_params", ()):
+                self.visit_type_param(tp)
+            # Body pruned (owned by child class_body scope)
         elif hasattr(ast, "TypeAlias") and isinstance(stmt, ast.TypeAlias):
             self.add_operator("op:type_alias")
             if isinstance(stmt.name, ast.Name):

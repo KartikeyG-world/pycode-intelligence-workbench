@@ -19,7 +19,7 @@ import operator
 from dataclasses import dataclass
 from typing import List, Optional, Set, Tuple
 
-IMPLICIT_EXCEPTION_TABLE_VERSION = "1.2"
+IMPLICIT_EXCEPTION_TABLE_VERSION = "1.4"
 
 # kind -> conservative built-in exception class names, or None when unknown.
 IMPLICIT_EXCEPTION_TABLE = {
@@ -34,8 +34,12 @@ IMPLICIT_EXCEPTION_TABLE = {
     "builtin_call": None,
     "call": None,
     "iteration": ("TypeError",),
+    "async_iterator_acquisition": None,
+    "async_iteration": None,
     "unpacking": ("TypeError", "ValueError"),
     "context_entry": None,
+    "async_context_entry": None,
+    "async_context_exit": None,
     "delete_target": None,
     "await": None,
 }
@@ -231,9 +235,14 @@ class ImplicitExceptionAnalyzer:
         elif isinstance(stmt, (ast.If, ast.While)):
             self.visit(stmt.test)
         elif isinstance(stmt, (ast.For, ast.AsyncFor)):
-            self.visit(stmt.iter, consume_genexp=isinstance(stmt.iter, ast.GeneratorExp))
+            self.visit(
+                stmt.iter,
+                consume_genexp=isinstance(stmt.iter, ast.GeneratorExp),
+                async_consumer=isinstance(stmt, ast.AsyncFor),
+            )
             if isinstance(stmt, ast.AsyncFor):
-                self.uncovered.append("async iteration protocol")
+                self._add("async_iterator_acquisition", "async iterator acquisition")
+                self._add("async_iteration", "async iterator advancement")
             else:
                 self._iteration(stmt.iter)
             self._target(stmt.target, False)
@@ -244,11 +253,11 @@ class ImplicitExceptionAnalyzer:
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
             for item in stmt.items:
                 self.visit(item.context_expr)
-                self._add("context_entry", "context manager entry")
+                kind = "async_context_entry" if isinstance(stmt, ast.AsyncWith) else "context_entry"
+                description = "async context manager entry" if isinstance(stmt, ast.AsyncWith) else "context manager entry"
+                self._add(kind, description)
                 if item.optional_vars is not None:
                     self._target(item.optional_vars, False)
-            if isinstance(stmt, ast.AsyncWith):
-                self.uncovered.append("async context manager protocol")
         elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
             self.visit(stmt.subject)
             self.uncovered.append("match pattern evaluation")
@@ -437,25 +446,31 @@ class ImplicitExceptionAnalyzer:
             return
         self._add("builtin_call", "built-in call")
 
-    def visit(self, node: ast.AST, consume_genexp: bool = False):
+    def visit(self, node: ast.AST, consume_genexp: bool = False, async_consumer: bool = False):
         if node is None or isinstance(node, ast.Lambda):
             return
         if getattr(node, "is_synthetic", False) and isinstance(node, ast.Name):
             return
 
         if isinstance(node, ast.GeneratorExp):
-            self._visit_generator_exp(node, consumed=consume_genexp)
+            self._visit_generator_exp(node, consumed=consume_genexp, async_consumer=async_consumer)
             return
 
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
             for gen in node.generators:
-                self.visit(gen.iter, consume_genexp=isinstance(gen.iter, ast.GeneratorExp))
-                self._iteration(gen.iter)
+                self.visit(
+                    gen.iter,
+                    consume_genexp=isinstance(gen.iter, ast.GeneratorExp),
+                    async_consumer=gen.is_async,
+                )
+                if gen.is_async:
+                    self._add("async_iterator_acquisition", "async comprehension iterator acquisition")
+                    self._add("async_iteration", "async comprehension iterator advancement")
+                else:
+                    self._iteration(gen.iter)
                 self._target(gen.target, False)
                 for cond in gen.ifs:
                     self.visit(cond)
-                if gen.is_async:
-                    self.uncovered.append("async comprehension")
             if isinstance(node, ast.DictComp):
                 self.visit(node.key)
                 self.visit(node.value)
@@ -564,21 +579,48 @@ class ImplicitExceptionAnalyzer:
     def _consumes_generator_arguments(self, node: ast.Call) -> bool:
         return self._builtin_name(node.func) in _GENEXP_CONSUMERS and not node.keywords
 
+    def _is_async_generator_exp(self, node: ast.GeneratorExp) -> bool:
+        expressions = (
+            node.elt,
+            *(condition for gen in node.generators for condition in gen.ifs),
+            *(gen.iter for gen in node.generators[1:]),
+        )
+        return any(gen.is_async for gen in node.generators) or any(
+            self._contains_await(expression) for expression in expressions
+        )
+
+    def _contains_await(self, node: ast.AST) -> bool:
+        if isinstance(node, (ast.Lambda, ast.GeneratorExp)):
+            return False
+        if isinstance(node, ast.Await):
+            return True
+        return any(self._contains_await(child) for child in ast.iter_child_nodes(node))
+
     def _visit_generator_exp(
         self,
         node: ast.GeneratorExp,
         consumed: bool,
         report_deferred: bool = True,
+        async_consumer: bool = False,
     ):
         """Model generator-expression creation and, when consumed, its deferred body."""
         if not node.generators:
             return
+        is_async_generator = self._is_async_generator_exp(node)
+        consumed = consumed and is_async_generator == async_consumer
         outer = node.generators[0]
         # Creating a generator expression evaluates only the outermost iterable.
-        self.visit(outer.iter, consume_genexp=consumed and isinstance(outer.iter, ast.GeneratorExp))
-        self._iteration(outer.iter)
+        self.visit(
+            outer.iter,
+            consume_genexp=consumed and isinstance(outer.iter, ast.GeneratorExp),
+            async_consumer=outer.is_async,
+        )
         if outer.is_async:
-            self.uncovered.append("async generator expression")
+            self._add("async_iterator_acquisition", "async generator expression iterator acquisition")
+            if consumed:
+                self._add("async_iteration", "async generator expression iterator advancement")
+        elif not outer.is_async:
+            self._iteration(outer.iter)
         if not consumed:
             if report_deferred:
                 # The body may still run later; keep an unknown candidate so
@@ -590,11 +632,17 @@ class ImplicitExceptionAnalyzer:
         for cond in outer.ifs:
             self.visit(cond)
         for gen in node.generators[1:]:
-            self.visit(gen.iter, consume_genexp=isinstance(gen.iter, ast.GeneratorExp))
-            self._iteration(gen.iter)
+            self.visit(
+                gen.iter,
+                consume_genexp=isinstance(gen.iter, ast.GeneratorExp),
+                async_consumer=gen.is_async,
+            )
+            if gen.is_async:
+                self._add("async_iterator_acquisition", "async generator expression iterator acquisition")
+                self._add("async_iteration", "async generator expression iterator advancement")
+            else:
+                self._iteration(gen.iter)
             self._target(gen.target, False)
             for cond in gen.ifs:
                 self.visit(cond)
-            if gen.is_async:
-                self.uncovered.append("async generator expression")
         self.visit(node.elt)

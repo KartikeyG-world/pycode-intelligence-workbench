@@ -201,11 +201,43 @@ class DelegationResolver:
             return (item is None or _scalar_literal(item)
                     or (isinstance(item, ast.Name) and item.id == variable))
 
+        def loop_bound(loop: ast.For | ast.AsyncFor) -> Optional[AsyncBound]:
+            return self._async_loop_bound(target, fn, value, loop, yields_once, allow_forward)
+
         if body and all(yields_once(stmt) for stmt in body):
             return AsyncBound(len(body), f"{target}: unconditional literal yields")
-        if len(body) != 1 or not isinstance(body[0], (ast.For, ast.AsyncFor)):
+        if len(body) == 1 and isinstance(body[0], (ast.For, ast.AsyncFor)):
+            return loop_bound(body[0])
+        # Issue #318: a straight-line sequence of segments, each an unconditional
+        # literal yield or one simple synchronous loop. Segment counts add up, and
+        # one unproven segment leaves the whole generator unresolved. A forwarding
+        # ``async for`` is accepted only as the whole body (handled above).
+        if not body or not any(isinstance(stmt, ast.For) for stmt in body):
             return None
-        loop = body[0]
+        # A loop target named ``range`` would rebind it for the later segments.
+        if any(isinstance(stmt, ast.For) and isinstance(stmt.target, ast.Name)
+               and stmt.target.id == "range" for stmt in body):
+            return None
+        count = 0
+        limitations: tuple[str, ...] = ()
+        for stmt in body:
+            if yields_once(stmt):
+                count += 1
+                continue
+            if not isinstance(stmt, ast.For):
+                return None
+            segment = loop_bound(stmt)
+            if segment is None:
+                return None
+            count += segment.count
+            limitations += tuple(x for x in segment.limitations if x not in limitations)
+        return AsyncBound(count, f"{target}: {len(body)} sequential yield segments", limitations)
+
+    def _async_loop_bound(
+        self, target: str, fn: ast.AsyncFunctionDef, value: ast.Call, loop: ast.For | ast.AsyncFor,
+        yields_once, allow_forward: bool,
+    ) -> Optional[AsyncBound]:
+        """Bound one simple loop with one yield per item (or a filtered yield)."""
         if not isinstance(loop.target, ast.Name) or loop.orelse or len(loop.body) != 1:
             return None
         stmt = loop.body[0]

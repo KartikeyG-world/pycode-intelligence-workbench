@@ -1773,22 +1773,74 @@ class FunctionIndex:
         return None
 
     def is_canonical_builtin_super_receiver(self, caller_id: str, expr: ast.AST) -> bool:
-        """True when ``expr`` is canonical ``super()`` and ``super`` is not shadowed in ``caller_id``."""
-        if not self.is_canonical_super_receiver(expr):
-            return False
+        """True when ``expr`` is a supported built-in ``super`` receiver in ``caller_id``.
+
+        That is zero-argument ``super()``, or ``super(CurrentClass, receiver)``
+        with the same meaning, while ``super`` is not shadowed.
+        """
         caller = self.functions.get(caller_id)
         if caller is None:
+            return False
+        if not (self.is_canonical_super_receiver(expr) or self._is_explicit_super_receiver(caller, expr)):
             return False
         return self._is_builtin_super_in_scope(caller)
 
     def is_canonical_builtin_super_call(self, caller_id: str, call_node: ast.Call) -> bool:
-        """True when ``call_node`` is canonical ``super().method(...)`` and ``super`` is not shadowed."""
-        if self.is_canonical_super_call(call_node) is None:
+        """True when ``call_node`` is a method call on a supported built-in ``super`` receiver."""
+        func = call_node.func
+        return isinstance(func, ast.Attribute) and self.is_canonical_builtin_super_receiver(
+            caller_id, func.value
+        )
+
+    def _is_explicit_super_receiver(self, caller: FunctionInfo, expr: ast.AST) -> bool:
+        """True when ``expr`` is ``super(C, r)`` inside a method, meaning the same as ``super()``.
+
+        ``C`` must denote the class that lexically defines the method and ``r``
+        must be the method's first parameter, never rebound.
+        """
+        if not (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id == "super"
+            and len(expr.args) == 2
+            and not expr.keywords
+            and all(isinstance(arg, ast.Name) for arg in expr.args)
+        ):
             return False
-        caller = self.functions.get(caller_id)
-        if caller is None:
+        if not caller.parent_scope_id or not caller.parent_scope_id.startswith("class:"):
             return False
-        return self._is_builtin_super_in_scope(caller)
+        if caller.func_type == "static_method" or not caller.positional_parameters:
+            return False
+        class_name, receiver = (arg.id for arg in expr.args)
+        if receiver != caller.positional_parameters[0] or self._rebinds_name(caller.node, receiver):
+            return False
+        named = self.resolve_visible_class(caller.func_id, class_name)
+        return named is not None and named.class_id == caller.parent_scope_id
+
+    @staticmethod
+    def _rebinds_name(function_node: ast.AST, name: str) -> bool:
+        """True when anything in ``function_node`` can give its parameter ``name`` another value."""
+        parameters = 0
+        for node in ast.walk(function_node):
+            if isinstance(node, ast.Name):
+                if node.id == name and not isinstance(node.ctx, ast.Load):
+                    return True
+            elif isinstance(node, ast.arg):
+                parameters += node.arg == name
+            elif isinstance(node, ast.alias):
+                if (node.asname or node.name.split(".")[0]) == name:
+                    return True
+            elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+                if node.name == name:
+                    return True
+            elif isinstance(node, ast.MatchMapping):
+                if node.rest == name:
+                    return True
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node is not function_node and node.name == name:
+                    return True
+        # A nested function or lambda may declare its own parameter of this name.
+        return parameters > 1
 
     def _is_builtin_super_in_scope(self, caller: FunctionInfo) -> bool:
         """Checks whether ``super`` refers to the Python built-in inside ``caller``'s lexical scope."""
@@ -2002,7 +2054,7 @@ class FunctionIndex:
         return False
 
     def _resolve_super_method(self, caller: FunctionInfo, attr_name: str) -> Optional[FunctionInfo]:
-        """Safely resolves canonical ``super().method(...)`` in ``caller`` when statically unambiguous."""
+        """Safely resolves ``super().method(...)``, or its explicit two-argument form, in ``caller``."""
         if not caller.parent_scope_id or not caller.parent_scope_id.startswith("class:"):
             return None
         if caller.func_type == "static_method":
@@ -2277,7 +2329,7 @@ class FunctionIndex:
 
             return None, f"unresolved_external:{callee_name}"
 
-        # Case 2: Method call: self.method(...), cls.method(...), or canonical super().method(...)
+        # Case 2: Method call: self.method(...), cls.method(...), or a supported super call
         elif isinstance(call_node.func, ast.Attribute):
             attr_name = call_node.func.attr
             # Instance attribute writes can replace a method even when the
@@ -2308,7 +2360,7 @@ class FunctionIndex:
                     return target, None
                 return None, f"dynamic_dispatch:{attr_name}"
 
-            if self.is_canonical_super_call(call_node) is not None:
+            if self.is_canonical_builtin_super_call(caller.func_id, call_node):
                 target = self._resolve_super_method(caller, attr_name)
                 if target is not None:
                     return target, None

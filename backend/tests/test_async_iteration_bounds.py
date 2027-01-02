@@ -275,3 +275,75 @@ async def drain(stream, n):
     assert evidence["operation_bound"] == "O(1)"
     assert not evidence["limitations"]
     assert data["analysis_status"] == "PARTIAL"
+
+
+# Issue #318: a sequence of literal-yield and simple-loop segments.
+
+@pytest.mark.parametrize(("body", "args", "count"), [
+    ("for x in range(3): yield x\nfor y in range(2): yield y", "", 5),
+    ("yield 1\nyield 2\nfor x in range(3): yield x", "", 5),
+    ("for x in (1, 2): yield x\nyield 'end'", "", 3),
+    ("for x in range(5, 0): yield x\nfor y in [7]: yield y", "", 1),
+    ("for x in range(10, 0, -3): yield x\nyield", "", 5),
+    ("for x in range(0, 10, 4): yield x\nfor y in range(2): yield y", "", 5),
+    ("for x in items: yield x\nfor y in items: yield y", "(1, 2)", 4),
+])
+def test_sequential_segments_sum_to_an_exact_count(body, args, count):
+    params = "items" if args else ""
+    code = f"async def source({params}):\n{indent(body, '    ')}\n" + drain(f"source({args})")
+    tree = ast.parse(code)
+    before = ast.dump(tree, include_attributes=True)
+    result = ComplexityAnalyzer().analyze(tree)
+    loop = result.loops[-1]
+    assert loop["bound_status"] == "exact"
+    assert loop["iteration_bound"] == count
+    assert "sequential yield segments" in loop["bound_provenance"]
+    assert loop["bound_limitations"] == []
+    assert result.time_complexity == "O(1)"
+    assert result.analysis_status == "COMPLETE"
+    assert ast.dump(tree, include_attributes=True) == before
+
+
+def test_filtered_segment_makes_the_sum_an_upper_bound():
+    code = """\
+async def source():
+    for x in (0, 1):
+        yield x
+    for y in (0, 1, 2):
+        if y:
+            yield y
+""" + drain("source()")
+    loop = analyze(code).loops[-1]
+    assert loop["bound_status"] == "bounded"
+    assert loop["iteration_bound"] == 5
+    assert "filter" in loop["bound_limitations"][0]
+
+
+@pytest.mark.parametrize("body", [
+    "for x in range(2): yield x\nwhile True: yield 1",
+    "for x in range(2): yield x\nn = 1",
+    "for x in range(2): yield x\nif flag: yield 1",
+    "for x in range(2): yield x\nasync for z in network: yield z",
+    "for x in range(2): yield x\nyield await queue.get()",
+    "for x in range(2): yield x\nfor y in stream: yield y",
+    "for x in range(2): yield x\nreturn",
+    "for x in range(2): yield x\nfor y in range(2):\n    yield y\n    yield y",
+    "for x in range(2): yield x\nfor y in range(1, 5, 0): yield y",
+    "for range in (1, 2): yield range\nfor x in range(3): yield x",
+])
+def test_one_unproven_segment_leaves_the_whole_source_unresolved(body):
+    code = f"async def source():\n{indent(body, '    ')}\n" + drain("source()")
+    result = analyze(code)
+    loop = result.loops[-1]
+    assert loop["bound_status"] == "unresolved"
+    assert loop["iteration_bound"] is None
+    fn = next(f for f in result.function_analyses if f["name"] == "drain")
+    assert fn["analysis_status"] == "PARTIAL"
+
+
+def test_sequential_segments_are_not_executed(tmp_path):
+    marker = tmp_path / "executed"
+    code = (f"open({str(marker)!r}, 'w').close()\n"
+            "async def source():\n    yield 1\n    for x in range(2): yield x\n" + drain("source()"))
+    assert analyze(code).loops[-1]["iteration_bound"] == 3
+    assert not marker.exists()

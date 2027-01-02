@@ -252,12 +252,156 @@ def test_receiver_alias_keeps_the_evidence():
 
 @pytest.mark.parametrize(
     "body",
-    ["Alias = Lazy\nclass Box:\n    value = Alias()\n", "shared = Lazy()\nclass Box:\n    value = shared\n"],
-    ids=["class-alias", "shared-instance"],
+    [
+        "Alias = Lazy\nclass Box:\n    value = Alias()\n",
+        "shared = Lazy()\nclass Box:\n    value = shared\n",
+        "Alias1 = Lazy\nAlias2 = Alias1\nd1 = Alias2()\nd2 = d1\nclass Box:\n    value = d2\n",
+    ],
+    ids=["class-alias", "shared-instance", "alias-chain"],
 )
-def test_aliased_descriptor_gets_no_edge(body):
+def test_aliased_descriptor_resolves_get(body):
+    code = "class Lazy:\n    def __get__(self, obj, owner):\n        return 1\n" + body
+    assert sites(code + "def probe(b: Box):\n    return b.value\n") == ["Lazy.__get__"]
+    assert sites(code + "def probe():\n    return Box.value\n") == ["Lazy.__get__"]
+
+
+def test_function_scoped_descriptor_alias_resolves():
+    code = """
+def build():
+    class LocalDesc:
+        def __get__(self, obj, owner):
+            return 1
+
+    Alias = LocalDesc
+    shared = Alias()
+
+    class Box:
+        value = shared
+
+    return Box().value
+"""
+    assert "build.LocalDesc.__get__" in sites(code, caller="build")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "a = b = Lazy()\nclass Box:\n    value = a\n",
+        "a, b = Lazy(), Lazy()\nclass Box:\n    value = a\n",
+        "shared = Lazy()\nshared = 1\nclass Box:\n    value = shared\n",
+        "shared = Lazy()\ndel shared\nclass Box:\n    value = shared\n",
+        "if True:\n    shared = Lazy()\nclass Box:\n    value = shared\n",
+        "shared = Lazy()\nglobals()['shared'] = 1\nclass Box:\n    value = shared\n",
+        "shared = Lazy()\nsetattr(shared, 'x', 1)\nclass Box:\n    value = shared\n",
+        "shared = Lazy()\nexec('shared = 1')\nclass Box:\n    value = shared\n",
+        "def make():\n    return Lazy()\nshared = make()\nclass Box:\n    value = shared\n",
+        "from ext import Imported\nAlias = Imported\nclass Box:\n    value = Alias()\n",
+    ],
+    ids=[
+        "multiple-targets",
+        "tuple-unpacking",
+        "rebound",
+        "deleted",
+        "conditional",
+        "globals-reflection",
+        "setattr-reflection",
+        "exec-reflection",
+        "dynamic-factory",
+        "imported-class-alias",
+    ],
+)
+def test_invalid_or_dynamic_descriptor_aliases_are_rejected(body):
     code = "class Lazy:\n    def __get__(self, obj, owner):\n        return 1\n" + body
     assert sites(code + "def probe(b: Box):\n    return b.value\n") == []
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "class Lazy:\n    def __new__(cls):\n        return super().__new__(cls)\n    def __get__(self, obj, owner):\n        return 1",
+        "class Lazy(metaclass=Meta):\n    def __get__(self, obj, owner):\n        return 1",
+        "@custom_dec\nclass Lazy:\n    def __get__(self, obj, owner):\n        return 1",
+    ],
+    ids=["custom-new", "custom-metaclass", "unknown-decorator"],
+)
+def test_aliased_descriptor_with_dynamic_allocation_or_modifiers_stays_unresolved(header):
+    code = header + "\nAlias = Lazy\nshared = Alias()\nclass Box:\n    value = shared\n"
+    assert sites(code + "def probe(b: Box):\n    return b.value\n") == [
+        "unresolved_property:value:custom_descriptor"
+    ]
+
+
+def test_aliased_descriptor_preserves_inheritance_and_shadowing():
+    code = """
+class BaseDesc:
+    def __get__(self, obj, owner):
+        return 1
+
+class SubDesc(BaseDesc):
+    pass
+
+shared = SubDesc()
+
+class Base:
+    value = shared
+
+class Child(Base):
+    pass
+
+def read_child(c: Child):
+    return c.value
+"""
+    assert sites(code, caller="read_child") == ["BaseDesc.__get__"]
+
+    shadowed = code + "def touch(c: Child):\n    c.value = 2\n"
+    assert sites(shadowed, caller="read_child") == ["unresolved_property:value:instance_attribute"]
+
+
+def test_aliased_data_descriptor_wins_over_owners_own_writes():
+    code = """
+class Field:
+    def __get__(self, obj, owner):
+        return 1
+
+    def __set__(self, obj, value):
+        pass
+
+Alias = Field
+shared = Alias()
+
+class Box:
+    value = shared
+
+    def __init__(self):
+        self.value = 2
+
+def probe(b: Box):
+    return b.value
+"""
+    assert sites(code) == ["Field.__get__"]
+
+
+def test_aliased_descriptor_is_never_instantiated_or_executed(tmp_path):
+    marker = tmp_path / "executed"
+    code = f"""
+class Lazy:
+    def __init__(self):
+        open({str(marker)!r}, "w")
+
+    def __get__(self, obj, owner):
+        open({str(marker)!r}, "w")
+
+Alias = Lazy
+shared = Alias()
+
+class Box:
+    value = shared
+
+def probe(b: Box):
+    return b.value
+"""
+    ComplexityAnalyzer().analyze(_tree(code))
+    assert not marker.exists()
 
 
 @pytest.mark.parametrize(

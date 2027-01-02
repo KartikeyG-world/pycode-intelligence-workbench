@@ -72,12 +72,12 @@ def _resolve_relative_module(
         return target_module
     parts = current_module.split(".")
     pkg_parts = parts if is_package else parts[:-1]
-    if level - 1 > len(pkg_parts):
+    if level - 1 >= len(pkg_parts):
         return None
     base = pkg_parts[: len(pkg_parts) - (level - 1)]
     if target_module:
-        return ".".join([*base, target_module]) if base else target_module
-    return ".".join(base) if base else None
+        return ".".join([*base, target_module])
+    return ".".join(base)
 
 
 def _dotted_call_parts(expr: ast.AST) -> Optional[List[str]]:

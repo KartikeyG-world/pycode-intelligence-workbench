@@ -454,6 +454,14 @@ export interface PersistedAnalysisSnapshot {
   analysis: Record<string, unknown>;
   field_presence: string[];
 }
+
+/** Whether a history record's stored scope and project metrics can be shown. */
+export type StoredMetricsStatus =
+  | "AVAILABLE"
+  | "UNAVAILABLE_LEGACY"
+  | "UNSUPPORTED_VERSION"
+  | "MALFORMED";
+
 export interface HistoryDetail extends HistoryItem {
   code: string;
   complexity_reasoning: string;
@@ -465,6 +473,9 @@ export interface HistoryDetail extends HistoryItem {
   comparison_snapshot?: Record<string, unknown> | null;
   provenance?: AnalysisProvenance | null;
   analysis_snapshot?: PersistedAnalysisSnapshot | null;
+  metrics_status?: StoredMetricsStatus;
+  metrics_schema_version?: string | null;
+  metrics_status_reason?: string | null;
 }
 
 export interface MetricDiff<T = unknown> {

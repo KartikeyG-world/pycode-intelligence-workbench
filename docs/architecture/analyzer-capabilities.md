@@ -567,6 +567,22 @@ list index-based pop shifts differ from dictionary and set removal (average
 constant time under the usual hashing assumptions). The analyzer does not
 execute user code or constructors to establish a receiver.
 
+### 7.4.1 Receiver-gated `collections.deque` indexing, rotation, and mutation costs
+
+When receiver provenance establishes a standard-library `collections.deque` (via an unshadowed `collections.deque(...)` constructor, local alias, or parameter annotation with no visible `deque` subclass or dynamic namespace mutation), the cost model applies documented CPython `collections.deque` worst-case contracts rather than generic list costs:
+
+| Operation | Proven Receiver Cost | Notes & Conservative Boundaries |
+|---|---|---|
+| `append`, `appendleft`, `pop`, `popleft` | $O(1)$ | Endpoint operations on `collections.deque`. |
+| `d[0]`, `d[-1]`, `d[len(d) - 1]` (read/write/del) | $O(1)$ | Constant only when index evidence proves an endpoint. |
+| `d[i]`, `d[len(d) // 2]` (read/write/del) | $O(n)$ | Non-endpoint or variable index traverses deque blocks; scales to $O(n^2)$ inside linear loops. |
+| `rotate()` / `rotate(const_int)` | $O(1)$ | Constant step count under $O(\min(|k|, n))$. |
+| `rotate(k)` (non-constant `k`) | $O(n)$ | Conservative worst-case $O(\min(|k|, n)) = O(n)$ bound. |
+| `insert(0, x)` / `insert(-1, x)` / `insert(len(d) - 1, x)` | $O(1)$ | Proven endpoint insertion. |
+| `insert(i, x)` (middle / unknown `i`), `remove`, `index`, `count`, `extend`, `extendleft`, `reverse`, `copy` | $O(n)$ | Worst-case linear traversal / shifting on `collections.deque`. |
+
+Shadowed `deque` bindings, visible subclasses of `collections.deque`, dynamic namespace mutation, and ambiguous aliases with conflicting bindings are rejected conservatively as `PARTIAL` / unresolved rather than receiving a guessed constant cost.
+
 ### 7.5 Operand-sized operations without a call
 
 Some syntax walks or copies its operands without calling anything. `OperationAnalyzer` records it with a symbolic operand size (`backend/app/analyzers/operand_costs.py`), and `CostComposer` turns the size into a bound:

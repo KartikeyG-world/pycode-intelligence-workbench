@@ -1092,9 +1092,15 @@ class CostComposer:
                     "the documented built-in contract."
                 )
 
+        deque_sub_class, deque_sub_reasons = self._evaluate_deque_subscripts(
+            func_info, loops, op_report, cost
+        )
+
         # 6. Synthesize combined Time Complexity
-        known_time_class = ComplexityClass.dominant_of(loop_class, sequential_call_class, builtin_class, slice_class)
-        reasoning_parts: List[str] = list(loop_reasons) + slice_reasons
+        known_time_class = ComplexityClass.dominant_of(
+            loop_class, sequential_call_class, builtin_class, slice_class, deque_sub_class
+        )
+        reasoning_parts: List[str] = list(loop_reasons) + slice_reasons + deque_sub_reasons
 
         # If recurrence exists, compose with iterative costs
         if recurrence_rel is not None:
@@ -1126,7 +1132,7 @@ class CostComposer:
             )
 
         # Collect all non-unknown, non-unsupported classes to establish the known computational contribution
-        known_classes = [c for c in (loop_class, sequential_call_class, builtin_class, slice_class) if c.category not in ("unknown", "unsupported")]
+        known_classes = [c for c in (loop_class, sequential_call_class, builtin_class, slice_class, deque_sub_class) if c.category not in ("unknown", "unsupported")]
         for site in self.call_graph.call_sites:
             if site.caller_id == func_id:
                 c_cost, is_complete, explanation = self._resolve_call_site_cost(site)
@@ -2322,6 +2328,266 @@ class CostComposer:
                 return -node.operand.value
         return None
 
+    def _is_deque_endpoint_index(
+        self,
+        index_node: ast.AST,
+        receiver_node: Optional[ast.AST],
+        scope_id: str = "",
+    ) -> bool:
+        """Return True only when index_node provably targets a deque endpoint (0, -1, or len(d) - 1)."""
+        const_idx = self._extract_int_constant(index_node)
+        if const_idx is not None and not isinstance(getattr(index_node, "value", None), bool):
+            return const_idx in (0, -1)
+        if (
+            isinstance(index_node, ast.BinOp)
+            and isinstance(index_node.op, ast.Sub)
+            and isinstance(receiver_node, ast.Name)
+            and self._extract_int_constant(index_node.right) == 1
+            and isinstance(index_node.left, ast.Call)
+            and isinstance(index_node.left.func, ast.Name)
+            and index_node.left.func.id == "len"
+            and len(index_node.left.args) == 1
+            and not index_node.left.keywords
+            and isinstance(index_node.left.args[0], ast.Name)
+            and index_node.left.args[0].id == receiver_node.id
+        ):
+            shadowed = self._shadowed_names_for_caller(scope_id) if scope_id else set()
+            if "len" not in shadowed:
+                return True
+        return False
+
+    def _resolve_deque_method_cost(
+        self,
+        call_node: ast.Call,
+        method_name: str,
+        scope_node: Optional[ast.AST],
+        receiver_name: str,
+    ) -> Tuple[ComplexityClass, bool, str]:
+        """Receiver-aware CPython cost contract for proven collections.deque methods."""
+        label = receiver_name or "deque"
+        receiver_expr = call_node.func.value if isinstance(call_node.func, ast.Attribute) else None
+
+        if method_name in ("append", "appendleft", "pop", "popleft"):
+            return (
+                ComplexityClass.constant(),
+                True,
+                f"collections.deque.{method_name}() operates at an endpoint in O(1) time on '{label}'",
+            )
+
+        if method_name == "rotate":
+            has_starred = any(isinstance(arg, ast.Starred) for arg in call_node.args)
+            if not has_starred and not call_node.keywords:
+                if len(call_node.args) == 0:
+                    return (
+                        ComplexityClass.constant(),
+                        True,
+                        f"collections.deque.rotate() shifts by 1 step in O(1) time on '{label}' (worst-case O(min(|k|, n)))",
+                    )
+                if len(call_node.args) == 1:
+                    step = self._extract_int_constant(call_node.args[0])
+                    if step is not None and not isinstance(getattr(call_node.args[0], "value", None), bool):
+                        return (
+                            ComplexityClass.constant(),
+                            True,
+                            f"collections.deque.rotate({step}) shifts a constant {abs(step)} step(s) in O(1) time on '{label}' (worst-case O(min(|k|, n)))",
+                        )
+                    return (
+                        ComplexityClass.linear(),
+                        True,
+                        f"collections.deque.rotate(k) requires O(min(|k|, n)) = O(n) worst-case time for non-constant step on '{label}'",
+                    )
+            return (
+                ComplexityClass.linear(),
+                True,
+                f"collections.deque.rotate() requires O(n) worst-case time with unestablished step argument on '{label}'",
+            )
+
+        if method_name == "insert":
+            has_starred = any(isinstance(arg, ast.Starred) for arg in call_node.args)
+            if not has_starred and call_node.args and self._is_deque_endpoint_index(call_node.args[0], receiver_expr):
+                return (
+                    ComplexityClass.constant(),
+                    True,
+                    f"collections.deque.insert() inserts at a proven endpoint in O(1) time on '{label}'",
+                )
+            return (
+                ComplexityClass.linear(),
+                True,
+                f"collections.deque.insert() requires O(n) worst-case time for non-endpoint or unknown index on '{label}'",
+            )
+
+        if method_name in ("remove", "index", "count"):
+            return (
+                ComplexityClass.linear(),
+                True,
+                f"collections.deque.{method_name}() performs a linear O(n) traversal on '{label}'",
+            )
+
+        if method_name in ("extend", "extendleft", "reverse"):
+            return (
+                ComplexityClass.linear(),
+                True,
+                f"collections.deque.{method_name}() traverses elements in O(n) time on '{label}'",
+            )
+
+        if method_name == "copy":
+            return (
+                ComplexityClass.linear(),
+                True,
+                f"collections.deque.copy() copies all elements in O(n) time on '{label}'",
+            )
+
+        return (
+            ComplexityClass.unknown(f"unknown deque method '{method_name}'"),
+            False,
+            f"Unknown collections.deque method '{method_name}' on '{label}'",
+        )
+
+    def _evaluate_deque_subscripts(
+        self,
+        func_info: FunctionInfo,
+        loops: List[LoopInfo],
+        op_report: OperationReport,
+        cost: FunctionCost,
+    ) -> Tuple[ComplexityClass, List[str]]:
+        """Evaluate non-slice subscript reads/writes/deletes on collections.deque receivers."""
+        deque_class = ComplexityClass.constant()
+        reasons: List[str] = []
+        body = getattr(func_info.node, "body", None)
+        if not body:
+            return deque_class, reasons
+
+        loop_bounds: Dict[Tuple[int, int], Optional[ComplexityClass]] = {}
+        pending = list(loops)
+        while pending:
+            lp = pending.pop()
+            loop_bounds[(lp.lineno, lp.column)] = self._single_loop_bound(lp)
+            pending.extend(lp.children)
+
+        shadowed = self._shadowed_names_for_caller(func_info.func_id)
+        seen_subscripts: Set[int] = set()
+
+        def _multiplier_for(enclosing: List[ast.AST]) -> ComplexityClass:
+            factor = ComplexityClass.constant()
+            for enc in enclosing:
+                if isinstance(enc, ast.comprehension):
+                    if enc.iter in self.call_graph.async_bounds or _is_constant_sized_iter(enc.iter, shadowed):
+                        step = ComplexityClass.constant()
+                    else:
+                        step = ComplexityClass.linear()
+                else:
+                    step = _loop_bound_for(loop_bounds, enc) or ComplexityClass.linear()
+                factor = ComplexityClass.multiply(factor, step)
+            return factor
+
+        def _walk(node: ast.AST, enclosing: List[ast.AST]) -> None:
+            nonlocal deque_class
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                return
+            if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+                if isinstance(node, (ast.For, ast.AsyncFor)):
+                    _walk(node.iter, enclosing)
+                    _walk(node.target, enclosing)
+                else:
+                    _walk(node.test, enclosing)
+                next_enc = enclosing + [node]
+                for stmt in node.body:
+                    _walk(stmt, next_enc)
+                for stmt in node.orelse:
+                    _walk(stmt, enclosing)
+                return
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                cur_enc = list(enclosing)
+                for gen in node.generators:
+                    _walk(gen.iter, cur_enc)
+                    cur_enc.append(gen)
+                    for cond in gen.ifs:
+                        _walk(cond, cur_enc)
+                if isinstance(node, ast.DictComp):
+                    _walk(node.key, cur_enc)
+                    _walk(node.value, cur_enc)
+                else:
+                    _walk(node.elt, cur_enc)
+                return
+            if isinstance(node, ast.Subscript) and not isinstance(node.slice, ast.Slice) and id(node) not in seen_subscripts:
+                seen_subscripts.add(id(node))
+                receiver, unresolved_reason = self.call_graph.container_receivers.deque_subscript_receiver(
+                    func_info.func_id, node.value
+                )
+                ctx_name = (
+                    "__setitem__" if isinstance(node.ctx, ast.Store)
+                    else "__delitem__" if isinstance(node.ctx, ast.Del)
+                    else "__getitem__"
+                )
+                depth = len(enclosing)
+                lineno = getattr(node, "lineno", 1)
+                col = getattr(node, "col_offset", 0) + 1
+                if unresolved_reason is not None:
+                    cost.unresolved_costs.append({
+                        "operation": "deque_subscript",
+                        "line": lineno,
+                        "context": "loop" if depth > 0 else "sequential",
+                        "loop_depth": depth,
+                        "reason": unresolved_reason,
+                    })
+                    cost.confidence = "LOW"
+                    cost.cost_model_complete = False
+                    cost.analysis_complete = False
+                    cost.analysis_status = "PARTIAL"
+                    cost.limitations.append(unresolved_reason)
+                elif receiver is not None:
+                    if self._is_deque_endpoint_index(node.slice, node.value, func_info.func_id):
+                        op_report.operations.append({
+                            "name": "deque_subscript",
+                            "target": f"collections.deque.{ctx_name}",
+                            "cost": "O(1)",
+                            "line": lineno,
+                            "column": col,
+                            "in_loop": depth > 0,
+                            "loop_depth": depth,
+                            "basis": f"collections.deque ({receiver.basis}); proven endpoint index operates in O(1) time.",
+                            "receiver_type": "deque",
+                            "assumed": receiver.assumed,
+                        })
+                    else:
+                        mult = _multiplier_for(enclosing) if depth > 0 else ComplexityClass.constant()
+                        scaled = ComplexityClass.multiply(mult, ComplexityClass.linear())
+                        deque_class = ComplexityClass.dominant_of(deque_class, scaled)
+                        op_report.operations.append({
+                            "name": "deque_subscript",
+                            "target": f"collections.deque.{ctx_name}",
+                            "cost": "O(n)",
+                            "line": lineno,
+                            "column": col,
+                            "in_loop": depth > 0,
+                            "loop_depth": depth,
+                            "basis": f"collections.deque ({receiver.basis}); non-endpoint indexing traverses deque blocks in O(n) worst-case time.",
+                            "receiver_type": "deque",
+                            "assumed": receiver.assumed,
+                        })
+                        if depth > 0:
+                            cost.detected_patterns.append(
+                                f"collections.deque.{ctx_name} non-endpoint indexing inside loop on line {lineno} ({scaled.big_o})"
+                            )
+                            reasons.append(
+                                f"Non-endpoint collections.deque.{ctx_name} on line {lineno} (O(n) worst-case) "
+                                f"inside loop depth {depth} scales total time to {scaled.big_o}."
+                            )
+                        else:
+                            cost.detected_patterns.append(
+                                f"collections.deque.{ctx_name} non-endpoint indexing on line {lineno} (O(n))"
+                            )
+                            reasons.append(
+                                f"Non-endpoint collections.deque.{ctx_name} on line {lineno} traverses deque blocks in O(n) worst-case time."
+                            )
+            for child in ast.iter_child_nodes(node):
+                _walk(child, enclosing)
+
+        for stmt in body:
+            _walk(stmt, [])
+
+        return deque_class, reasons
+
     def _resolve_container_method_cost(
         self, call_node: ast.Call, method_name: str, scope_node: Optional[ast.AST] = None, receiver_type: str = ""
     ) -> Tuple[ComplexityClass, bool, str]:
@@ -2419,10 +2685,8 @@ class CostComposer:
 
         if receiver_type in ("dict", "set") and method_name in ("pop", "popitem", "remove", "setdefault"):
             return ComplexityClass.constant(), True, f"{receiver_type}.{method_name}() takes average O(1) time"
-        if receiver_type == "deque" and method_name in ("pop", "popleft", "append", "appendleft"):
-            return ComplexityClass.constant(), True, f"deque.{method_name}() operates at an end in O(1) time"
-        if receiver_type == "deque" and method_name == "insert":
-            return ComplexityClass.linear(), True, "deque.insert() requires O(n) time in the worst case"
+        if receiver_type == "deque":
+            return self._resolve_deque_method_cost(call_node, method_name, scope_node, receiver_name)
 
         if method_name == "pop":
             if call_node.args:
@@ -4485,6 +4749,18 @@ class CostComposer:
         argument = call.args[0]
         argument_source = self._unparse(argument)
         receiver = self._resolve_length_receiver(scope_id, argument, 0, local_receivers)
+
+        if receiver.kind not in ("builtin", "class") and local_receivers is None:
+            deque_recv, _ = self.call_graph.container_receivers.deque_subscript_receiver(scope_id, argument)
+            if deque_recv is not None:
+                strength = "modelled as" if deque_recv.assumed else "established as"
+                return (
+                    ComplexityClass.constant(),
+                    True,
+                    f"len({argument_source}) is O(1): receiver {strength} collections.deque "
+                    f"from {deque_recv.basis}. CPython collections.deque stores its length in O(1); "
+                    "the bound holds for exact collections.deque and does not cover a subclass overriding __len__",
+                )
 
         if receiver.kind == "builtin":
             strength = "modelled as" if receiver.assumed else "established as"

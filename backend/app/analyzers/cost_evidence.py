@@ -482,10 +482,16 @@ def _operation_evidence(
     bound = str(op.get("cost") or "Unknown")
     depth = int(op.get("loop_depth") or (1 if op.get("in_loop") else 0))
     is_membership = name == "membership"
+    is_deque_subscript = name == "deque_subscript"
     basis = op.get("basis") or "Detected by the operation scan."
     assumptions = []
     is_operand_sized = name in OPERAND_SIZED_OPERATIONS
-    if is_operand_sized:
+    if is_deque_subscript:
+        assumptions.append(
+            "Receiver is proven to be collections.deque; documented CPython block-traversal "
+            "cost applies (O(1) only at proven endpoints 0, -1, or len(d)-1; O(n) worst-case otherwise)."
+        )
+    elif is_operand_sized:
         assumptions.append(
             "Operand types come from literals, constructors, assignments and annotations; "
             "element hashing and comparison are unit cost."
@@ -523,7 +529,8 @@ def _operation_evidence(
         line=op.get("line"),
         column=op.get("column"),
         target=(
-            "container.membership" if is_membership
+            str(op.get("target") or "collections.deque.__getitem__") if is_deque_subscript
+            else "container.membership" if is_membership
             else f"container.{name}" if is_operand_sized
             else "sequence.slice"
         ),
@@ -797,7 +804,7 @@ def _scope_evidence(
     for op in op_report.operations:
         if op.get("name") in _CALL_LIKE_OPERATION_NAMES:
             continue
-        if op.get("name") not in ("slice", "membership") and op.get("name") not in OPERAND_SIZED_OPERATIONS:
+        if op.get("name") not in ("slice", "membership", "deque_subscript") and op.get("name") not in OPERAND_SIZED_OPERATIONS:
             continue
         add(_operation_evidence(cost, op))
 

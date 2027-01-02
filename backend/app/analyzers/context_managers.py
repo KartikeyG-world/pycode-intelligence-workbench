@@ -33,12 +33,29 @@ _CLASS_READERS = frozenset({"isinstance", "issubclass", "super"})
 
 
 @dataclass(frozen=True)
+class EntryBehavior:
+    """The proven effect of a context manager's entry method."""
+
+    may_raise: bool  # the method body may raise
+    provenance: str  # e.g. "Guard.__enter__ (line 2)"
+
+
+@dataclass(frozen=True)
 class ExitBehavior:
     """The proven effect of a context manager's exit method on an exception."""
 
-    suppresses: bool
+    suppresses: Optional[bool]  # True/False when literally proven, None when unproven
     may_raise: bool  # the method body may replace the exception with its own
     provenance: str  # e.g. "Guard.__exit__ (line 4)"
+
+
+@dataclass(frozen=True)
+class ContextManagerProtocol:
+    """Resolved local protocol methods for a source-defined context manager."""
+
+    entry: EntryBehavior
+    exit: ExitBehavior
+    init_may_raise: bool = True
 
 
 class SourceContextManagers:
@@ -56,12 +73,23 @@ class SourceContextManagers:
         self._implicit = implicit_analyzer
         self._dynamically_bound = dynamically_bound
         self._resolver: Optional[PropertyResolver] = None
-        self._behaviors: Dict[str, Optional[ExitBehavior]] = {}
+        self._entries: Dict[str, EntryBehavior] = {}
+        self._behaviors: Dict[str, ExitBehavior] = {}
         self._names_in_strings: Set[str] = set()
+        self._init_in_strings: bool = False
         self._escaping_names: Set[str] = set()
 
     def resolve(self, caller_id: str, expr: ast.expr, is_async: bool) -> Optional[ExitBehavior]:
         """The proven exit behavior of ``with expr`` in scope ``caller_id``, else ``None``."""
+        protocol = self.resolve_protocol(caller_id, expr, is_async)
+        if protocol is None or protocol.exit.suppresses is None:
+            return None
+        return protocol.exit
+
+    def resolve_protocol(
+        self, caller_id: str, expr: ast.expr, is_async: bool
+    ) -> Optional[ContextManagerProtocol]:
+        """Resolve local entry, exit, and constructor behavior for ``with expr``, else ``None``."""
         if not self._index.classes or "*" in self._dynamically_bound:
             return None
         if self._resolver is None:
@@ -82,7 +110,11 @@ class SourceContextManagers:
             return None
         if not _dispatches(entry_method.node, 1, is_async) or not _dispatches(exit_method.node, 4, is_async):
             return None
-        return self._exit_behavior(exit_method)
+        return ContextManagerProtocol(
+            entry=self._entry_behavior(entry_method),
+            exit=self._exit_behavior(exit_method),
+            init_may_raise=self._init_may_raise(hierarchy, expr),
+        )
 
     def _scan_module(self) -> None:
         """Collects ways to patch a class that attribute writes do not show.
@@ -96,6 +128,8 @@ class SourceContextManagers:
                 name = node.value.rsplit(".", 1)[-1]
                 if name in _PROTOCOL_METHODS:
                     self._names_in_strings.add(name)
+                elif name == "__init__":
+                    self._init_in_strings = True
             elif isinstance(node, ast.Call):
                 func = node.func
                 if (
@@ -108,15 +142,38 @@ class SourceContextManagers:
                     if isinstance(argument, ast.Name):
                         self._escaping_names.add(argument.id)
 
-    def _exit_behavior(self, method: FunctionInfo) -> Optional[ExitBehavior]:
+    def _entry_behavior(self, method: FunctionInfo) -> EntryBehavior:
+        if method.func_id not in self._entries:
+            self._entries[method.func_id] = EntryBehavior(
+                may_raise=self._may_raise(method.node.body),
+                provenance=f"{method.qualified_name} (line {method.node.lineno})",
+            )
+        return self._entries[method.func_id]
+
+    def _exit_behavior(self, method: FunctionInfo) -> ExitBehavior:
         if method.func_id not in self._behaviors:
             truth = _return_truth(method.node.body)
-            self._behaviors[method.func_id] = None if truth is None else ExitBehavior(
+            self._behaviors[method.func_id] = ExitBehavior(
                 suppresses=truth,
                 may_raise=self._may_raise(method.node.body),
                 provenance=f"{method.qualified_name} (line {method.node.lineno})",
             )
         return self._behaviors[method.func_id]
+
+    def _init_may_raise(self, hierarchy: List, expr: ast.expr) -> bool:
+        if not isinstance(expr, ast.Call):
+            return False  # e.g. a Name already bound to an instance
+        if self._init_in_strings or self._resolver is None:
+            return True
+        access = self._resolver._special_method(hierarchy, "__init__", ("method",))
+        if access.reason is not None:
+            return True
+        if access.accessor is None:
+            # object.__init__ accepts no extra arguments.
+            return bool(expr.args or expr.keywords)
+        if not _call_dispatches(expr, access.accessor.node):
+            return True
+        return self._may_raise(access.accessor.node.body)
 
     def _may_raise(self, body: List[ast.stmt]) -> bool:
         """Whether the exit method contains an operation the implicit-exception table lists."""
@@ -126,6 +183,49 @@ class SourceContextManagers:
             if isinstance(node, ast.stmt) and any(self._implicit.statement_sources(node)):
                 return True
         return False
+
+
+def _call_dispatches(call: ast.Call, fn: ast.AST) -> bool:
+    """Whether ``call`` binds cleanly to ``fn``'s signature without raising TypeError."""
+    if not isinstance(fn, ast.FunctionDef):
+        return False
+    if any(isinstance(arg, ast.Starred) for arg in call.args):
+        return False
+    if any(kw.arg is None for kw in call.keywords):
+        return False
+
+    args = fn.args
+    pos_params = list(args.posonlyargs) + list(args.args)
+    if not pos_params and args.vararg is None:
+        return False  # missing self parameter
+    # Bind ``self`` as the first positional argument.
+    total_pos = 1 + len(call.args)
+    if total_pos > len(pos_params) and args.vararg is None:
+        return False
+
+    pos_names = {p.arg for p in args.args}
+    kwonly_names = {p.arg for p in args.kwonlyargs}
+    bound_pos = min(total_pos, len(pos_params))
+    bound_names = {pos_params[i].arg for i in range(1, bound_pos)}
+    for kw in call.keywords:
+        name = kw.arg
+        if name in bound_names:
+            return False  # duplicate argument
+        if name in pos_names or name in kwonly_names:
+            bound_names.add(name)
+        elif args.kwarg is None:
+            return False  # unexpected keyword argument
+
+    # Every parameter without a default must be bound.
+    num_pos_defaults = len(args.defaults)
+    first_default_pos = len(pos_params) - num_pos_defaults
+    for idx in range(1, first_default_pos):
+        if pos_params[idx].arg not in bound_names:
+            return False
+    for kw_param, default in zip(args.kwonlyargs, args.kw_defaults):
+        if default is None and kw_param.arg not in bound_names:
+            return False
+    return True
 
 
 def _dispatches(node: ast.AST, argument_count: int, is_async: bool) -> bool:

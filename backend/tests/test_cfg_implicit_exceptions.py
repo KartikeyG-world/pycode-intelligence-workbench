@@ -1041,3 +1041,86 @@ async def subject(other):
     assert entry_labels == ["implicit async_context_entry (candidate) -> unhandled -> cleanup"]
     after = next(b for b in cfg.nodes.values() if "after = 1" in b.statement_snippets())
     assert not after.is_unreachable
+
+
+def test_sync_with_items_unwind_in_reverse_order_after_partial_entry():
+    cfg = build("""
+class SafeFirst:
+    def __enter__(self):
+        return self
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+class RaisingSecond:
+    def __enter__(self):
+        raise ValueError("second failed")
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+def subject():
+    try:
+        with SafeFirst(), RaisingSecond():
+            return 1
+    except ValueError:
+        return 2
+""")
+    headers = [b for b in cfg.nodes.values() if b.label.startswith("with ")]
+    assert len(headers) == 2
+    first_entry = [e for e in implicit_edges(cfg) if "context_entry" in e.label and e.source == headers[0].block_id]
+    second_entry = [e for e in implicit_edges(cfg) if "context_entry" in e.label and e.source == headers[1].block_id]
+    assert first_entry == []
+    assert second_entry
+    assert any(e.edge_type == "with_cleanup" for e in second_entry)
+    assert any("RaisingSecond.__enter__" in e.label for e in second_entry)
+
+
+def test_sync_with_target_unpacking_failure_runs_current_cleanup():
+    cfg = build("""
+class SafeManager:
+    def __enter__(self):
+        return (1, 2)
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+def subject():
+    try:
+        with SafeManager() as (left, right):
+            pass
+    except ValueError:
+        handled = 1
+""")
+    target_failure = [e for e in implicit_edges(cfg) if "unpacking" in e.label]
+    cleanup_ids = {e.target for e in target_failure if e.edge_type == "with_cleanup"}
+    handler = next(b for b in cfg.nodes.values() if b.label == "except ValueError")
+    assert any(
+        e.source in cleanup_ids
+        and e.target == handler.block_id
+        and e.edge_type == "except_dispatch"
+        and "unpacking" in (e.label or "")
+        for e in cfg.edges
+    )
+
+
+def test_async_local_aenter_and_aexit_failures_are_attributed():
+    cfg = build("""
+class AsyncRaisingBoth:
+    async def __aenter__(self):
+        raise ValueError("aenter")
+    async def __aexit__(self, exc_type, exc, tb):
+        raise RuntimeError("aexit")
+
+async def subject():
+    try:
+        async with AsyncRaisingBoth():
+            pass
+    except ValueError:
+        return 1
+    except RuntimeError:
+        return 2
+""")
+    entry_edges = [e for e in implicit_edges(cfg) if "async_context_entry" in e.label]
+    exit_edges = [e for e in implicit_edges(cfg) if "async_context_exit" in e.label]
+    assert any("AsyncRaisingBoth.__aenter__" in e.label for e in entry_edges)
+    assert not any(e.edge_type == "with_cleanup" for e in entry_edges)
+    assert any("AsyncRaisingBoth.__aexit__" in e.label for e in exit_edges)
+

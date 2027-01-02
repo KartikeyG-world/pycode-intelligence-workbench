@@ -2462,3 +2462,173 @@ class TestSourceDefinedManagerRouting:
         )
         assert not _blocks_with_snippet(cfg, "return 1")[0].is_unreachable
         assert not marker.exists()
+
+
+class TestLocalProtocolEntryAndExitEffects:
+    def test_safe_local_sync_and_async_managers_keep_try_handler_unreachable(self):
+        sync_cfg = _build("""
+            class SafeGuard:
+                def __enter__(self):
+                    return self
+                def __exit__(self, exc_type, exc, tb):
+                    return False
+
+            def subject():
+                try:
+                    with SafeGuard():
+                        value = 1
+                except ValueError:
+                    handled = 1
+                return 2
+        """)
+        _assert_complete_invariants(sync_cfg, expected_cc=1)
+        assert _reachable_handlers(sync_cfg) == []
+
+        async_cfg = _build("""
+            class SafeAsyncGuard:
+                async def __aenter__(self):
+                    return self
+                async def __aexit__(self, exc_type, exc, tb):
+                    return False
+
+            async def subject():
+                try:
+                    async with SafeAsyncGuard():
+                        value = 1
+                except ValueError:
+                    handled = 1
+                return 2
+        """)
+        _assert_complete_invariants(async_cfg, expected_cc=1)
+        assert _reachable_handlers(async_cfg) == []
+
+    def test_failed_entry_does_not_route_through_exit_and_attributes_method(self):
+        cfg = _build("""
+            class RaisingEnter:
+                def __enter__(self):
+                    raise ValueError("enter failed")
+                def __exit__(self, exc_type, exc, tb):
+                    return True
+
+            def subject():
+                try:
+                    with RaisingEnter():
+                        raise RuntimeError("body")
+                except ValueError:
+                    handled = 1
+                return 2
+        """)
+        _assert_partial_invariants(cfg)
+        entry_block = next(b for b in cfg.nodes.values() if b.label == "with RaisingEnter()")
+        entry_edges = [e for e in cfg.edges if e.source == entry_block.block_id and "context_entry" in (e.label or "")]
+        assert entry_edges
+        assert all("RaisingEnter.__enter__ (line 2)" in (e.label or "") for e in entry_edges)
+        assert not any(e.edge_type == "with_cleanup" for e in entry_edges)
+        assert "except ValueError" in _reachable_handlers(cfg)
+
+    def test_raising_exit_routes_from_cleanup_and_abrupt_transfers(self):
+        cfg = _build("""
+            class RaisingExit:
+                def __enter__(self):
+                    return self
+                def __exit__(self, exc_type, exc, tb):
+                    raise RuntimeError("exit failed")
+
+            def subject(flag):
+                try:
+                    with RaisingExit():
+                        if flag:
+                            return 1
+                        value = 2
+                except RuntimeError:
+                    return 3
+                return 4
+        """)
+        _assert_partial_invariants(cfg)
+        cleanup_normal = next(b for b in cfg.nodes.values() if b.label == "With Cleanup")
+        cleanup_return = next(b for b in cfg.nodes.values() if b.label == "With Cleanup (return)")
+        for block in (cleanup_normal, cleanup_return):
+            exit_edges = [
+                e for e in cfg.edges
+                if e.source == block.block_id and "context_exit" in (e.label or "")
+            ]
+            assert exit_edges
+            assert any("RaisingExit.__exit__ (line 4)" in (e.label or "") for e in exit_edges)
+            assert any(cfg.nodes[e.target].label == "except RuntimeError" for e in exit_edges)
+
+    def test_dynamic_exit_with_safe_entry_stays_partial_and_attributes_exit(self):
+        cfg = _build("""
+            class DynamicExit:
+                def __init__(self):
+                    self.flag = True
+                def __enter__(self):
+                    return self
+                def __exit__(self, exc_type, exc, tb):
+                    return self.flag
+
+            def subject():
+                try:
+                    with DynamicExit():
+                        raise ValueError()
+                except ValueError:
+                    return 1
+                return 2
+        """)
+        _assert_partial_invariants(cfg)
+        assert any(_UNPROVEN_LIMITATION in lim for lim in cfg.limitations)
+        cleanup = next(b for b in cfg.nodes.values() if b.label == "With Cleanup (except_dispatch (matched))")
+        assert any(
+            e.source == cleanup.block_id and "DynamicExit.__exit__ (line 6)" in (e.label or "")
+            for e in cfg.edges
+        )
+
+    def test_nested_managers_and_handler_ordering(self):
+        cfg = _build("""
+            class Inner:
+                def __enter__(self):
+                    return self
+                def __exit__(self, exc_type, exc, tb):
+                    return True
+
+            class Outer:
+                def __enter__(self):
+                    return self
+                def __exit__(self, exc_type, exc, tb):
+                    raise RuntimeError("outer exit")
+
+            def subject():
+                try:
+                    with Outer():
+                        with Inner():
+                            raise ValueError()
+                    after = 1
+                except RuntimeError:
+                    return 2
+                except ValueError:
+                    return 3
+        """)
+        _assert_partial_invariants(cfg)
+        assert not _blocks_with_snippet(cfg, "after = 1")[0].is_unreachable
+        # Inner suppresses ValueError, so Outer's exit only runs on normal completion.
+        assert any(b.label == "With Cleanup (suppressed)" for b in cfg.nodes.values())
+        assert not any(b.label == "With Cleanup (ValueError)" for b in cfg.nodes.values())
+        assert "except RuntimeError" in _reachable_handlers(cfg)
+
+    @pytest.mark.parametrize("header", ["@dec\nclass Guard:", "class Guard(UnknownBase):"])
+    def test_decorated_or_unknown_base_manager_remains_partial(self, header):
+        cfg = _build(
+            f"{header}\n"
+            "    def __enter__(self):\n"
+            "        return self\n"
+            "    def __exit__(self, exc_type, exc, tb):\n"
+            "        return False\n"
+            "def subject():\n"
+            "    try:\n"
+            "        with Guard():\n"
+            "            pass\n"
+            "    except ValueError:\n"
+            "        return 1\n"
+        )
+        _assert_partial_invariants(cfg)
+        assert "except ValueError" in _reachable_handlers(cfg)
+

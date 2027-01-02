@@ -3,7 +3,7 @@ import weakref
 from functools import partial
 from typing import Collection, Callable, FrozenSet, Iterator, List, Dict, Any, Tuple, Set, Optional
 
-from app.analyzers.container_receivers import DEQUE_CONSTRUCTOR
+from app.analyzers.container_receivers import COUNTER_OPERATOR, DEQUE_CONSTRUCTOR
 from app.analyzers.function_index import (
     IMMEDIATE_KEY_CALLBACK_FUNCTIONS,
     IMMEDIATE_KEY_CALLBACK_METHODS,
@@ -16,6 +16,7 @@ from app.analyzers.function_index import (
 from app.analyzers.generator_delegation import fixed_range_count
 from app.analyzers.operand_costs import (
     CONSTANT_SIZE,
+    COUNTER_ARITHMETIC,
     LIST_EQUALITY,
     SEQUENCE_OPERATOR,
     SET_OPERATOR,
@@ -24,6 +25,7 @@ from app.analyzers.operand_costs import (
     OperandSizer,
     SizedOperation,
     combine,
+    counter_operator_costs,
     operator_costs,
 )
 
@@ -1684,6 +1686,8 @@ class _ScopeBindings:
 
 def _reads_accumulator(node: ast.AST, name: str) -> bool:
     """True when a growing display, union or concatenation includes its own target."""
+    if isinstance(node, ast.AugAssign):
+        return isinstance(node.target, ast.Name) and node.target.id == name
     if isinstance(node, ast.BinOp):
         if not isinstance(node.op, (ast.BitOr, ast.BitXor, ast.Add)):
             return False
@@ -2619,6 +2623,20 @@ class OperationAnalyzer:
                 node, SEQUENCE_OPERATOR, time, space, f"{what} copies its operands' elements", True, operands, name
             )
 
+        def record_counter_operator(node: Any, name: Optional[str]) -> None:
+            """Price arithmetic between two proven Counters (issue #370)."""
+            in_place = isinstance(node, ast.AugAssign)
+            left, right = (node.target, node.value) if in_place else (node.left, node.right)
+            sizes = (sizer.size(left, set()), sizer.size(right, set()))
+            time, space = counter_operator_costs(node.op, *sizes)
+            if time == CONSTANT_SIZE:
+                return
+            if in_place:
+                # Only ``+=`` and ``|=`` can keep adding keys to the target.
+                name = left.id if isinstance(node.op, (ast.Add, ast.BitOr)) else None
+            append_sized_operation(node, COUNTER_ARITHMETIC, time, space,
+                                   "Counter arithmetic walks its operands", True, sizes, name)
+
         def inspect_node_operations(node: ast.AST, env_map: Dict[str, str]):
             # Nested def/class bodies are deferred: only their definition-time
             # expressions (decorators, defaults, bases) run in this scope.
@@ -2642,6 +2660,8 @@ class OperationAnalyzer:
                     subscript_indexes.add(id(child.slice))
                 if id(child) not in subscript_indexes:
                     record_sized_operation(child, env_map, assigned)
+                if (container_calls or {}).get(id(child)) == COUNTER_OPERATOR:
+                    record_counter_operator(child, assigned.get(id(child)))
                 loop_depth = loop_nodes.get(id(child), 0)
                 in_loop = loop_depth > 0
                 lineno = getattr(child, "lineno", 0)
@@ -2959,6 +2979,10 @@ class OperationAnalyzer:
         ) -> None:
             if not loop_stack:
                 return
+            if COUNTER_OPERATOR in (
+                (container_calls or {}).get(id(node)) for node in (stmt_node, getattr(stmt_node, "value", None))
+            ):
+                return  # priced as Counter arithmetic, and never a string
             lineno = getattr(stmt_node, "lineno", 0)
 
             # Determine which enclosing loops the accumulator actually persists

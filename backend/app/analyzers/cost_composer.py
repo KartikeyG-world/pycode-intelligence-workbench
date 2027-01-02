@@ -16,6 +16,7 @@ from app.analyzers.call_graph import CallGraph, CallSite, RecursionComponent, BU
 from app.analyzers.container_receivers import (
     ABSTRACT_CONTAINER_METHODS,
     CONTAINER_METHODS,
+    COUNTER,
 )
 from app.analyzers.loop_analyzer import LoopAnalyzer, LoopInfo
 from app.analyzers.property_resolution import UNRESOLVED_PREFIX, describe_unresolved_reason
@@ -39,6 +40,7 @@ from app.analyzers.operand_costs import (
     choose_symbols,
     resolve_size,
 )
+from app.analyzers.counter_cost_model import CounterCost, CounterCostModel
 from app.analyzers.stdlib_cost_model import (
     SEQUENCE_OPERATIONS,
     SequenceOperationOrigins,
@@ -538,6 +540,7 @@ class CostComposer:
         # Operation diagnostics retained per execution scope for cost evidence.
         self.operation_reports: Dict[str, OperationReport] = {}
         self._sequence_operation_origins = SequenceOperationOrigins(index)
+        self._counter_costs = CounterCostModel(index, call_graph.container_receivers)
         self._sequence_operation_cache: Dict[int, Tuple[Optional[str], Optional[ast.expr], Optional[ComplexityClass], str]] = {}
         # Lazily built indexes supporting len() receiver resolution. They are
         # derived from the immutable AST and the function index, so building
@@ -1251,6 +1254,23 @@ class CostComposer:
                         local_alloc_class = ComplexityClass.dominant_of(local_alloc_class, growth)
                         cost.detected_patterns.append(
                             f"Repeated {origin} calls may retain {growth.big_o} extra list slots"
+                        )
+
+                for site in self.call_graph.call_sites:
+                    if site.caller_id != func_id:
+                        continue
+                    counted = self._counter_cost(site)
+                    if counted is None or counted.time is None:
+                        continue
+                    entries = counted.space
+                    if counted.retains and site.is_in_loop:
+                        # Every pass may add keys that no other pass added.
+                        multiplier = self.async_loop_multiplier(site, loops) or ComplexityClass.polynomial(float(site.loop_depth))
+                        entries = ComplexityClass.multiply(multiplier, entries)
+                    if entries > ComplexityClass.constant():
+                        local_alloc_class = ComplexityClass.dominant_of(local_alloc_class, entries)
+                        cost.detected_patterns.append(
+                            f"Counter storage on line {site.lineno}: up to {entries.big_o} entries"
                         )
 
             # 2. Peak live heap: caller allocations and temporary call arguments
@@ -2442,7 +2462,7 @@ class CostComposer:
                 return ComplexityClass.constant(), True, f"Container method 'clear' releases a fixed number of entries in O(1) time on fixed-size literal '{receiver_name or 'literal'}'"
             return ComplexityClass.linear(), True, f"Container method 'clear' releases every retained entry in O(n) time on built-in container '{receiver_name}'"
 
-        if receiver_type in ("dict", "set") and method_name in ("pop", "popitem", "remove", "setdefault"):
+        if receiver_type in ("dict", "set", COUNTER) and method_name in ("pop", "popitem", "remove", "setdefault"):
             return ComplexityClass.constant(), True, f"{receiver_type}.{method_name}() takes average O(1) time"
         if receiver_type == "deque" and method_name in ("pop", "popleft", "append", "appendleft"):
             return ComplexityClass.constant(), True, f"deque.{method_name}() operates at an end in O(1) time"
@@ -5186,6 +5206,14 @@ class CostComposer:
         self._sequence_operation_cache[id(call)] = result
         return result
 
+    def _counter_cost(self, site: CallSite) -> Optional[CounterCost]:
+        """Cost of a proven Counter construction or Counter-specific method."""
+        if site.unresolved_reason == "builtin:counter_constructor":
+            return self._counter_costs.constructor(site.caller_id, site.call_node)
+        if site.container_receiver is not None and site.container_receiver.kind == COUNTER:
+            return self._counter_costs.method(site.caller_id, site.call_node, site.callee_name)
+        return None
+
     def _scale_loop_call(
         self, site: CallSite, cost: ComplexityClass, multiplier: ComplexityClass
     ) -> ComplexityClass:
@@ -5505,6 +5533,12 @@ class CostComposer:
                 ComplexityClass.constant(),
                 "getattr() with a literal name and a statically proven lookup",
             )
+
+        counted = self._counter_cost(site)
+        if counted is not None:
+            if counted.time is None:
+                return ComplexityClass.unknown(counted.description), False, counted.description
+            return include_arguments(counted.time, counted.description)
 
         if site.unresolved_reason == "builtin:deque_constructor":
             call = site.call_node

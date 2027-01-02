@@ -20,7 +20,8 @@ UNPACKING = "unpacking"
 SET_OPERATOR = "set_operator"
 LIST_EQUALITY = "list_equality"
 SEQUENCE_OPERATOR = "sequence_operator"
-OPERAND_SIZED_OPERATIONS = frozenset({UNPACKING, SET_OPERATOR, LIST_EQUALITY, SEQUENCE_OPERATOR})
+COUNTER_ARITHMETIC = "counter_arithmetic"
+OPERAND_SIZED_OPERATIONS = frozenset({UNPACKING, SET_OPERATOR, LIST_EQUALITY, SEQUENCE_OPERATOR, COUNTER_ARITHMETIC})
 
 SET_OPERATORS = {ast.BitOr: "|", ast.BitAnd: "&", ast.Sub: "-", ast.BitXor: "^"}
 
@@ -242,6 +243,20 @@ def operator_costs(
         # The left set is updated by walking the right one.
         return right, CONSTANT_SIZE if isinstance(operator, ast.Sub) else right
     if isinstance(operator, ast.Sub):
+        return left, left
+    both = combine("sum", (left, right))
+    return both, both
+
+
+def counter_operator_costs(
+    operator: ast.operator, left: OperandSize, right: OperandSize
+) -> Tuple[OperandSize, OperandSize]:
+    """``(time, space)`` of ``collections.Counter`` arithmetic (issue #370).
+
+    ``&`` walks the left Counter only. The others walk both. The in-place forms
+    cost the same, because they scan the result for counts that are not positive.
+    """
+    if isinstance(operator, ast.BitAnd):
         return left, left
     both = combine("sum", (left, right))
     return both, both

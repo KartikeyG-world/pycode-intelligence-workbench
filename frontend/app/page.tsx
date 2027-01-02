@@ -17,12 +17,14 @@ import { ProvenanceDetails } from "@/components/ProvenanceDetails";
 import { ReportModal } from "@/components/ReportModal";
 import { StaleResultNotice, isAnalysisStale } from "@/components/StaleResultNotice";
 import { Navbar } from "@/components/Navbar";
+import { ProjectWorkspace } from "@/components/project/ProjectWorkspace";
 import { CODE_EXAMPLES, CodeExample } from "@/lib/examples";
 import { analyzeCode, checkBackendHealth, getHistoryDetail, getProjects, createProject, Project } from "@/lib/api";
 import { AnalyzeResponse } from "@/types/analysis";
 import {
   AlertTriangle,
   Code2,
+  FolderGit2,
   TrendingUp,
   Network,
   GitFork,
@@ -30,6 +32,7 @@ import {
 } from "lucide-react";
 
 export default function Home() {
+  const [workspaceMode, setWorkspaceMode] = useState<"single" | "project">("single");
   const [code, setCode] = useState(CODE_EXAMPLES[0].code);
   const [includeSource, setIncludeSource] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -364,11 +367,60 @@ export default function Home() {
         backendStatus={backendHealth}
         onOpenHistory={() => setIsHistoryOpen(true)}
         onOpenReport={() => setIsReportOpen(true)}
-        hasResult={!!analysisResult && analysisResult.success && !unsupported}
+        hasResult={workspaceMode === "single" && !!analysisResult && analysisResult.success && !unsupported}
       />
+
+      {/* Workspace Mode Bar */}
+      <div className="border-b border-zinc-800/80 bg-zinc-950/60">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2">
+          <div
+            role="group"
+            aria-label="Analysis workspace mode"
+            className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900 p-0.5"
+          >
+            <button
+              type="button"
+              aria-pressed={workspaceMode === "single"}
+              onClick={() => setWorkspaceMode("single")}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition ${
+                workspaceMode === "single"
+                  ? "bg-zinc-800 text-emerald-300 shadow-xs"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <Code2 className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Single File</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={workspaceMode === "project"}
+              onClick={() => setWorkspaceMode("project")}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition ${
+                workspaceMode === "project"
+                  ? "bg-zinc-800 text-emerald-300 shadow-xs"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              <FolderGit2 className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Project Workspace</span>
+            </button>
+          </div>
+          <span className="text-[11px] text-zinc-400">
+            {workspaceMode === "project"
+              ? "Bounded multi-module static analysis via /api/analyze/project"
+              : "Single-file static AST complexity analysis"}
+          </span>
+        </div>
+      </div>
 
       {/* Main Workspace */}
       <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
+        {workspaceMode === "project" ? (
+          <div className="lg:col-span-12">
+            <ProjectWorkspace />
+          </div>
+        ) : (
+          <>
         {/* Left Column: Monaco Code Editor */}
         <section className="lg:col-span-5 flex flex-col lg:sticky lg:top-20 lg:h-[calc(100vh-6rem)] h-[550px] sm:h-[650px]">
           <div className="mb-3 rounded-xl border border-zinc-800 bg-zinc-900/60 p-3 space-y-3">
@@ -652,6 +704,8 @@ export default function Home() {
             </div>
           )}
         </section>
+          </>
+        )}
       </main>
 
       {/* History Drawer Modal */}

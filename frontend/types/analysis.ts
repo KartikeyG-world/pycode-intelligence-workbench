@@ -602,3 +602,90 @@ export interface HistoryTrendsResponse {
   series: HistoryTrendSeries[];
   disclaimer: string;
 }
+
+// ============================================================================
+// Multi-File Project Analysis Contracts (backend/app/schemas/multi_module.py)
+// ============================================================================
+
+export interface ProjectFileInput {
+  path: string;
+  code: string;
+}
+
+export interface ProjectAnalyzeRequest {
+  schema_version: string;
+  files: ProjectFileInput[];
+  title?: string | null;
+  entrypoint?: string | null;
+  target_python_version?: string | null;
+}
+
+export type CrossModuleCallResolutionKind =
+  | "local"
+  | "cross_module"
+  | "external"
+  | "ambiguous"
+  | "unresolved";
+
+export interface CrossModuleCallEdge {
+  caller_module: string;
+  caller_id: string;
+  caller_qualified_name: string;
+  callee_module?: string | null;
+  callee_id?: string | null;
+  callee_name: string;
+  lineno: number;
+  col_offset: number;
+  is_resolved: boolean;
+  resolution_kind: CrossModuleCallResolutionKind;
+  unresolved_reason?: string | null;
+}
+
+export interface UnresolvedImportRecord {
+  module?: string;
+  symbol?: string;
+  level?: number;
+  line?: number;
+  reason?: string;
+  [key: string]: unknown;
+}
+
+export interface ProjectUnresolvedCallRecord {
+  module?: string;
+  caller_id?: string;
+  callee_name?: string;
+  line?: number;
+  resolution_kind?: string;
+  reason?: string | null;
+  [key: string]: unknown;
+}
+
+export interface ModuleAnalysisSummary {
+  path: string;
+  module_name: string;
+  is_package: boolean;
+  imported_local_modules: string[];
+  imported_external_modules: string[];
+  unresolved_imports: UnresolvedImportRecord[];
+  analysis: AnalyzeResponse;
+}
+
+export interface ProjectAnalyzeResponse {
+  schema_version: string;
+  success: boolean;
+  title: string;
+  file_count: number;
+  total_bytes: number;
+  total_ast_nodes: number;
+  time_complexity: string;
+  space_complexity: string;
+  confidence: string;
+  analysis_status: "COMPLETE" | "PARTIAL" | "UNSUPPORTED";
+  circular_imports: string[][];
+  cross_module_edges: CrossModuleCallEdge[];
+  unresolved_calls: ProjectUnresolvedCallRecord[];
+  modules: ModuleAnalysisSummary[];
+  limitations: string[];
+  provenance?: AnalysisProvenance | null;
+  error?: SyntaxErrorInfo | null;
+}

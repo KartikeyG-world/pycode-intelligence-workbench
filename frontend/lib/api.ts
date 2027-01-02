@@ -7,6 +7,8 @@ import {
   HistoryDeleteOutcome,
   HistoryTrendsRequest,
   HistoryTrendsResponse,
+  ProjectAnalyzeRequest,
+  ProjectAnalyzeResponse,
 } from "@/types/analysis";
 import { authHeaders } from "@/lib/auth";
 
@@ -24,10 +26,46 @@ async function jsonHeaders(): Promise<Record<string, string>> {
   return { "Content-Type": "application/json", ...(await authHeaders()) };
 }
 
+function formatValidationEntry(entry: unknown): string | null {
+  if (typeof entry === "string") {
+    return entry;
+  }
+  if (!entry || typeof entry !== "object") {
+    return null;
+  }
+  const record = entry as { loc?: unknown; msg?: unknown };
+  const rawMsg = typeof record.msg === "string" ? record.msg.trim() : "";
+  if (!rawMsg) {
+    return null;
+  }
+  const cleanedMsg = rawMsg.replace(/^Value error,\s*/i, "");
+  if (Array.isArray(record.loc)) {
+    const locParts = record.loc
+      .filter((part): part is string | number => typeof part === "string" || typeof part === "number")
+      .filter((part, index) => !(index === 0 && part === "body"));
+    if (locParts.length > 0) {
+      return `${locParts.join(".")}: ${cleanedMsg}`;
+    }
+  }
+  return cleanedMsg;
+}
+
 async function readErrorDetail(response: Response, fallback: string): Promise<string> {
   try {
     const data = await response.json();
-    return data?.detail || fallback;
+    const detail = data?.detail;
+    if (typeof detail === "string" && detail.trim()) {
+      return detail;
+    }
+    if (Array.isArray(detail)) {
+      const messages = detail
+        .map(formatValidationEntry)
+        .filter((msg): msg is string => Boolean(msg));
+      if (messages.length > 0) {
+        return messages.join(" ");
+      }
+    }
+    return fallback;
   } catch {
     return fallback;
   }
@@ -95,6 +133,35 @@ export async function analyzeCode(
 
   if (!response.ok) {
     const detail = await readErrorDetail(response, "Network request failed");
+    throw new Error(detail);
+  }
+
+  return response.json();
+}
+
+export async function analyzeProject(
+  request: ProjectAnalyzeRequest
+): Promise<ProjectAnalyzeResponse> {
+  const response = await fetch(`${API_BASE}/analyze/project`, {
+    method: "POST",
+    headers: await jsonHeaders(),
+    body: JSON.stringify(request),
+  });
+
+  if (response.status === 401) {
+    throw new AuthenticationRequiredError("Sign in to analyze multi-file projects.");
+  }
+
+  if (response.status === 413) {
+    const detail = await readErrorDetail(
+      response,
+      "Project request exceeds the maximum allowed payload size."
+    );
+    throw new Error(detail);
+  }
+
+  if (!response.ok) {
+    const detail = await readErrorDetail(response, "Project analysis request failed.");
     throw new Error(detail);
   }
 

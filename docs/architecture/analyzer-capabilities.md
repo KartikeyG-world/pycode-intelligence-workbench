@@ -201,7 +201,7 @@ If a local variable shares its name with an indexed function, the name is record
 A non-call attribute access runs a property accessor only when `obj` is an instance of a class whose lookup order reaches a built-in `@property` of that name: `obj.value` runs the getter, `obj.value = x` the setter and `del obj.value` the deleter. `PropertyResolver` (`backend/app/analyzers/property_resolution.py`) resolves the receiver first and then looks the member up through that receiver's class hierarchy; the attribute name alone never selects an accessor, and nothing is executed or imported. A resolved accessor is composed like any other call, so its cost is multiplied by the enclosing loops, and the cost evidence says when a setter or deleter was resolved.
 
 - **Receiver evidence** (flow-insensitive per scope: *every* binding of the name must agree on one class): the first parameter of an instance method (`self`), a parameter or local annotated with a class name (plain or quoted), a constructor call `Cls(...)` of a class with no `__new__`, metaclass or unknown class decorator, and aliases of those. Any other binding of the name (destructuring, `for`/`with`/`except` targets, imports, augmented assignment, walrus, `del`, `match` captures, nested `def`/`class`, differing classes) removes the evidence. Names bound by an enclosing comprehension, immediately invoked lambda or class body, free variables of nested functions, and module names redeclared `global` elsewhere carry no evidence.
-- **Hierarchy**: the member is found along the receiver class's C3 order when every base is a unique, unconditional source class (or `object`). A base that is imported, computed, shadowed or redefined makes the hierarchy incomplete: a member found on a class *before* the unknown part still resolves, otherwise the access is unresolved. A subclass binding of the member makes a *declared* receiver (annotation or `self`) ambiguous, including through a sibling base listed ahead in multiple inheritance; constructor receivers are exact and ignore subclasses. `typing.Protocol` annotations never prove an accessor.
+- **Hierarchy**: the member is found along the receiver class's C3 order when every base is a unique, unconditional source class (or `object`). A base that is imported, computed, shadowed or redefined makes the hierarchy incomplete: a member found on a class *before* the unknown part still resolves, otherwise the access is unresolved. A subclass binding of the member makes a *declared* receiver (annotation or `self`) ambiguous, including through a sibling base listed ahead in multiple inheritance; constructor receivers are exact and ignore subclasses. A `typing.Protocol` annotation never proves an accessor or a container member: protocols are not part of the receiver evidence described in §7.4.
 - **Member**: an accessor resolves only when the class body binds the name with exactly one built-in `@property` getter (proven with `resolve_origin`, so a user-defined or aliased `property` does not count) and, for writes and deletions, at most one `@name.setter`/`@name.deleter` of that kind. Plain methods, literal class attributes and a property without that accessor run nothing. `@name.getter`, repeated or conditional definitions, other decorators and non-literal assignments in the body leave the access unresolved. So does an override of the method that intercepts it: `__getattribute__` for reads, `__setattr__` (or a `frozen` dataclass) for writes, `__delattr__` (or a `frozen` dataclass) for deletions.
 - **Access kinds**: assignment targets include annotated assignments with a value, unpacking, `for` and comprehension targets and `with ... as` targets. A bare annotation (`obj.value: int`) assigns nothing. `obj.value += x` runs the getter, then `x`, then the setter. `Class.value` and `cls.value` in a `classmethod` act on the property object and run nothing. Zero-argument `super().value` resolves a read to the next class in a single-inheritance chain; assigning or deleting through `super()` raises, so it runs nothing.
 - **Unresolved accesses**: if the source defines an accessor of the needed kind with that name but the receiver or member cannot be established, one unresolved site is recorded (`unresolved_reason = "unresolved_property:{name}:{code}"`, codes such as `unproven_receiver`, `ambiguous_receiver`, `possible_override`, `incomplete_hierarchy`, `custom_descriptor`, `custom_setattr`, `class_patched`). It is an unresolved cost: the scope becomes `PARTIAL` with `LOW` confidence and keeps its known partial work; it is never expanded into one edge per same-named accessor. A class member replaced after definition (`Cls.value = ...`, `setattr`/`delattr`/`del` on a class) unresolves every access to that name. Recursion that passes through an accessor is also unresolved, because no call expression carries arguments for a recurrence.
@@ -566,6 +566,65 @@ cost model and associated sort/copy/insert operation hints. In particular,
 list index-based pop shifts differ from dictionary and set removal (average
 constant time under the usual hashing assumptions). The analyzer does not
 execute user code or constructors to establish a receiver.
+
+
+Abstract container interfaces are modelled as contracts, not as data
+structures. A proven annotation origin for `collections.abc` `Sequence`,
+`MutableSequence`, `Mapping`, `MutableMapping`, `Set` or `MutableSet` (and the
+matching `typing` aliases) establishes that the operation exists. No bound is claimed for
+any of them: a conforming implementation may override `count`, `index`,
+`insert`, `remove`, `reverse`, `append`, `add`, `get`, `setdefault`, `pop` or
+`keys`, so every interface operation stays unresolved and the scope becomes
+`PARTIAL` with a reason that names the interface. The call also stays in the
+call graph's unresolved list, so a module with one of these calls is never
+reported as call-graph complete.
+`collections.abc` `Set` and `MutableSet` declare no `copy`, so `copy` is not
+interface evidence at all.
+
+A local value assigned to an annotated name is not trusted either, and that is a
+deliberate tradeoff rather than an oversight: `xs: MutableSequence[int] = []`
+followed by `xs.append(1)` stays unresolved even though the list is visible on
+that line, because the same name may also hold the parameter the caller passed,
+or a later assignment. Trading that precision for a cost that cannot be wrong is
+the point of this model.
+
+Three expression paths stay outside this evidence and are handled by the
+existing scanners, so an abstract annotation alone does not make them
+unresolved: a subscript `x[0]`, a membership test `k in x`, and iteration
+`for y in x`. Each can still return a concrete or linear answer. Bringing them
+under this evidence is separate work.
+
+Evidence is withdrawn when the annotation name is shadowed, and when a visible
+source subclass of the interface exists: a plain one, one that reaches it
+through an import alias or a generic base such as `S[int]`, or one that derives a
+narrower interface of the same family such as `MutableSequence` where `Sequence`
+is annotated. A base reached through a module-level alias (`Base = Sequence`,
+then `class Window(Base)`) is not detected, so the annotation keeps its evidence,
+and neither is a base that is not a name or an attribute chain, such as a call.
+Built-in generic annotations keep their concrete bounds. Tests:
+`backend/tests/test_abstract_container_evidence.py`.
+
+An annotation is resolved where Python evaluates it: a parameter or return
+annotation in the scope that encloses the `def` - the module, a method's class
+body, or the enclosing function - and a local variable annotation in its own
+function body. The root of the expression is the name that decides it, so
+`t.Sequence` and `t.Sequence[int]` stand or fall with `t`. Every binding form of
+that name withdraws the evidence: a parameter, an assignment, a `for`, `with` or
+`except` target, an import, a nested `def` or `class`, an assignment expression,
+`global`/`nonlocal`, `del`, or a `match` capture. So does a rebinding later in
+the same scope, which errs toward unresolved. A quoted forward reference, a union
+such as `Sequence[int] | None`, a call or a tuple is not followed and proves
+nothing.
+
+A class body is its own namespace. A name the class body binds - an import, an
+assignment, a `def` or `class` name, a loop, `with` or `except` target, an
+assignment expression, `del` or a `match` capture - is what a method's annotation
+sees. A name the class body only annotates binds no value there, but it still
+belongs to the class body for Python's lookup, so it is resolved in the class
+body's own namespace and then the module, never in the function that contains
+the class. A name the class body does not
+mention at all is looked up in the enclosing function and then the module, which
+is the closure a class body inside a function has.
 
 ### 7.5 Operand-sized operations without a call
 

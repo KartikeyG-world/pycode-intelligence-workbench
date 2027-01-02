@@ -4,6 +4,8 @@ from typing import List, Dict, Any, Optional, Set, Tuple
 from app.analyzers.function_index import FunctionIndex, iter_scope_nodes
 from app.analyzers.generator_delegation import AsyncBound, DelegationResolver, fixed_range_count
 from app.analyzers.iterator_state import IteratorBound, collect_iterator_bounds
+from app.analyzers.zip_bounds import ZipBound, collect_zip_bounds
+from app.analyzers.container_receivers import ContainerReceivers
 from app.analyzers.helper_progress import HelperProgress, HelperProgressResolver, Update
 
 
@@ -34,10 +36,12 @@ class LoopInfo:
         column: int = 0,
         async_bound: Optional[AsyncBound] = None,
         iterator_bound: Optional[IteratorBound] = None,
+        zip_bound: Optional[ZipBound] = None,
         helper_updates: Tuple[Update, ...] = (),
     ):
         self.async_bound = async_bound
         self.iterator_bound = iterator_bound
+        self.zip_bound = zip_bound
         # The proof of a while bound that relies on helpers (see helper_progress).
         self.helper_updates = helper_updates
 
@@ -97,6 +101,13 @@ class LoopInfo:
                 bound_provenance=self.iterator_bound.provenance,
                 bound_limitations=list(self.iterator_bound.limitations),
             )
+        if self.zip_bound:
+            result.update(
+                bound_status=self.zip_bound.status,
+                iteration_bound=self.zip_bound.count,
+                bound_provenance=self.zip_bound.provenance,
+                bound_limitations=list(self.zip_bound.limitations),
+            )
         if self.helper_updates:
             result["helper_updates"] = [update.to_dict() for update in self.helper_updates]
 
@@ -146,6 +157,7 @@ class LoopAnalyzer:
         module_tree: Optional[ast.Module] = None,
         async_bounds: Optional[Dict[ast.expr, AsyncBound]] = None,
         iterator_bounds: Optional[Dict[ast.expr, IteratorBound]] = None,
+        zip_bounds: Optional[Dict[ast.expr, ZipBound]] = None,
     ) -> List[LoopInfo]:
         self.loops = []
         self._loop_counter = 0
@@ -169,6 +181,12 @@ class LoopAnalyzer:
                 and any(isinstance(n, ast.ClassDef) for n in module.body)):
             index = FunctionIndex.from_ast(module)
             self._iterator_bounds = collect_iterator_bounds(index, DelegationResolver(index))
+
+        self._zip_bounds = zip_bounds if zip_bounds is not None else {}
+        if (zip_bounds is None and isinstance(module, ast.Module)
+                and any(isinstance(n, ast.Name) and n.id == "zip" for n in ast.walk(tree))):
+            index = FunctionIndex.from_ast(module)
+            self._zip_bounds = collect_zip_bounds(index, ContainerReceivers(index))
 
         scope_key = id(tree)
         if scope_key in self._scope_shadow_cache:
@@ -359,6 +377,7 @@ class LoopAnalyzer:
             dependent_degree=dep_deg,
             has_break=has_break,
             iterator_bound=iterator,
+            zip_bound=self._zip_bounds.get(node.iter),
         )
 
     def iteration_info(self, iterable: ast.expr, outer_vars: List[str]) -> LoopInfo:
@@ -380,6 +399,10 @@ class LoopAnalyzer:
         self, iter_node: ast.AST, outer_vars: List[str]
     ) -> Tuple[str, str, str, str, bool, float]:
         iterable_str = ast.unparse(iter_node) if hasattr(ast, "unparse") else "iterable"
+
+        zipped = self._zip_bounds.get(iter_node)
+        if zipped is not None:
+            return self._inspect_zip(zipped, iterable_str, outer_vars)
 
         # Check if iter_node is range(...)
         if isinstance(iter_node, ast.Call):
@@ -483,6 +506,27 @@ class LoopAnalyzer:
             return "constant", "O(1)", "Iterating over constant collection.", iterable_str, False, 0.0
 
         return "n", "O(n)", f"Iterating over elements of collection '{symbol}'.", iterable_str, False, 1.0
+
+    def _inspect_zip(
+        self, bound: ZipBound, iterable_str: str, outer_vars: List[str]
+    ) -> Tuple[str, str, str, str, bool, float]:
+        """Classify a ``zip`` by its smallest proven input."""
+        notes = "".join(f" {note}" for note in bound.limitations)
+        if bound.count is not None:
+            qualifier = "at most" if bound.limitations else "exactly"
+            reasoning = f"'{iterable_str}' yields {qualifier} {bound.count} items ({bound.provenance}).{notes}"
+            return "constant", "O(1)", reasoning, iterable_str, False, 0.0
+
+        candidates = [self._inspect_for_iterable(node, outer_vars) for node in bound.sized]
+        candidates = [c for c in candidates if c[0] != "unknown"]
+        if not candidates:
+            reason = notes or " No zip() input has a bound that can be classified."
+            return "unknown", "Unknown", f"Iteration over '{iterable_str}' is unresolved:{reason}", iterable_str, False, 1.0
+        # Every candidate is an upper bound. Take the lowest degree, and prefer
+        # one that does not change with an outer loop.
+        symbol, big_o, _, source, dependent, degree = min(candidates, key=lambda c: (c[5], c[4]))
+        reasoning = f"'{iterable_str}' stops with its shortest input, so '{source}' bounds it.{notes}"
+        return symbol, big_o, reasoning, iterable_str, dependent, degree
 
     def _is_proven_len_call(self, node: ast.AST) -> bool:
         """True only for len(<name>) where `len` still refers to the builtin.

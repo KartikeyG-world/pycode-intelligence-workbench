@@ -273,6 +273,7 @@ Loop Structure
 | Linear `for` | `for x in arr:` / `for i in range(n):` | $O(n)$ | `test_complexity_analyzer.py::test_single_loop_linear` |
 | Dependent Triangular | `for i in range(n): for j in range(i):` | $O(n^2)$ | `test_recurrence_regression.py::test_dependent_triangular_loop` |
 | Dependent Quadratic | `for i in range(n): for j in range(i * i):` | $O(n^3)$ | `test_recurrence_regression.py::test_dependent_quadratic_loop` |
+| `zip` of proven inputs | `for x, y in zip(a, [1, 2]):` | Shortest proven input (§5.1.2) | `test_zip_loop_bounds.py` |
 | Multi-variable Sum | `for i in range(n + m):` | $O(n+m)$ | `test_recurrence_regression.py::test_multivariate_sum_loop` |
 | Nested Loops | Sequential independent loops vs nested loops | $O(n \times m)$ or $O(n^k)$ | `test_complexity_analyzer.py::test_nested_loops_quadratic` |
 | Halving `while` | `while n > 1: n //= 2` (or `/=`, `>>=`) | $O(\log n)$ | `test_complexity_analyzer.py::test_halving_while_loop_logarithmic` |
@@ -299,6 +300,18 @@ When a loop calls a local helper that changes a condition variable through `nonl
 A division or multiplication on every iteration gives $O(\log n)$, otherwise a fixed step gives $O(n)$. The loop entry then has a `helper_updates` list (`helper`, `helper_line`, `update`, `update_line`, `every_iteration`), and the cost evidence names the helper and its update.
 
 If the proof fails, the loop's bound is `Unknown`, the scope is `PARTIAL`, and the reasoning gives the first condition that failed. The same applies when the loop never writes its counter itself and only calls helpers that update some other `nonlocal`/`global` name. Values returned by a helper (`n = half(n)`), helpers that call other helpers, and attribute counters (`self.n`) are not modelled. The proof assumes that the counter behaves like an ordinary number and that no other thread writes to it.
+
+#### 5.1.2 Loops over `zip`
+
+`zip` stops with its shortest input, so each proven input bounds the whole loop. `backend/app/analyzers/zip_bounds.py` applies this to `for` statements and comprehension clauses when `zip` is the unshadowed built-in:
+
+- **Every length known:** displays, string literals, constant `range` calls, nested `zip`, and `enumerate`, `reversed`, `sorted`, `list`, `tuple` or `iter` over them give an exact count.
+- **Some length known:** the smallest known count is an upper bound, and a limitation says that another input may be shorter.
+- **Only symbolic sizes proven:** a container with receiver evidence or a symbolic `range` gives an upper bound. The input of lowest degree is used.
+- **Plain names without evidence:** these keep the general input model, as in `for x in a`.
+- **No input with a proven finite length** (only generators, `*rows`, or results of unknown calls): the loop is unresolved and the analysis is `PARTIAL`.
+
+`strict=True` raises `ValueError` when the lengths differ. Unless all lengths are known and equal, the minimum stays an upper bound and a limitation reports the possible exception. Each loop reports `bound_status`, `iteration_bound`, `bound_provenance` and `bound_limitations`. Nothing is iterated to find a length.
 
 ### 5.2 Break Statement Handling
 

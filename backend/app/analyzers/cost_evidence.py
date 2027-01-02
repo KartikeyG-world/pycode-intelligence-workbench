@@ -443,6 +443,8 @@ def _loop_evidence(cost: "FunctionCost", loop: LoopInfo) -> CostEvidence:
         limitations.extend(loop.async_bound.limitations)
     if loop.iterator_bound:
         limitations.extend(loop.iterator_bound.limitations)
+    if loop.zip_bound:
+        limitations = _clip_list(limitations + list(loop.zip_bound.limitations))
     if loop.loop_type == "async_for" and unknown_bound:
         limitations = _clip_list(
             limitations

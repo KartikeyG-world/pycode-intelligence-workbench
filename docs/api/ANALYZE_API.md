@@ -587,9 +587,9 @@ Early SyntaxErrorInfo Return
    - **Neither `ComplexityAnalyzer` nor `UnifiedMetricsPipeline` is invoked.**
    - While the Pydantic response model defines default values (`scope_metrics = []` and `project_metrics = null`), the metrics pipeline does not execute on failed parses.
 3. **Database Persistence Distinction**:
-   - `scope_metrics` and `project_metrics` are computed dynamically on each request and serialized into the HTTP response.
-   - They are **not persisted** to `AnalysisResult` in the relational database.
-   - Responses retrieved from the history endpoint (`GET /api/history/{submission_id}`) omit these fields (returning them as `[]` and `null`).
+   - `scope_metrics` and `project_metrics` are computed on each request and serialized into the HTTP response.
+   - They are saved with the analysis result, inside `AnalysisResult.comparison_snapshot` and `AnalysisResult.analysis_snapshot`.
+   - `GET /api/history/{submission_id}` returns the stored values without recomputing them, and reports whether they can be trusted in `metrics_status`. See [Analysis History API](ANALYSIS_HISTORY_API.md#stored-metrics-status).
 
 ---
 

@@ -250,7 +250,7 @@ export const ProjectCorrelationSection: React.FC<ProjectCorrelationSectionProps>
           </span>
         </div>
         <p className="text-xs text-zinc-500 font-mono">
-          Correlation metrics are not available for this historical analysis record (predates Phase 1B.2 metrics integration).
+          Correlation metrics are not available for this historical analysis record.
         </p>
       </div>
     );

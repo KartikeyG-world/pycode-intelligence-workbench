@@ -1,6 +1,9 @@
 """Regression tests for conservative inherited-method call resolution."""
 
+import pytest
+
 from app.analyzers.call_graph import CallGraph
+from app.analyzers.complexity_analyzer import ComplexityAnalyzer
 from app.analyzers.function_index import FunctionIndex
 
 
@@ -325,3 +328,157 @@ def invoke(value: Child):
         assert site.is_resolved
         assert not site.is_builtin
         assert site.callee_id == _method(index, f"Base.{name}").func_id
+
+
+_EXPLICIT_SUPER = """
+class Base:
+    def run(self):
+        return 1
+
+class Middle(Base):
+    def run(self):
+        return 2
+
+class Child(Middle):
+    def run(self):
+        return {call}.run()
+"""
+
+
+def _super_site(source, caller="Child.run"):
+    index = FunctionIndex.from_ast(__import__("ast").parse(source))
+    return index, _site_for(CallGraph(index), caller, "run")
+
+
+@pytest.mark.parametrize("call", ["super()", "super(Child, self)"])
+def test_explicit_super_resolves_like_zero_argument_super(call):
+    index, site = _super_site(_EXPLICIT_SUPER.format(call=call))
+
+    assert site.is_resolved
+    assert site.callee_id == _method(index, "Middle.run").func_id
+
+
+def test_explicit_super_resolves_in_a_classmethod():
+    index, site = _super_site("""
+class Base:
+    @classmethod
+    def run(cls):
+        return 1
+
+class Child(Base):
+    @classmethod
+    def run(cls):
+        return super(Child, cls).run()
+""")
+
+    assert site.is_resolved
+    assert site.callee_id == _method(index, "Base.run").func_id
+
+
+def test_explicit_super_leaves_no_call_site_for_super_itself():
+    index = FunctionIndex.from_ast(
+        __import__("ast").parse(_EXPLICIT_SUPER.format(call="super(Child, self)"))
+    )
+
+    assert all(site.callee_name != "super" for site in CallGraph(index).call_sites)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "super(Middle, self)",
+        "super(Base, self)",
+        "super(Other, self)",
+        "super(Child, other)",
+        "super(type(self), self)",
+        "super(Child)",
+        "super(Child, *args)",
+    ],
+)
+def test_unsupported_explicit_super_stays_unresolved(call):
+    _, site = _super_site(_EXPLICIT_SUPER.format(call=call))
+
+    assert not site.is_resolved
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "self = other\n        return super(Child, self).run()",
+        "Child = Middle\n        return super(Child, self).run()",
+        "return [super(Child, self).run() for self in other]",
+        "return (lambda self: super(Child, self).run())(other)",
+    ],
+)
+def test_explicit_super_with_a_rebound_name_stays_unresolved(body):
+    _, site = _super_site(f"""
+class Base:
+    def run(self):
+        return 1
+
+class Child(Base):
+    def run(self, other=None):
+        {body}
+""")
+
+    assert not site.is_resolved
+
+
+@pytest.mark.parametrize(
+    "prefix, bases",
+    [
+        ("super = object\n", "Base"),
+        ("from elsewhere import Mixin\n", "Base, Mixin"),
+    ],
+)
+def test_explicit_super_respects_shadowing_and_multiple_inheritance(prefix, bases):
+    _, site = _super_site(prefix + f"""
+class Base:
+    def run(self):
+        return 1
+
+class Child({bases}):
+    def run(self):
+        return super(Child, self).run()
+""")
+
+    assert not site.is_resolved
+
+
+@pytest.mark.parametrize("call", ["super()", "super(Child, self)"])
+def test_explicit_super_composes_the_same_cost(call):
+    tree = __import__("ast").parse(f"""
+class Base:
+    def run(self, items):
+        total = 0
+        for item in items:
+            total += item
+        return total
+
+class Child(Base):
+    def run(self, items):
+        return {call}.run(items)
+""")
+    result = ComplexityAnalyzer().analyze(tree)
+    costs = [f["time_complexity"] for f in result.function_analyses if f["name"] == "run"]
+
+    assert costs == ["O(n)", "O(n)"]
+
+
+@pytest.mark.parametrize("call", ["super()", "super(Child, self)"])
+def test_explicit_super_property_read_resolves_to_the_base_getter(call):
+    index = FunctionIndex.from_ast(__import__("ast").parse(f"""
+class Base:
+    @property
+    def size(self):
+        return 1
+
+class Child(Base):
+    def run(self):
+        return {call}.size
+"""))
+    graph = CallGraph(index)
+    caller = _method(index, "Child.run").func_id
+    sites = [s for s in graph.call_sites if s.caller_id == caller]
+
+    assert [(s.is_resolved, s.property_access) for s in sites] == [(True, "getter")]

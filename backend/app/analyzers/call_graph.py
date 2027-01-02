@@ -1,7 +1,10 @@
 import ast
 from collections import deque
+from dataclasses import dataclass
 from typing import Dict, Any, Iterator, List, Optional, Set, Tuple
 from app.analyzers.function_index import (
+    BUILTIN_OPERATIONS,
+    ClassInfo,
     FunctionIndex,
     FunctionInfo,
     TRUSTED_CLASS_DECORATORS,
@@ -12,11 +15,13 @@ from app.analyzers.function_index import (
     iter_binding_nodes,
 )
 from app.analyzers.property_resolution import (
+    CallablePropertyReturn,
     PropertyResolver,
     unresolved_reason_code,
 )
 
 from app.analyzers.generator_delegation import AsyncBound, Delegation, DelegationResolver
+from app.analyzers.iterator_state import collect_iterator_bounds
 
 from app.analyzers.container_receivers import BUILTIN_CONTAINER_METHODS, ContainerReceivers, Receiver
 
@@ -26,6 +31,17 @@ def _in_async_loop(loops: List[ast.AST]) -> bool:
         isinstance(loop, ast.AsyncFor) or (isinstance(loop, ast.comprehension) and loop.is_async)
         for loop in loops
     )
+
+
+@dataclass(frozen=True)
+class PropertyLambdaCall:
+    """Invocation of a statically proven lambda returned by a property getter."""
+
+    getter: FunctionInfo
+    lambda_node: ast.Lambda
+    receiver_cls: Optional[ClassInfo] = None
+    receiver_exact: bool = False
+    unresolved_reason: Optional[str] = None
 
 
 class CallSite:
@@ -54,6 +70,10 @@ class CallSite:
         container_receiver: Optional[Receiver] = None,
         delegation: Optional[Delegation] = None,
         property_access: Optional[str] = None,
+        via_property_callable: bool = False,
+        lexical_scope_id: Optional[str] = None,
+        enclosing_lambda: Optional[ast.Lambda] = None,
+        property_lambda: Optional[PropertyLambdaCall] = None,
     ):
         self.caller_id = caller_id
         self.callee_id = callee_id
@@ -78,6 +98,10 @@ class CallSite:
         self.container_receiver = container_receiver
         self.is_in_async_loop = is_in_async_loop
         self.enclosing_loops: Tuple[ast.AST, ...] = ()
+        self.via_property_callable = via_property_callable
+        self.lexical_scope_id = lexical_scope_id
+        self.enclosing_lambda = enclosing_lambda
+        self.property_lambda = property_lambda
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -130,6 +154,10 @@ class CallGraph:
         self.container_receivers = ContainerReceivers(function_index)
         self.delegation_resolver = DelegationResolver(function_index)
         self.async_bounds: Dict[ast.expr, AsyncBound] = {}
+        # Loops and comprehension clauses that repeat each eagerly evaluated
+        # list/set/dict comprehension, outermost first.
+        self.comprehension_loops: Dict[ast.expr, Tuple[ast.AST, ...]] = {}
+        self.iterator_bounds = collect_iterator_bounds(function_index, self.delegation_resolver)
         self.call_sites: List[CallSite] = []
         self.adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}
         self.reverse_adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}
@@ -140,6 +168,7 @@ class CallGraph:
         self.dynamic_class_definitions: List[Dict[str, Any]] = []
         # Resolves attribute accesses to the user code they run.
         self.property_resolver = PropertyResolver(self.index)
+        self.invoked_property_lambdas: Set[int] = set()
         self.sccs: List[List[str]] = []
         self.recursion_components: List[RecursionComponent] = []
         self.func_to_scc: Dict[str, int] = {}
@@ -267,12 +296,15 @@ class CallGraph:
                     self.visit(node.generators[0].iter)
 
             def visit_ListComp(self, node: ast.ListComp):
+                self.outer.comprehension_loops[node] = tuple(loop_stack)
                 self._visit_comprehension_construct(node.generators, [node.elt])
 
             def visit_SetComp(self, node: ast.SetComp):
+                self.outer.comprehension_loops[node] = tuple(loop_stack)
                 self._visit_comprehension_construct(node.generators, [node.elt])
 
             def visit_DictComp(self, node: ast.DictComp):
+                self.outer.comprehension_loops[node] = tuple(loop_stack)
                 self._visit_comprehension_construct(node.generators, [node.key, node.value])
 
             # Decorator expressions and default argument expressions evaluate at definition time in the enclosing scope
@@ -449,23 +481,36 @@ class CallGraph:
 
             def _record_accessor(self, node: ast.expr, accessor: FunctionInfo, kind: str = "getter"):
                 """A resolved edge to the function an attribute access runs."""
+                self._record_accessor_with_loops(node, accessor, kind, loop_stack)
+
+            def _record_accessor_with_loops(
+                self,
+                node: ast.expr,
+                accessor: FunctionInfo,
+                kind: str,
+                loops: List[ast.AST],
+                *,
+                via_property_callable: bool = False,
+            ):
+                """A resolved edge to the function an attribute access runs."""
                 site = CallSite(
                     caller_id=caller_id,
                     callee_id=accessor.func_id,
                     callee_name=accessor.name,
                     lineno=node.lineno,
                     col_offset=node.col_offset,
-                    is_in_loop=bool(loop_stack),
-                    loop_depth=len(loop_stack),
+                    is_in_loop=bool(loops),
+                    loop_depth=len(loops),
                     enclosing_loop_id=(
-                        f"loop@{getattr(loop_stack[-1], 'lineno', node.lineno)}" if loop_stack else None
+                        f"loop@{getattr(loops[-1], 'lineno', node.lineno)}" if loops else None
                     ),
                     is_resolved=True,
                     property_access=kind,
+                    via_property_callable=via_property_callable,
                 )
-                if _in_async_loop(loop_stack):
+                if _in_async_loop(loops):
                     site.is_in_async_loop = True
-                    site.enclosing_loops = tuple(loop_stack)
+                    site.enclosing_loops = tuple(loops)
                 self.outer.call_sites.append(site)
                 self.outer.adj_list.setdefault(caller_id, set()).add(accessor.func_id)
                 self.outer.reverse_adj_list.setdefault(accessor.func_id, set()).add(caller_id)
@@ -549,6 +594,12 @@ class CallGraph:
 
             def visit_Call(self, node: ast.Call):
                 immediate_lambdas.update(id(lam) for lam in _immediately_invoked_lambdas(node))
+                proof = self.outer.iterator_bounds.get(node)
+                if proof is not None and proof.count is not None:
+                    # Proven constant construction and iteration with literal
+                    # arguments: there is no unresolved call to record.
+                    self.generic_visit(node)
+                    return
                 callee_info, unresolved_reason = self.outer.index.resolve_call(caller_id, node)
                 lookups = self.outer.property_resolver
                 # ``getattr(obj, "name")(...)`` calls the proven method.
@@ -661,6 +712,321 @@ class CallGraph:
                     or receiver is not None
                 )
 
+                active_property_lambdas: Set[int] = set()
+
+                def _collect_lambda_targets(
+                    prop_callable: CallablePropertyReturn,
+                    seen_lambdas: Set[int],
+                ) -> Tuple[Dict[str, Tuple[FunctionInfo, int, Optional[ast.Call]]], Optional[str]]:
+                    """Resolve user functions/methods/properties and detect unresolved calls in a lambda."""
+                    lam = prop_callable.target_lambda
+                    assert lam is not None
+                    getter = prop_callable.getter
+                    resolver = self.outer.property_resolver
+                    self_name = prop_callable.self_name
+                    r_cls = prop_callable.receiver_cls
+                    r_exact = prop_callable.receiver_exact
+                    resolved_targets: Dict[str, Tuple[FunctionInfo, int, Optional[ast.Call]]] = {}
+                    unresolved: Optional[str] = None
+
+                    def add_target(fn: FunctionInfo, extra_depth: int, call_node_ref: Optional[ast.Call]) -> None:
+                        prev = resolved_targets.get(fn.func_id)
+                        if prev is None or extra_depth > prev[1]:
+                            resolved_targets[fn.func_id] = (fn, extra_depth, call_node_ref)
+
+                    def walk_expr(
+                        expr: ast.AST,
+                        shadowed_names: Set[str],
+                        extra_depth: int,
+                        parent_node: Optional[ast.AST] = None,
+                    ) -> None:
+                        nonlocal unresolved
+                        if isinstance(expr, ast.Lambda):
+                            for d in expr.args.defaults + [kd for kd in expr.args.kw_defaults if kd is not None]:
+                                walk_expr(d, shadowed_names, extra_depth, expr)
+                            return
+                        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                            is_gen = isinstance(expr, ast.GeneratorExp)
+                            gen_consumed = is_gen and (
+                                any(g.is_async for g in expr.generators)
+                                or (
+                                    isinstance(parent_node, ast.Call)
+                                    and isinstance(parent_node.func, ast.Name)
+                                    and parent_node.func.id in ("list", "set", "tuple", "sum", "sorted", "min", "max", "all", "any")
+                                )
+                            )
+                            if is_gen and not gen_consumed:
+                                walk_expr(expr.generators[0].iter, shadowed_names, extra_depth, expr)
+                                return
+                            comp_shadow = set(shadowed_names)
+                            comp_depth = extra_depth
+                            for gen in expr.generators:
+                                walk_expr(gen.iter, comp_shadow, comp_depth, expr)
+                                comp_depth += 1
+                                for n in ast.walk(gen.target):
+                                    if isinstance(n, ast.Name):
+                                        comp_shadow.add(n.id)
+                                for if_expr in gen.ifs:
+                                    walk_expr(if_expr, comp_shadow, comp_depth, expr)
+                            if isinstance(expr, ast.DictComp):
+                                walk_expr(expr.key, comp_shadow, comp_depth, expr)
+                                walk_expr(expr.value, comp_shadow, comp_depth, expr)
+                            else:
+                                walk_expr(expr.elt, comp_shadow, comp_depth, expr)
+                            return
+                        if isinstance(expr, ast.Attribute):
+                            is_call_f = isinstance(parent_node, ast.Call) and parent_node.func is expr
+                            if not is_call_f:
+                                if (
+                                    isinstance(expr.value, ast.Name)
+                                    and self_name is not None
+                                    and expr.value.id == self_name
+                                    and self_name not in shadowed_names
+                                ):
+                                    acc = resolver.resolve_on_receiver(
+                                        r_cls, expr.attr, exact=r_exact, kind=resolver.access_kind(expr)
+                                    )
+                                else:
+                                    acc = resolver.resolve(getter.func_id, expr, frozenset(shadowed_names))
+                                if acc.is_resolved and acc.accessor is not None:
+                                    add_target(acc.accessor, extra_depth, None)
+                                elif acc.is_unresolved and unresolved is None:
+                                    unresolved = unresolved_reason_code(expr.attr, acc.reason)
+                            walk_expr(expr.value, shadowed_names, extra_depth, expr)
+                            return
+                        if isinstance(expr, ast.Call):
+                            for ilam in _immediately_invoked_lambdas(expr):
+                                ilam_params = PropertyResolver._lambda_param_names(ilam)
+                                walk_expr(ilam.body, shadowed_names | ilam_params, extra_depth, ilam)
+                            if isinstance(expr.func, ast.Name):
+                                cname = expr.func.id
+                                if cname in shadowed_names:
+                                    if unresolved is None:
+                                        unresolved = f"shadowed_name:{cname}"
+                                elif (target := resolver.resolve_proven_function(getter.func_id, cname)) is not None:
+                                    add_target(target, extra_depth, expr)
+                                elif resolver._is_unshadowed_safe_builtin(getter.func_id, cname) and cname in BUILTIN_OPERATIONS:
+                                    if any(isinstance(a, ast.Starred) for a in expr.args) or any(
+                                        kw.arg is None for kw in expr.keywords
+                                    ):
+                                        if unresolved is None:
+                                            unresolved = f"builtin:{cname}"
+                                else:
+                                    if unresolved is None:
+                                        unresolved = f"unresolved_external:{cname}"
+                            elif isinstance(expr.func, ast.Attribute):
+                                cattr = expr.func.attr
+                                if (
+                                    isinstance(expr.func.value, ast.Name)
+                                    and self_name is not None
+                                    and expr.func.value.id == self_name
+                                    and self_name not in shadowed_names
+                                ):
+                                    target = (
+                                        resolver.resolve_proven_method_on_class(
+                                            r_cls, cattr, exact=r_exact, kind="instance"
+                                        )
+                                        if r_cls is not None
+                                        else None
+                                    )
+                                    if target is not None:
+                                        add_target(target, extra_depth, expr)
+                                    else:
+                                        nested_prop = resolver.resolve_callable_return_on_receiver(
+                                            r_cls, cattr, exact=r_exact
+                                        )
+                                        if nested_prop is not None:
+                                            add_target(nested_prop.getter, extra_depth, None)
+                                            if nested_prop.target_func is not None:
+                                                add_target(nested_prop.target_func, extra_depth, expr)
+                                            elif nested_prop.target_lambda is not None:
+                                                nlam_id = id(nested_prop.target_lambda)
+                                                if nlam_id in seen_lambdas:
+                                                    if unresolved is None:
+                                                        unresolved = f"unresolved_property_callable:{cattr}"
+                                                else:
+                                                    sub_targets, sub_unres = _collect_lambda_targets(
+                                                        nested_prop, seen_lambdas | {nlam_id}
+                                                    )
+                                                    for fn, d, cn in sub_targets.values():
+                                                        add_target(fn, extra_depth + d, cn)
+                                                    if sub_unres is not None and unresolved is None:
+                                                        unresolved = sub_unres
+                                        else:
+                                            if unresolved is None:
+                                                unresolved = f"dynamic_dispatch:{cattr}"
+                                else:
+                                    target, reason = self.outer.index.resolve_call(getter.func_id, expr)
+                                    if target is not None:
+                                        add_target(target, extra_depth, expr)
+                                    elif unresolved is None:
+                                        unresolved = reason or f"dynamic_dispatch:{cattr}"
+                            else:
+                                if unresolved is None:
+                                    unresolved = "dynamic_call_expression"
+                            for arg in expr.args:
+                                walk_expr(arg, shadowed_names, extra_depth, expr)
+                            for kw in expr.keywords:
+                                walk_expr(kw.value, shadowed_names, extra_depth, expr)
+                            if isinstance(expr.func, ast.Attribute):
+                                walk_expr(expr.func.value, shadowed_names, extra_depth, expr)
+                            return
+                        for child in ast.iter_child_nodes(expr):
+                            walk_expr(child, shadowed_names, extra_depth, expr)
+
+                    init_shadow = PropertyResolver._lambda_param_names(lam) | PropertyResolver._walrus_names_in_expr(lam.body)
+                    walk_expr(lam.body, set(init_shadow), 0, lam)
+                    return resolved_targets, unresolved
+
+                prop_callable = None
+                if callee_info is None and isinstance(node.func, ast.Attribute):
+                    prop_callable = lookups.resolve_callable_return(caller_id, node.func, shadowed_now())
+
+                if prop_callable is not None:
+                    if not is_super_call:
+                        self.visit(node.func.value)
+                    self._record_accessor_with_loops(
+                        node.func,
+                        prop_callable.getter,
+                        "getter",
+                        effective_loop_stack,
+                        via_property_callable=True,
+                    )
+                    for arg in node.args:
+                        self.visit(arg)
+                    for kw in node.keywords:
+                        self.visit(kw)
+
+                    if prop_callable.target_func is not None:
+                        target = prop_callable.target_func
+                        site = CallSite(
+                            caller_id=caller_id,
+                            callee_id=target.func_id,
+                            callee_name=target.name,
+                            lineno=node.lineno,
+                            col_offset=node.col_offset,
+                            is_in_loop=is_in_loop,
+                            loop_depth=loop_depth,
+                            enclosing_loop_id=enclosing_loop_id,
+                            arg_descriptions=arg_descs,
+                            arg_classifications=arg_classifications,
+                            is_resolved=True,
+                            call_node=node,
+                            is_awaited=is_awaited,
+                            is_consumed_generator=consumption in ("one", "full"),
+                            generator_consumption=consumption,
+                            delegation=delegation,
+                            is_builtin=False,
+                            is_in_async_loop=is_in_async_loop,
+                            via_property_callable=True,
+                        )
+                        if is_in_async_loop:
+                            site.enclosing_loops = tuple(effective_loop_stack)
+                        self.outer.call_sites.append(site)
+                        self.outer.adj_list.setdefault(caller_id, set()).add(target.func_id)
+                        self.outer.reverse_adj_list.setdefault(target.func_id, set()).add(caller_id)
+                        self.outer.index.functions[caller_id].call_sites.append(site)
+                    else:
+                        lam = prop_callable.target_lambda
+                        assert lam is not None
+                        self.outer.invoked_property_lambdas.add(id(lam))
+                        if id(lam) in active_property_lambdas:
+                            site = CallSite(
+                                caller_id=caller_id,
+                                callee_id=None,
+                                callee_name=callee_name,
+                                lineno=node.lineno,
+                                col_offset=node.col_offset,
+                                is_in_loop=is_in_loop,
+                                loop_depth=loop_depth,
+                                enclosing_loop_id=enclosing_loop_id,
+                                arg_descriptions=arg_descs,
+                                arg_classifications=arg_classifications,
+                                is_resolved=False,
+                                unresolved_reason=f"unresolved_property_callable:{node.func.attr}",
+                                call_node=node,
+                                is_awaited=is_awaited,
+                                is_consumed_generator=consumption in ("one", "full"),
+                                generator_consumption=consumption,
+                                is_builtin=False,
+                                is_in_async_loop=is_in_async_loop,
+                                via_property_callable=True,
+                            )
+                            if is_in_async_loop:
+                                site.enclosing_loops = tuple(effective_loop_stack)
+                            self.outer.call_sites.append(site)
+                            self.outer.unresolved_calls.append(site)
+                            self.outer.index.functions[caller_id].call_sites.append(site)
+                        else:
+                            active_property_lambdas.add(id(lam))
+                            try:
+                                sub_targets, sub_unresolved = _collect_lambda_targets(
+                                    prop_callable, set(active_property_lambdas)
+                                )
+                            finally:
+                                active_property_lambdas.discard(id(lam))
+
+                            lam_site = CallSite(
+                                caller_id=caller_id,
+                                callee_id=None,
+                                callee_name=callee_name,
+                                lineno=node.lineno,
+                                col_offset=node.col_offset,
+                                is_in_loop=is_in_loop,
+                                loop_depth=loop_depth,
+                                enclosing_loop_id=enclosing_loop_id,
+                                arg_descriptions=arg_descs,
+                                arg_classifications=arg_classifications,
+                                is_resolved=False,
+                                unresolved_reason=sub_unresolved or f"property_lambda:{node.func.attr}",
+                                call_node=node,
+                                is_awaited=is_awaited,
+                                is_consumed_generator=consumption in ("one", "full"),
+                                generator_consumption=consumption,
+                                is_builtin=sub_unresolved is None,
+                                is_in_async_loop=is_in_async_loop,
+                                via_property_callable=True,
+                                property_lambda=PropertyLambdaCall(
+                                    getter=prop_callable.getter,
+                                    lambda_node=lam,
+                                    receiver_cls=prop_callable.receiver_cls,
+                                    receiver_exact=prop_callable.receiver_exact,
+                                    unresolved_reason=sub_unresolved,
+                                ),
+                            )
+                            if is_in_async_loop:
+                                lam_site.enclosing_loops = tuple(effective_loop_stack)
+                            self.outer.call_sites.append(lam_site)
+                            if sub_unresolved is not None:
+                                self.outer.unresolved_calls.append(lam_site)
+                            self.outer.index.functions[caller_id].call_sites.append(lam_site)
+
+                            for target, extra_depth, sample_call in sub_targets.values():
+                                sub_site = CallSite(
+                                    caller_id=caller_id,
+                                    callee_id=target.func_id,
+                                    callee_name=target.name,
+                                    lineno=node.lineno,
+                                    col_offset=node.col_offset,
+                                    is_in_loop=is_in_loop or extra_depth > 0,
+                                    loop_depth=loop_depth + extra_depth,
+                                    enclosing_loop_id=enclosing_loop_id,
+                                    arg_descriptions=arg_descs,
+                                    arg_classifications=arg_classifications,
+                                    is_resolved=True,
+                                    call_node=sample_call,
+                                    is_builtin=False,
+                                    is_in_async_loop=is_in_async_loop,
+                                    via_property_callable=True,
+                                )
+                                if is_in_async_loop:
+                                    sub_site.enclosing_loops = tuple(effective_loop_stack)
+                                self.outer.call_sites.append(sub_site)
+                                self.outer.adj_list.setdefault(caller_id, set()).add(target.func_id)
+                                self.outer.reverse_adj_list.setdefault(target.func_id, set()).add(caller_id)
+                                self.outer.index.functions[caller_id].call_sites.append(sub_site)
+                    return
+
                 if callee_info is not None:
                     callee_id = callee_info.func_id
                     site = CallSite(
@@ -715,7 +1081,7 @@ class CallGraph:
                         self.outer.unresolved_calls.append(site)
                     self.outer.index.functions[caller_id].call_sites.append(site)
 
-                if is_in_async_loop:
+                if is_in_async_loop or self.outer.iterator_bounds:
                     site.enclosing_loops = tuple(effective_loop_stack)
 
                 if is_super_call:

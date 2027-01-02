@@ -38,6 +38,14 @@ class HistoryPageResponse(BaseModel):
     next_cursor: Optional[str] = None
 
 
+StoredMetricsStatus = Literal[
+    "AVAILABLE",
+    "UNAVAILABLE_LEGACY",
+    "UNSUPPORTED_VERSION",
+    "MALFORMED",
+]
+
+
 class HistoryDetailResponse(BaseModel):
     id: str
     submission_id: str
@@ -55,6 +63,9 @@ class HistoryDetailResponse(BaseModel):
     comparison_snapshot: Optional[Dict[str, Any]] = None
     provenance: Optional[AnalysisProvenance] = None
     analysis_snapshot: Optional[Dict[str, Any]] = None
+    metrics_status: StoredMetricsStatus = "UNAVAILABLE_LEGACY"
+    metrics_schema_version: Optional[str] = None
+    metrics_status_reason: Optional[str] = None
     created_at: datetime
 
     model_config = {"from_attributes": True}

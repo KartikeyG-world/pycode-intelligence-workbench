@@ -473,4 +473,43 @@ describe("Home stale analysis results", () => {
     expect(screen.getByTestId("report-code").textContent).toBe("print('legacy')");
   });
 
+  it.each([
+    ["AVAILABLE", true],
+    ["UNAVAILABLE_LEGACY", false],
+    ["UNSUPPORTED_VERSION", false],
+    ["MALFORMED", false],
+  ] as const)("restores stored metrics only when trusted (%s)", async (status, shown) => {
+    const metrics = {
+      scope_metrics: [{ name: "main" }],
+      project_metrics: { total_scopes: 1 },
+    };
+    mockedHistoryDetail.mockResolvedValueOnce({
+      id: "history-1",
+      submission_id: "history-1",
+      code: "x = 1",
+      time_complexity: "O(n)",
+      space_complexity: "O(1)",
+      confidence: "HIGH",
+      created_at: "2026-12-30T00:00:00.000Z",
+      statistics: {},
+      detected_patterns: [],
+      comparison_snapshot: { schema_version: "1.0.0", ...metrics },
+      analysis_snapshot: { schema_version: "1.0.0", analysis: metrics },
+      metrics_status: status,
+    } as unknown as HistoryDetail);
+
+    render(<Home />);
+    fireEvent.click(screen.getByRole("button", { name: "Open History" }));
+    fireEvent.click(screen.getByRole("button", { name: "Restore History Record" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("time-complexity").textContent).toBe("O(n)")
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Export Report" }));
+
+    const report = JSON.parse(
+      screen.getByTestId("report-result").textContent || "{}"
+    ) as AnalyzeResponse;
+    expect(Boolean(report.scope_metrics)).toBe(shown);
+    expect(Boolean(report.project_metrics)).toBe(shown);
+  });
 });

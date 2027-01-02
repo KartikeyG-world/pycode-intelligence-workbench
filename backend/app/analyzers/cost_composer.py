@@ -747,6 +747,7 @@ class CostComposer:
             module_tree=module_tree,
             async_bounds=self.call_graph.async_bounds,
             iterator_bounds=self.call_graph.iterator_bounds,
+            zip_bounds=self.call_graph.zip_bounds,
         )
         cost.loops = loops
 
@@ -1055,6 +1056,10 @@ class CostComposer:
                 may_skip_body |= bool(loop.async_bound.limitations or not loop.async_bound.count)
             if loop.iterator_bound:
                 may_skip_body |= bool(loop.iterator_bound.limitations or not loop.iterator_bound.count)
+            if loop.zip_bound:
+                may_skip_body |= bool(loop.zip_bound.limitations or loop.zip_bound.count == 0)
+                if loop.zip_bound.strict_note:
+                    cost.limitations.append(f"Line {loop.lineno}: {loop.zip_bound.strict_note}")
             if loop.bound_symbol == "unknown":
                 unknown_loop = loop
                 break
@@ -1659,6 +1664,7 @@ class CostComposer:
                 loops = self.loop_analyzer.analyze(
                     finfo.node, skip_nested_functions=True, module_tree=module_tree,
                     iterator_bounds=self.call_graph.iterator_bounds,
+                    zip_bounds=self.call_graph.zip_bounds,
                 )
                 for loop in loops:
                     tree_c = loop.compute_tree_complexity()

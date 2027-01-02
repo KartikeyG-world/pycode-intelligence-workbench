@@ -22,6 +22,7 @@ from app.analyzers.property_resolution import (
 
 from app.analyzers.generator_delegation import AsyncBound, Delegation, DelegationResolver
 from app.analyzers.iterator_state import collect_iterator_bounds
+from app.analyzers.zip_bounds import collect_zip_bounds
 
 from app.analyzers.container_receivers import (
     BUILTIN_CONTAINER_METHODS,
@@ -164,6 +165,7 @@ class CallGraph:
         # list/set/dict comprehension, outermost first.
         self.comprehension_loops: Dict[ast.expr, Tuple[ast.AST, ...]] = {}
         self.iterator_bounds = collect_iterator_bounds(function_index, self.delegation_resolver)
+        self.zip_bounds = collect_zip_bounds(function_index, self.container_receivers)
         self.call_sites: List[CallSite] = []
         self.adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}
         self.reverse_adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}

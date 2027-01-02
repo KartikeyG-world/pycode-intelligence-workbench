@@ -48,7 +48,8 @@ class ComplexityAnalyzer:
 
         # 2. Extract global loop and recurrence objects for backward compatibility
         loops = self.loop_analyzer.analyze(
-            tree, async_bounds=call_graph.async_bounds, iterator_bounds=call_graph.iterator_bounds
+            tree, async_bounds=call_graph.async_bounds, iterator_bounds=call_graph.iterator_bounds,
+            zip_bounds=call_graph.zip_bounds,
         )
         recurrence_relations = self.recursion_analyzer.analyze(tree)
         # File-wide operation diagnostics (each scope analysed on its own) for

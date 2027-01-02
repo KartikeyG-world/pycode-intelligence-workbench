@@ -79,6 +79,9 @@ vi.mock("@/components/ComplexityChart", () => ({ ComplexityChart: () => null }))
 vi.mock("@/components/StructureFlow", () => ({ StructureFlow: () => null }));
 vi.mock("@/components/CallGraphExplorer", () => ({ CallGraphExplorer: () => null }));
 vi.mock("@/components/ReasoningPanel", () => ({ ReasoningPanel: () => null }));
+vi.mock("@/components/project/ProjectWorkspace", () => ({
+  ProjectWorkspace: () => <div data-testid="project-workspace-view">Project Workspace View</div>,
+}));
 vi.mock("@/components/HistoryDrawer", () => ({
   HistoryDrawer: (props: {
     isOpen: boolean;
@@ -511,5 +514,26 @@ describe("Home stale analysis results", () => {
     ) as AnalyzeResponse;
     expect(Boolean(report.scope_metrics)).toBe(shown);
     expect(Boolean(report.project_metrics)).toBe(shown);
+  });
+
+  it("keeps single-file flow as default and switches cleanly to and from Project Workspace", async () => {
+    mockedAnalyzeCode.mockResolvedValueOnce(resultFor("O(n²)"));
+    render(<Home />);
+
+    const singleBtn = screen.getByRole("button", { name: "Single File" });
+    const projectBtn = screen.getByRole("button", { name: "Project Workspace" });
+    expect(singleBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(projectBtn.getAttribute("aria-pressed")).toBe("false");
+
+    await analyzeAndWait("O(n²)");
+
+    fireEvent.click(projectBtn);
+    expect(projectBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByTestId("project-workspace-view")).toBeTruthy();
+    expect(screen.queryByTestId("analysis-dashboard")).toBeNull();
+
+    fireEvent.click(singleBtn);
+    expect(singleBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByTestId("time-complexity").textContent).toBe("O(n²)");
   });
 });

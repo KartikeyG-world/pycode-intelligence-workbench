@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { deleteHistoryItem, getHistory, getHistoryTrends } from "./api";
+import { analyzeProject, deleteHistoryItem, getHistory, getHistoryTrends } from "./api";
 
 function mockFetch(response: Response) {
   const fetchMock = vi.fn().mockResolvedValue(response);
@@ -230,5 +230,95 @@ describe("getHistoryTrends", () => {
     await expect(getHistoryTrends(["run-1", "run-2"])).rejects.toThrow(
       "Sign in to view historical trends."
     );
+  });
+});
+
+describe("analyzeProject", () => {
+  it("posts exact ProjectAnalyzeRequest to /api/analyze/project", async () => {
+    const responsePayload = {
+      schema_version: "1.0.0",
+      success: true,
+      title: "Demo Project",
+      file_count: 2,
+      total_bytes: 120,
+      total_ast_nodes: 25,
+      time_complexity: "O(n)",
+      space_complexity: "O(1)",
+      confidence: "HIGH",
+      analysis_status: "COMPLETE",
+      circular_imports: [],
+      cross_module_edges: [],
+      unresolved_calls: [],
+      modules: [],
+      limitations: [],
+    };
+    const fetchMock = mockFetch(
+      new Response(JSON.stringify(responsePayload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+
+    const request = {
+      schema_version: "1.0.0",
+      title: "Demo Project",
+      entrypoint: "main.py",
+      target_python_version: "3.11",
+      files: [
+        { path: "helpers.py", code: "def f(x):\n    return x\n" },
+        { path: "main.py", code: "from helpers import f\n" },
+      ],
+    };
+
+    await expect(analyzeProject(request)).resolves.toEqual(responsePayload);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toMatch(/\/analyze\/project$/);
+    expect(init).toMatchObject({
+      method: "POST",
+      body: JSON.stringify(request),
+    });
+  });
+
+  it("formats FastAPI 422 validation error arrays cleanly", async () => {
+    mockFetch(
+      new Response(
+        JSON.stringify({
+          detail: [
+            {
+              type: "value_error",
+              loc: ["body", "files", 0, "path"],
+              msg: "Value error, Unsafe or non-canonical relative path: '../secret.py'.",
+            },
+          ],
+        }),
+        { status: 422, headers: { "Content-Type": "application/json" } }
+      )
+    );
+
+    await expect(
+      analyzeProject({
+        schema_version: "1.0.0",
+        files: [{ path: "../secret.py", code: "x = 1\n" }],
+      })
+    ).rejects.toThrow("files.0.path: Unsafe or non-canonical relative path: '../secret.py'.");
+  });
+
+  it("surfaces 413 payload limit errors and 401 authentication errors", async () => {
+    mockFetch(
+      new Response(
+        JSON.stringify({ detail: "Request body exceeds the maximum allowed size (1048576 bytes)." }),
+        { status: 413, headers: { "Content-Type": "application/json" } }
+      )
+    );
+    await expect(
+      analyzeProject({ schema_version: "1.0.0", files: [{ path: "a.py", code: "x = 1\n" }] })
+    ).rejects.toThrow("Request body exceeds the maximum allowed size (1048576 bytes).");
+
+    mockFetch(new Response("Unauthorized", { status: 401 }));
+    await expect(
+      analyzeProject({ schema_version: "1.0.0", files: [{ path: "a.py", code: "x = 1\n" }] })
+    ).rejects.toThrow("Sign in to analyze multi-file projects.");
   });
 });

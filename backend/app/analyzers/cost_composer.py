@@ -13,7 +13,10 @@ from app.analyzers.function_index import (
     iter_scope_nodes,
 )
 from app.analyzers.call_graph import CallGraph, CallSite, RecursionComponent, BUILTIN_CONTAINER_METHODS
-from app.analyzers.container_receivers import CONTAINER_METHODS
+from app.analyzers.container_receivers import (
+    ABSTRACT_CONTAINER_METHODS,
+    CONTAINER_METHODS,
+)
 from app.analyzers.loop_analyzer import LoopAnalyzer, LoopInfo
 from app.analyzers.property_resolution import UNRESOLVED_PREFIX, describe_unresolved_reason
 from app.analyzers.recursion_analyzer import RecursionAnalyzer
@@ -2322,9 +2325,31 @@ class CostComposer:
                 return -node.operand.value
         return None
 
+    def _resolve_abstract_container_cost(
+        self, method_name: str, receiver_type: str
+    ) -> Tuple[ComplexityClass, bool, str]:
+        """Cost of an operation on an abstract container interface (issue #204).
+
+        An abstract annotation proves the operation exists; it never proves the
+        data structure behind it. A conforming implementation may override any
+        of these operations, so no bound is claimed for any of them: the
+        analysis stays unresolved and names the interface.
+        """
+        interface = receiver_type.split(".", 1)[1]
+        if method_name not in ABSTRACT_CONTAINER_METHODS.get(receiver_type, ()):
+            reason = f"'{method_name}' is not part of the {interface} interface"
+            return ComplexityClass.unknown(reason), False, reason
+        reason = (
+            f"{interface}.{method_name}() has no complexity guarantee: the interface does not fix "
+            "the implementation's cost"
+        )
+        return ComplexityClass.unknown(reason), False, reason
+
     def _resolve_container_method_cost(
         self, call_node: ast.Call, method_name: str, scope_node: Optional[ast.AST] = None, receiver_type: str = ""
     ) -> Tuple[ComplexityClass, bool, str]:
+        if receiver_type in ABSTRACT_CONTAINER_METHODS:
+            return self._resolve_abstract_container_cost(method_name, receiver_type)
         if method_name not in CONTAINER_METHODS.get(receiver_type, ()):
             reason = f"No receiver evidence for {receiver_type or 'unknown'}.{method_name}()"
             return ComplexityClass.unknown(reason), False, reason

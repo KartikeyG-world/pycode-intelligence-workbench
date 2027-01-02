@@ -1,5 +1,6 @@
 "use client";
 
+import { AccessibleDialog } from "./AccessibleDialog";
 import React, { useMemo, useState } from "react";
 import {
   CartesianGrid,
@@ -113,11 +114,10 @@ export function HistoryTrendsModal({
     activeSeries?.metric === "headline.space_complexity";
 
   return (
-    <div
+    <AccessibleDialog
+      labelledBy="history-trends-title"
+      onClose={onClose}
       className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 p-3 sm:p-6"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="history-trends-title"
     >
       <div className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-zinc-700 bg-zinc-950 shadow-2xl">
         <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-4">
@@ -139,6 +139,7 @@ export function HistoryTrendsModal({
           </div>
           <button
             type="button"
+            data-dialog-close
             onClick={onClose}
             aria-label="Close trends"
             className="rounded-lg p-2 text-zinc-400 transition hover:bg-zinc-800 hover:text-white"
@@ -408,6 +409,6 @@ export function HistoryTrendsModal({
           </button>
         </div>
       </div>
-    </div>
+    </AccessibleDialog>
   );
 }

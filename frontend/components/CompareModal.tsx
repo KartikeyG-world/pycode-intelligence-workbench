@@ -1,5 +1,6 @@
 "use client";
 
+import { AccessibleDialog } from "./AccessibleDialog";
 import React from "react";
 import {
   HistoryComparisonResponse,
@@ -214,7 +215,11 @@ export const CompareModal: React.FC<CompareModalProps> = ({
   const projectUnavailable = unavailableGroups.has("project_metrics");
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4 overflow-y-auto">
+    <AccessibleDialog
+      labelledBy="comparison-title"
+      onClose={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4 overflow-y-auto"
+    >
       <div className="relative w-full max-w-4xl max-h-[90vh] bg-zinc-900 border border-zinc-800 rounded-xl shadow-2xl flex flex-col overflow-hidden my-auto">
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-zinc-800 bg-zinc-950/40">
@@ -223,7 +228,7 @@ export const CompareModal: React.FC<CompareModalProps> = ({
               <GitCompare className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="text-base font-semibold text-zinc-100 flex items-center gap-2">
+              <h2 id="comparison-title" className="text-base font-semibold text-zinc-100 flex items-center gap-2">
                 History Runs Comparison
               </h2>
               <p className="text-xs text-zinc-400 mt-0.5">
@@ -232,6 +237,8 @@ export const CompareModal: React.FC<CompareModalProps> = ({
             </div>
           </div>
           <button
+            data-dialog-close
+            aria-label="Close comparison"
             onClick={onClose}
             className="p-1.5 text-zinc-400 hover:text-zinc-200 rounded-lg hover:bg-zinc-800 transition"
             title="Close"
@@ -828,6 +835,6 @@ export const CompareModal: React.FC<CompareModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </AccessibleDialog>
   );
 };

@@ -1,5 +1,6 @@
 "use client";
 
+import { AccessibleDialog } from "./AccessibleDialog";
 import React, { useState } from "react";
 import { AnalyzeResponse } from "@/types/analysis";
 import { serializeAnalysisSnapshot, serializeScopeMetricsCsv } from "@/lib/exportReport";
@@ -114,13 +115,17 @@ ${code}
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4">
+    <AccessibleDialog
+      labelledBy="report-title"
+      onClose={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4"
+    >
       <div className="w-full max-w-2xl bg-zinc-900 border border-zinc-800 rounded-xl shadow-2xl flex flex-col max-h-[85vh]">
         {/* Modal Header */}
         <div className="flex items-center justify-between px-5 py-3 border-b border-zinc-800">
           <div className="flex items-center gap-2 text-zinc-100 font-semibold text-sm">
             <FileText className="w-4 h-4 text-emerald-400" />
-            <span>Asymptotic Complexity Report</span>
+            <span id="report-title">Asymptotic Complexity Report</span>
           </div>
           <div className="flex items-center gap-2">
             <button
@@ -152,6 +157,8 @@ ${code}
               <span>Download CSV</span>
             </button>
             <button
+              data-dialog-close
+              aria-label="Close report"
               onClick={onClose}
               className="p-1 text-zinc-400 hover:text-zinc-200 transition ml-1"
             >
@@ -165,6 +172,6 @@ ${code}
           {reportText}
         </div>
       </div>
-    </div>
+    </AccessibleDialog>
   );
 };

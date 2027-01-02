@@ -42,6 +42,11 @@ from app.analyzers.stdlib_cost_model import (
     sequence_argument,
     sequence_time_bound,
 )
+from app.analyzers.itertools_cost_model import (
+    ItertoolsCostEstimate,
+    ItertoolsOrigins,
+    estimate_itertools_call,
+)
 from app.analyzers.string_method_costs import (
     STRING_METHODS,
     StringMethodCost,
@@ -536,6 +541,8 @@ class CostComposer:
         self.operation_reports: Dict[str, OperationReport] = {}
         self._sequence_operation_origins = SequenceOperationOrigins(index)
         self._sequence_operation_cache: Dict[int, Tuple[Optional[str], Optional[ast.expr], Optional[ComplexityClass], str]] = {}
+        self._itertools_origins = ItertoolsOrigins(index)
+        self._itertools_operation_cache: Dict[int, Tuple[Optional[str], Optional[ItertoolsCostEstimate]]] = {}
         # Lazily built indexes supporting len() receiver resolution. They are
         # derived from the immutable AST and the function index, so building
         # them never mutates analysis state.
@@ -1132,7 +1139,7 @@ class CostComposer:
                 c_cost, is_complete, explanation = self._resolve_call_site_cost(site)
                 if is_complete and c_cost.category not in ("unknown", "unsupported"):
                     known_classes.append(c_cost)
-                    if self._sequence_operation(site)[0] is not None:
+                    if self._sequence_operation(site)[0] is not None or self._itertools_operation(site)[0] is not None:
                         cost.detected_patterns.append(f"Line {site.lineno}: {explanation}")
         if recurrence_rel is not None and recurrence_rel.is_solved:
             rec_class = recurrence_rel.solved_complexity
@@ -1735,6 +1742,124 @@ class CostComposer:
                 cost.confidence = base_conf
 
             max_combined = base_class
+            reasoning_additions: List[str] = []
+
+            # Integrate proven itertools yielded cardinality for direct `for x in itertools.<fn>(...):` loops.
+            # Walk only the current lexical scope so uncalled nested functions/classes cannot leak loops.
+            itertools_loop_bounds: Dict[int, ComplexityClass] = {}
+            itertools_loop_entries: List[Tuple[int, int, Optional[ComplexityClass], Optional[ComplexityClass], str]] = []
+            all_scope_loops: List[Tuple[int, int, ast.AST]] = []
+            caller_info = self.index.functions.get(func_id)
+            if caller_info is not None and isinstance(caller_info.node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
+                loop_by_line = {l.lineno: l for l in loops if l.loop_type == "for"}
+                finite_pred = lambda expr, _scope=caller_info.node: self._is_proven_finite_itertools_source(expr, _scope)
+                for node in self._iter_lexical_scope_nodes(caller_info.node):
+                    if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+                        end_line = getattr(node, "end_lineno", None) or node.lineno
+                        all_scope_loops.append((node.lineno, end_line, node))
+                    if not isinstance(node, ast.For) or not isinstance(node.iter, ast.Call):
+                        continue
+                    it_origin = self._itertools_origins.resolve(func_id, node.iter)
+                    if it_origin is None:
+                        continue
+                    estimate = estimate_itertools_call(
+                        it_origin,
+                        node.iter,
+                        is_materialized=False,
+                        finite_source_predicate=finite_pred,
+                    )
+                    loop_info = loop_by_line.get(node.lineno)
+                    depth = max(1, loop_info.depth if loop_info is not None else 1)
+                    end_line = getattr(node, "end_lineno", None) or node.lineno
+                    if estimate is None or estimate.yielded_bound is None:
+                        itertools_loop_entries.append((node.lineno, end_line, None, None, it_origin))
+                        reason = (
+                            f"{it_origin} consumed by for-loop on line {node.lineno} has unbounded or unresolved cardinality"
+                        )
+                        cost.unresolved_costs.append({
+                            "operation": it_origin,
+                            "line": node.lineno,
+                            "context": "loop",
+                            "loop_depth": depth,
+                            "reason": reason,
+                        })
+                        cost.confidence = "LOW"
+                        cost.cost_model_complete = False
+                        cost.analysis_complete = False
+                        cost.analysis_status = "PARTIAL"
+                        cost.limitations.append(reason)
+                        reasoning_additions.append(reason + ".")
+                    else:
+                        yield_class = ComplexityClass.from_big_o(estimate.yielded_bound)
+                        step_class = ComplexityClass.dominant_of(estimate.construction_time, yield_class)
+                        itertools_loop_entries.append((node.lineno, end_line, yield_class, step_class, it_origin))
+                        outer_depth = max(0, depth - 1)
+                        total_iter_class = (
+                            ComplexityClass.multiply(ComplexityClass.polynomial(float(outer_depth)), step_class)
+                            if outer_depth > 0
+                            else step_class
+                        )
+                        itertools_loop_bounds[node.lineno] = total_iter_class
+                        if len(loops) == 1 and loop_info is not None and loop_info.depth == 1:
+                            # Replace the generic iterable fallback O(n) with the proven cost (including pooling).
+                            max_combined = total_iter_class
+                        else:
+                            max_combined = ComplexityClass.dominant_of(max_combined, total_iter_class)
+                        cost.detected_patterns.append(
+                            f"Line {node.lineno}: for-loop consumes {it_origin} yielding {estimate.yielded_bound} item(s)"
+                            f" ({estimate.construction_time.big_o} construction, {estimate.construction_space.big_o} space)"
+                        )
+                        reasoning_additions.append(
+                            f"For-loop on line {node.lineno} iterates over {it_origin} ({estimate.yielded_bound} yielded items,"
+                            f" {estimate.construction_time.big_o} construction, {estimate.construction_space.big_o} space)."
+                        )
+
+                # Propagate proven itertools loop cardinalities through nested loops in the same lexical scope.
+                it_by_line = {s: (y, sc, orig) for s, _e, y, sc, orig in itertools_loop_entries}
+
+                def _enclosing_loop_product(lineno: int, *, include_self: bool) -> Tuple[Optional[ComplexityClass], bool]:
+                    enclosing = [
+                        (s, e, n)
+                        for s, e, n in all_scope_loops
+                        if ((s <= lineno <= e) if include_self else (s < lineno <= e))
+                    ]
+                    if not enclosing:
+                        return None, False
+                    has_itertools = False
+                    product_cost = ComplexityClass.constant()
+                    for s, _e, _n in enclosing:
+                        if s in it_by_line:
+                            has_itertools = True
+                            y_cls, _sc, _orig = it_by_line[s]
+                            if y_cls is None:
+                                return None, True
+                            product_cost = ComplexityClass.multiply(product_cost, y_cls)
+                        else:
+                            product_cost = ComplexityClass.multiply(product_cost, ComplexityClass.polynomial(1.0))
+                    if not has_itertools:
+                        return None, False
+                    return product_cost, False
+
+                if itertools_loop_entries:
+                    for s, e, _n in all_scope_loops:
+                        nested_cost, has_unbounded = _enclosing_loop_product(s, include_self=True)
+                        if has_unbounded:
+                            continue
+                        if nested_cost is not None:
+                            is_nested_inside_itertools = any(
+                                it_s < s <= it_e for it_s, it_e, y, _sc, _orig in itertools_loop_entries if y is not None
+                            )
+                            if is_nested_inside_itertools:
+                                max_combined = ComplexityClass.dominant_of(max_combined, nested_cost)
+                                cost.detected_patterns.append(
+                                    f"Nested loop on line {s} scaled by enclosing itertools loop to {nested_cost.big_o}"
+                                )
+                                reasoning_additions.append(
+                                    f"Nested loop on line {s} executes inside an itertools loop, scaling combined work to {nested_cost.big_o}."
+                                )
+            else:
+                def _enclosing_loop_product(lineno: int, *, include_self: bool) -> Tuple[Optional[ComplexityClass], bool]:
+                    return None, False
 
             has_sync_loop = any(l.loop_type in ("for", "while") for l in loops)
 
@@ -1756,7 +1881,7 @@ class CostComposer:
                     if has_sync_loop:
                         max_combined = ComplexityClass.dominant_of(max_combined, ComplexityClass.polynomial(2.0))
                     cost.detected_patterns.append("List insert(0, ...) inside loop (O(n²))" if has_sync_loop else "List insert(0, ...) inside loop")
-            reasoning_additions: List[str] = []
+            # Note: reasoning_additions is initialized above the itertools loop-cardinality block.
             if op_report is not None and (op_report.string_concat_in_loops or op_report.has_string_concat_in_loop):
                 loop_by_line: Dict[int, LoopInfo] = {}
 
@@ -1885,8 +2010,22 @@ class CostComposer:
                                 "reason": f"Call to '{site.callee_name}' ({c_cost.big_o}) inside async loop with unknown stream cardinality",
                             })
                         elif c_cost > ComplexityClass.constant():
+                            it_multiplier, it_unbounded = _enclosing_loop_product(site.lineno, include_self=True)
+                            if it_unbounded:
+                                cost.unresolved_costs.append({
+                                    "operation": site.callee_name,
+                                    "line": site.lineno,
+                                    "context": "loop",
+                                    "loop_depth": max(1, site.loop_depth),
+                                    "reason": f"Call to '{site.callee_name}' ({c_cost.big_o}) inside unbounded/unresolved itertools loop",
+                                })
+                                cost.confidence = "LOW"
+                                cost.cost_model_complete = False
+                                cost.analysis_complete = False
+                                cost.analysis_status = "PARTIAL"
+                                continue
                             iterator_factor = self.iterator_loop_multiplier(site, loops)
-                            multiplier = multiplier or iterator_factor
+                            multiplier = multiplier or it_multiplier or iterator_factor
                             loop_depth = max(1, site.loop_depth)
                             multiplier = multiplier or ComplexityClass.polynomial(float(loop_depth))
                             is_independent = any(ac.get("category") == "INDEPENDENT_INPUT_SIZE" for ac in site.arg_classifications)
@@ -5115,6 +5254,77 @@ class CostComposer:
             and (first.value.value is None or isinstance(first.value.value, (ast.Name, ast.Constant)))
         )
 
+    @staticmethod
+    def _iter_lexical_scope_nodes(scope: ast.AST):
+        """Yield AST nodes belonging strictly to ``scope`` without entering nested defs/classes/lambdas."""
+        stack: List[ast.AST] = list(ast.iter_child_nodes(scope))
+        while stack:
+            current = stack.pop()
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            yield current
+            stack.extend(ast.iter_child_nodes(current))
+
+    def _is_proven_finite_itertools_source(self, node: ast.expr, scope: Optional[ast.AST]) -> bool:
+        """Return True only when static evidence proves ``node`` is a finite iterable."""
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            return not any(isinstance(elt, ast.Starred) for elt in node.elts)
+        if isinstance(node, ast.Dict):
+            return all(key is not None for key in node.keys)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+            return True
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "range"
+            and not node.keywords
+            and not any(isinstance(arg, ast.Starred) for arg in node.args)
+            and not _name_is_rebound_in_enclosing_functions(scope, "range", self.index)
+        ):
+            return True
+        if isinstance(node, ast.Name) and scope is not None:
+            annotation = _receiver_annotation(scope, node.id)
+            if annotation is not None:
+                inferred = LocalTypeInference.infer_annotation_type(annotation)
+                if inferred in ("list", "tuple", "set", "dict", "frozenset", "str", "bytes", "range"):
+                    return True
+            if _is_builtin_container_local(scope, node.id, self.index):
+                return True
+        return False
+
+    def _itertools_operation(
+        self, site: CallSite
+    ) -> Tuple[Optional[str], Optional[ItertoolsCostEstimate]]:
+        call = site.call_node
+        if call is None:
+            return None, None
+        if id(call) in self._itertools_operation_cache:
+            return self._itertools_operation_cache[id(call)]
+        origin = self._itertools_origins.resolve(site.caller_id, call)
+        if origin is None:
+            result: Tuple[Optional[str], Optional[ItertoolsCostEstimate]] = (None, None)
+        else:
+            parent_node = self._itertools_origins._parents.get(id(call))
+            caller_info = self.index.functions.get(site.caller_id)
+            caller_scope = caller_info.node if caller_info is not None else None
+            shadowed = (
+                self._shadowed_names_for_caller(site.caller_id, parent_node)
+                if isinstance(parent_node, ast.Call)
+                else set()
+            )
+            is_mat = self._itertools_origins.is_immediately_materialized(call, shadowed_names=shadowed)
+            result = (
+                origin,
+                estimate_itertools_call(
+                    origin,
+                    call,
+                    is_materialized=is_mat,
+                    finite_source_predicate=lambda expr: self._is_proven_finite_itertools_source(expr, caller_scope),
+                ),
+            )
+        self._itertools_operation_cache[id(call)] = result
+        return result
+
     def _sequence_operation(
         self, site: CallSite
     ) -> Tuple[Optional[str], Optional[ast.expr], Optional[ComplexityClass], str]:
@@ -5184,8 +5394,10 @@ class CostComposer:
             if cost.category == "logarithmic" and depth > 1:
                 return ComplexityClass("polynomial", poly_degree=float(depth), log_degree=1.0, is_tight=False)
             return ComplexityClass.from_big_o(ComplexityClass.multiply(multiplier, cost).big_o)
-        elif cost.category == "linear" and any(
-            profile.get("category") == "INDEPENDENT_INPUT_SIZE" for profile in site.arg_classifications
+        elif (
+            cost.category == "linear"
+            and multiplier.category == "linear"
+            and any(profile.get("category") == "INDEPENDENT_INPUT_SIZE" for profile in site.arg_classifications)
         ):
             return ComplexityClass.multi_variable("n*m")
         return ComplexityClass.multiply(multiplier, cost)
@@ -5343,6 +5555,18 @@ class CostComposer:
             if sequence_cost is None:
                 return ComplexityClass.unknown(description), False, description
             return include_arguments(sequence_cost, description)
+
+        it_origin, it_estimate = self._itertools_operation(site)
+        if it_origin is not None:
+            if it_estimate is None:
+                description = f"Standard-library {it_origin}: unsupported argument shape or callback"
+                return ComplexityClass.unknown(description), False, description
+            description = f"Standard-library {it_estimate.detail}"
+            if it_estimate.is_materialized:
+                if it_estimate.materialization_time is None:
+                    return ComplexityClass.unknown(description), False, description
+                return include_arguments(it_estimate.materialization_time, description)
+            return include_arguments(it_estimate.construction_time, description)
 
         if site.is_resolved and site.callee_id:
             callee_info = self.index.functions.get(site.callee_id)

@@ -398,11 +398,11 @@ class ContainerReceivers:
             return None, None
         if receiver.assumed and self._subclass_possible(cls.name):
             return None, None
-        if any(name in cls.rebound_attributes or self.index.class_methods.get((cls.class_id, name))
+        if any(cls.is_rebound(name) or self.index.class_methods.get((cls.class_id, name))
                for name in ("__getattribute__", "__getattr__", "__new__")):
             return None, None
         methods = self.index.class_methods.get((cls.class_id, method), [])
-        if (method in cls.rebound_attributes or len(methods) != 1
+        if (cls.is_rebound(method) or len(methods) != 1
                 or methods[0].is_conditional or methods[0].node.decorator_list):
             return None, None
         return None, methods[0]

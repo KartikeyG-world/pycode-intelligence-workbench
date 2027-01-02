@@ -189,7 +189,9 @@ If a local variable shares its name with an indexed function, the name is record
      - any class or resolved ancestor declares an unknown/custom metaclass (other than `type` / `abc.ABCMeta`) or `**kwargs` class keywords;
      - the target method is missing, defined conditionally, rebound in the class body, or is a `@property`;
      - `super` is shadowed or a non-canonical form (e.g. `super(Cls, self).method(...)`) is used.
-     - *Limitation*: Post-definition attribute monkey-patching on user classes outside the class body (e.g. `Base.work = replacement`) is not tracked by lexical class indexing.
+   - **Post-definition class patches**: `Base.work = replacement`, `del Base.work`, the same through a plain alias (`A = Base`), and `setattr`/`delattr`/`type.__setattr__` on a source class or its alias leave calls to that method unresolved. A computed attribute name makes every method of that class unresolved. The replacement itself is never followed.
+     - Statement order is used only where it is proven: a call that runs as part of a module statement (not inside a function, lambda or generator expression) before the statement that holds the first patch still resolves. Every other call is unresolved, because it can run after the patch. In module statements, a `Class.method()` call on a static or class method resolves this way; calls in class bodies and comprehensions do not.
+     - *Limitation*: Writes through parameters, `cls`, containers, `globals()`, `__dict__`, or from other modules are not tracked.
    - **Arbitrary Object Method (`obj.method(...)`)**: Marked as dynamic dispatch, returning `unresolved_reason = "dynamic_dispatch:{attr_name}"`. A literal `getattr` form can resolve (§4.1.2).
 3. **Complex Call Expressions**:
    - Calls on expressions (e.g. `(get_func())(arg)`) return `unresolved_reason = "dynamic_call_expression"`.

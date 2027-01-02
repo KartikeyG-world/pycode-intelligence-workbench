@@ -736,9 +736,10 @@ For statements evaluated inside an enclosing `try`, `finally` or `with`, the CFG
 | Async iterator acquisition (`__aiter__`) | candidate (unknown) |
 | Async iterator advancement (`async for`, asynchronously consumed async generator expressions and comprehensions) | candidate (unknown) |
 | Iterable unpacking | `TypeError`, `ValueError` |
-| `with` context entry | candidate (unknown) |
-| `async with` context entry (`__aenter__`) | candidate (unknown) |
-| `async with` context exit (`__aexit__`) | candidate (unknown); none for a source-defined `__aexit__` proven not to raise |
+| `with` context entry | candidate (unknown); omitted for a source-defined `__enter__` (and constructor) proven not to raise, or attributed to the local method when it may raise |
+| `with` context exit | candidate attributed to a local source-defined `__exit__` when its body may raise |
+| `async with` context entry (`__aenter__`) | candidate (unknown); omitted for a source-defined `__aenter__` (and constructor) proven not to raise, or attributed to the local method when it may raise |
+| `async with` context exit (`__aexit__`) | candidate (unknown), attributed when local; none for a source-defined `__aexit__` proven not to raise |
 | `await` | candidate (unknown) |
 
 Operations are omitted only when literal syntax proves they cannot fail (for example `1 + 2`, `[1, 2][0]`, `len([1])`, `for i in range(3)`, or unpacking a same-length display). Built-in names bound anywhere in the module are not trusted. An unproven receiver such as `data.attr`, `left + right`, `data[0]`, or `for item in data` remains a candidate with unknown type.
@@ -765,7 +766,8 @@ Routing:
 
 - **Suppressing**: the exception runs the cleanup and continues after the `with` statement. The edge is labelled `suppressed by Guard.__exit__ (line N)`.
 - **Propagating**: the exception runs the cleanup and leaves the block. The cleanup edge is labelled `not suppressed by Guard.__exit__ (line N)`.
-- **Exit method that may itself raise** (its body has an operation from the implicit-exception table, `raise` or `assert`): the CFG is partial. A suppressing manager then keeps a `(candidate)` suppression edge and a propagation edge, because its own exception can escape.
+- **Entry/Exit method that may raise** (its body has an operation from the implicit-exception table, `raise` or `assert`): the CFG is partial. Failed entry (`__enter__`/`__aenter__` or constructor) routes directly to enclosing cleanups/handlers and never runs that item's own cleanup; a raising `__exit__`/`__aexit__` routes from cleanup blocks as an attributed candidate (`implicit context_exit` / `implicit async_context_exit`). A suppressing manager with a raising exit keeps both a `(candidate)` suppression edge and a propagation edge, because its own exception can escape.
+- **Unproven local exit result**: when the class and its `__enter__`/`__exit__` (or `__aenter__`/`__aexit__`) are statically resolved but the return value is dynamic, suppression stays `PARTIAL` with the "cannot be statically proven" limitation while entry/exit failure attribution still uses the resolved local methods.
 - **Unresolved**: unchanged. The exception propagates and the CFG is partial with the "cannot be statically proven" limitation.
 
 `return`, `break`, `continue` and normal completion always run the cleanup and ignore the result. Implicit exceptions in the block follow the same routes but remain candidates, so the CFG is partial. Regression tests: `test_cfg_context_manager_suppression.py`.

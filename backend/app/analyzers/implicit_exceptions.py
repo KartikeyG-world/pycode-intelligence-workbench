@@ -38,6 +38,7 @@ IMPLICIT_EXCEPTION_TABLE = {
     "async_iteration": None,
     "unpacking": ("TypeError", "ValueError"),
     "context_entry": None,
+    "context_exit": None,
     "async_context_entry": None,
     "async_context_exit": None,
     "delete_target": None,
@@ -90,6 +91,7 @@ class ImplicitSource:
     kind: str
     exceptions: Optional[Tuple[str, ...]]
     description: str
+    provenance: Optional[str] = None
 
     def ancestors(self) -> Optional[Set[type]]:
         """Union of exception classes in the MRO of every possible exception."""

@@ -5,7 +5,7 @@ from collections import deque
 from typing import Dict, Any, List, Optional, Set, Tuple, Literal
 
 from app.analyzers.exception_types import ExceptionComposition, ExceptionTypes
-from app.analyzers.context_managers import ExitBehavior, SourceContextManagers
+from app.analyzers.context_managers import ContextManagerProtocol, ExitBehavior, SourceContextManagers
 from app.analyzers.implicit_exceptions import (
     IMPLICIT_EXCEPTION_TABLE_VERSION,
     ImplicitExceptionAnalyzer,
@@ -1409,7 +1409,9 @@ class CFGBuilder:
                         label="suppressed -> cleanup",
                     )
                 if label_prefix == "AsyncWith Cleanup":
-                    self._attach_async_context_exit_candidate(abrupt_cleanup, behavior)
+                    self._attach_context_exit_candidate(abrupt_cleanup, behavior, is_async=True)
+                elif label_prefix == "With Cleanup":
+                    self._attach_context_exit_candidate(abrupt_cleanup, behavior, is_async=False)
                 self._add_edge(
                     abrupt_cleanup.block_id,
                     normal_cleanup_id,
@@ -1423,7 +1425,7 @@ class CFGBuilder:
                 label=f"{label_prefix} ({label})",
             )
             cleanup_edge_label = f"{label} -> cleanup"
-            if behavior and not behavior.suppresses and edge_type not in ("return", "break", "continue"):
+            if behavior and behavior.suppresses is False and edge_type not in ("return", "break", "continue"):
                 cleanup_edge_label += f" (not suppressed by {behavior.provenance})"
             for src_id in source_ids:
                 self._add_edge(
@@ -1439,7 +1441,9 @@ class CFGBuilder:
             )
             if fin_final and not fin_final.is_unreachable and fin_final.terminator_type == "fallthrough":
                 if label_prefix == "AsyncWith Cleanup":
-                    self._attach_async_context_exit_candidate(fin_final, behavior)
+                    self._attach_context_exit_candidate(fin_final, behavior, is_async=True)
+                elif label_prefix == "With Cleanup":
+                    self._attach_context_exit_candidate(fin_final, behavior, is_async=False)
                 remaining_may_suppress = tuple(
                     cid for cid in may_suppress_ids if cid != id(cleanup_ctx)
                 )
@@ -1533,7 +1537,7 @@ class CFGBuilder:
             cleanup_ctx = self.cleanup_stack[cleanup_idx]
             cleanup_idx -= 1
             behavior = cleanup_ctx.exit_behavior
-            if behavior is None or not behavior.suppresses:
+            if behavior is None or behavior.suppresses is not True:
                 continue
             if behavior.may_raise:
                 may_suppress_ids += (id(cleanup_ctx),)
@@ -1568,8 +1572,8 @@ class CFGBuilder:
             return
         if isinstance(stmt, (ast.Try, getattr(ast, "TryStar", ast.Try))):
             return
-        if isinstance(stmt, ast.AsyncWith) and sources_override is None:
-            # Each async-with item is attached when its entry is reached, while
+        if isinstance(stmt, (ast.With, ast.AsyncWith)) and sources_override is None:
+            # Each with / async-with item is attached when its entry is reached, while
             # only earlier successfully entered managers are active cleanups.
             return
         sources, uncovered = (
@@ -1647,7 +1651,11 @@ class CFGBuilder:
             kinds = sorted({source.kind for source in route_sources})
             self.modeled_implicit_sources.update(kinds)
             names = sorted({name for source in route_sources if source.exceptions for name in source.exceptions})
-            detail = "candidate" if unknown else "possible " + "/".join(names)
+            provenances = [s.provenance for s in route_sources if s.provenance]
+            if unknown and provenances:
+                detail = f"{'/'.join(dict.fromkeys(provenances))} candidate"
+            else:
+                detail = "candidate" if unknown else "possible " + "/".join(names)
             label = f"implicit {'/'.join(kinds)} ({detail})"
             self._mark_implicit_cleanup_contexts(ancestors, unknown)
             excluded = (StopAsyncIteration,) if all(source.kind == "async_iteration" for source in route_sources) else ()
@@ -1702,8 +1710,11 @@ class CFGBuilder:
                 if behavior.may_raise:
                     cleanup_ctx.saw_raising_exit = True
                     unknown = True  # outer managers may see the replacement
-                elif behavior.suppresses:
-                    return  # the exception never reaches an outer manager
+                if behavior.suppresses is True:
+                    if not behavior.may_raise:
+                        return  # the exception never reaches an outer manager
+                elif behavior.suppresses is None:
+                    cleanup_ctx.saw_arbitrary_exception = True
                 continue
             if not cleanup_ctx.is_known_suppress:
                 cleanup_ctx.saw_arbitrary_exception = True
@@ -1958,6 +1969,14 @@ class CFGBuilder:
             return True, tuple(suppressed), True, False
         return True, tuple(suppressed), False, True
 
+    def _resolve_source_protocol(
+        self, item: ast.withitem, is_async: bool
+    ) -> Optional[ContextManagerProtocol]:
+        """The resolved local context-manager protocol, or ``None``."""
+        if self.context_managers is None:
+            return None
+        return self.context_managers.resolve_protocol(self.scope_id, item.context_expr, is_async)
+
     def _resolve_source_manager(self, item: ast.withitem, is_async: bool) -> Optional[ExitBehavior]:
         """The proven exit behavior of a source-defined manager, or ``None``."""
         if self.context_managers is None:
@@ -1965,7 +1984,8 @@ class CFGBuilder:
         if item.optional_vars is not None and not isinstance(item.optional_vars, ast.Name):
             # Binding ``as (a, b)`` or ``as obj.attr`` can raise inside the managed region.
             return None
-        return self.context_managers.resolve(self.scope_id, item.context_expr, is_async)
+        protocol = self.context_managers.resolve_protocol(self.scope_id, item.context_expr, is_async)
+        return protocol.exit if protocol is not None else None
 
     @staticmethod
     def _match_suppressed_types(
@@ -2050,14 +2070,19 @@ class CFGBuilder:
                     if behavior.may_raise:
                         c_ctx.saw_raising_exit = True
                         saw_arbitrary_cm = True
-                        if behavior.suppresses:
+                        if behavior.suppresses is True:
                             # Only an exception raised by the exit method
                             # itself gets past it, and its type is unknown.
                             may_suppress_ids.append(id(c_ctx))
                             residual_roots = None
                             uncertain = True
-                    elif behavior.suppresses:
+                        elif behavior.suppresses is None:
+                            c_ctx.saw_arbitrary_exception = True
+                    elif behavior.suppresses is True:
                         return c_ctx
+                    elif behavior.suppresses is None:
+                        c_ctx.saw_arbitrary_exception = True
+                        saw_arbitrary_cm = True
                     continue
                 if not c_ctx.is_known_suppress:
                     c_ctx.saw_arbitrary_exception = True
@@ -2906,12 +2931,17 @@ class CFGBuilder:
             self._add_limitation(
                 "Context-manager __exit__/__aexit__ exception suppression cannot be statically proven without execution"
             )
-        if cleanup_ctx.saw_raising_exit:
-            self._add_limitation(
-                f"{cleanup_ctx.exit_behavior.provenance} is proven to "
-                f"{'suppress' if cleanup_ctx.exit_behavior.suppresses else 'propagate'} exceptions, "
-                "but its body may itself raise and replace the original exception"
-            )
+        if cleanup_ctx.saw_raising_exit and cleanup_ctx.exit_behavior is not None:
+            if cleanup_ctx.exit_behavior.suppresses is not None:
+                self._add_limitation(
+                    f"{cleanup_ctx.exit_behavior.provenance} is proven to "
+                    f"{'suppress' if cleanup_ctx.exit_behavior.suppresses else 'propagate'} exceptions, "
+                    "but its body may itself raise and replace the original exception"
+                )
+            else:
+                self._add_limitation(
+                    f"{cleanup_ctx.exit_behavior.provenance} may itself raise and replace an active exception"
+                )
         if cleanup_ctx.saw_implicit_candidate:
             self._add_limitation(
                 "Implicit exceptions inside a source-defined context manager "
@@ -2924,25 +2954,36 @@ class CFGBuilder:
             normal_cleanup_id=cleanup_block.block_id,
         )
         if cleanup_label == "AsyncWith Cleanup":
-            self._attach_async_context_exit_candidate(cleanup_block, cleanup_ctx.exit_behavior)
+            self._attach_context_exit_candidate(cleanup_block, cleanup_ctx.exit_behavior, is_async=True)
+        elif cleanup_label == "With Cleanup":
+            self._attach_context_exit_candidate(cleanup_block, cleanup_ctx.exit_behavior, is_async=False)
         return cleanup_block
 
-    def _attach_async_context_exit_candidate(
+    def _attach_context_exit_candidate(
         self,
         owner: BasicBlock,
         behavior: Optional[ExitBehavior] = None,
+        is_async: bool = True,
     ) -> None:
-        """Route a possible __aexit__ failure after this cleanup invocation."""
-        if behavior is not None and not behavior.may_raise:
-            return  # a source-defined __aexit__ proven not to raise
-        self.modeled_implicit_sources.add("async_context_exit")
+        """Route a possible __exit__/__aexit__ failure after this cleanup invocation."""
+        if is_async:
+            if behavior is not None and not behavior.may_raise:
+                return  # a source-defined __aexit__ proven not to raise
+            kind = "async_context_exit"
+            detail = f"{behavior.provenance} candidate" if behavior is not None else "candidate"
+        else:
+            if behavior is None or not behavior.may_raise:
+                return
+            kind = "context_exit"
+            detail = f"{behavior.provenance} candidate"
+        self.modeled_implicit_sources.add(kind)
         for frame in self.implicit_try_frames:
             frame["modeled"] = True
             frame["unsafe_statements"] = frame.get("unsafe_statements", 0) + 1
             frame["analyzed_safe"] = False
         if not (self.try_stack or self.cleanup_stack):
             return
-        label = "implicit async_context_exit (candidate)"
+        label = f"implicit {kind} ({detail})"
         self._mark_implicit_cleanup_contexts(None, unknown=True)
         self._route_implicit_exception(owner, None, True, label)
 
@@ -2977,13 +3018,38 @@ class CFGBuilder:
             entry_block = header
 
             is_sup, sup_types, sup_uncertain, clean_args = self._resolve_with_item_suppression(item, is_async)
+            protocol = None if is_sup else self._resolve_source_protocol(item, is_async)
             # A later item is entered under the protection of earlier ones.
-            if is_async and self.implicit_analyzer is not None:
-                item_stmt = ast.AsyncWith(
-                    items=[ast.withitem(context_expr=item.context_expr, optional_vars=None)],
-                    body=[],
-                )
-                item_sources, item_uncovered = self.implicit_analyzer.statement_sources(item_stmt)
+            if self.implicit_analyzer is not None:
+                if is_sup and clean_args:
+                    item_sources, item_uncovered = [], []
+                else:
+                    if (
+                        protocol is not None
+                        and not protocol.init_may_raise
+                        and isinstance(item.context_expr, ast.Call)
+                    ):
+                        arg_exprs = [*item.context_expr.args, *(kw.value for kw in item.context_expr.keywords)]
+                        context_expr_to_check = ast.Tuple(elts=arg_exprs, ctx=ast.Load())
+                    else:
+                        context_expr_to_check = item.context_expr
+                    stmt_cls = ast.AsyncWith if is_async else ast.With
+                    item_stmt = stmt_cls(
+                        items=[ast.withitem(context_expr=context_expr_to_check, optional_vars=None)],
+                        body=[],
+                    )
+                    item_sources, item_uncovered = self.implicit_analyzer.statement_sources(item_stmt)
+                    if protocol is not None:
+                        entry_kinds = ("context_entry", "async_context_entry")
+                        if not protocol.entry.may_raise:
+                            item_sources = [s for s in item_sources if s.kind not in entry_kinds]
+                        else:
+                            item_sources = [
+                                ImplicitSource(s.kind, s.exceptions, s.description, provenance=protocol.entry.provenance)
+                                if s.kind in entry_kinds
+                                else s
+                                for s in item_sources
+                            ]
                 self._attach_statement_implicit_sources(
                     stmt,
                     header,
@@ -2991,11 +3057,6 @@ class CFGBuilder:
                     item_uncovered,
                     owner_override=header,
                 )
-            elif not (is_sup and clean_args) and any(
-                ctx.exit_behavior is not None and ctx.exit_behavior.suppresses for ctx in item_contexts
-            ):
-                self._mark_implicit_cleanup_contexts(None, unknown=True)
-                self._route_implicit_exception(header, None, True, "implicit context_entry (candidate)")
             cleanup_ctx = _CleanupContext(
                 len(self.loop_stack),
                 len(self.try_stack),
@@ -3007,10 +3068,13 @@ class CFGBuilder:
             )
             self.cleanup_stack.append(cleanup_ctx)
             item_contexts.append(cleanup_ctx)
-            if is_async and item.optional_vars is not None:
+            if item.optional_vars is not None and not isinstance(item.optional_vars, ast.Name):
                 target_stmt = ast.Assign(
                     targets=[copy.deepcopy(item.optional_vars)],
-                    value=ast.Name(id="__async_with_value__", ctx=ast.Load()),
+                    value=ast.Name(
+                        id="__async_with_value__" if is_async else "__with_value__",
+                        ctx=ast.Load(),
+                    ),
                 )
                 self._attach_statement_implicit_sources(
                     target_stmt,

@@ -153,20 +153,33 @@ def gen():
 
     assert cfgs["gen@2"].cyclomatic_status == "COMPLETE"
 
-@pytest.mark.parametrize("statement, suspensions", [
-    ('result = (yield "a") and (yield "b")', 2),
-    ('result = (yield "a") or (yield "b")', 2),
-    ('return ready or (yield "b")', 1),
-    ('consume(ready and (yield "b"))', 1),
-    ('result = (yield "a") and ((yield "b") or (yield "c"))', 3),
-    ('result = ready and (yield "b") and (yield "c")', 2),
+@pytest.mark.parametrize("statement, suspensions, decisions", [
+    ('result = (yield "a") and (yield "b")', 2, {"and": 1}),
+    ('result = (yield "a") or (yield "b")', 2, {"or": 1}),
+    ('return ready or (yield "b")', 1, {"or": 1}),
+    ('consume(ready and (yield "b"))', 1, {"and": 1}),
+    ('result = (yield "a") and ((yield "b") or (yield "c"))', 3, {"and": 1, "or": 1}),
+    ('result = ready and (yield "b") and (yield "c")', 2, {"and": 2}),
 ])
-def test_short_circuit_boolean_yields_are_modeled(statement, suspensions):
+def test_short_circuit_boolean_yields_are_modeled(statement, suspensions, decisions):
     _, cfg = build_generator(f"\ndef gen():\n    {statement}\n")
 
-    assert cfg.cyclomatic_status == "COMPLETE"
-    assert len(edges_of(cfg, "yield_suspend")) == suspensions
-    assert len(edges_of(cfg, "yield_resume")) == suspensions
+    # The Boolean control flow is modeled, but the external generator protocol
+    # remains conservative: caller values, exceptions and lifecycle are unknown.
+    assert_protocol_graph(cfg, suspensions, complexity=1 + sum(decisions.values()))
+    assert_reachable_protocol_graph(cfg)
+    assert cfg.decision_points == decisions
+    assert any("external candidate events" in item for item in cfg.limitations)
+    suspension_ids = {edge.target for edge in edges_of(cfg, "yield_suspend")}
+    assert len(suspension_ids) == suspensions
+    for suspension in suspension_ids:
+        events = outgoing(cfg, cfg.nodes[suspension])
+        assert sorted(edge.edge_type for edge in events) == [
+            "yield_close", "yield_resume", "yield_send", "yield_throw",
+        ]
+        assert protocol_event(cfg, "yield_send", suspension) is protocol_event(
+            cfg, "yield_resume", suspension
+        )
 
 
 @pytest.mark.parametrize("operator", ["and", "or"])

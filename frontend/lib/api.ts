@@ -253,3 +253,27 @@ export async function checkBackendHealth(): Promise<{
     return { status: "offline", database: { connected: false, type: "disconnected" } };
   }
 }
+
+
+export async function analyzeProject(
+  files: import("@/types/projectAnalysis").ProjectFileInput[],
+  entrypoint?: string,
+): Promise<import("@/types/projectAnalysis").ProjectAnalyzeResponse> {
+  const response = await fetch(`${API_BASE}/analyze/project`, {
+    method: "POST",
+    headers: await jsonHeaders(),
+    body: JSON.stringify({ files, entrypoint: entrypoint || undefined }),
+  });
+  if (response.status === 401) {
+    throw new AuthenticationRequiredError("Sign in to analyze a project.");
+  }
+  if (!response.ok) {
+    const detail = await readErrorDetail(response, "Project analysis failed.");
+    throw new Error(
+      typeof detail === "string"
+        ? detail
+        : "Project analysis failed. Check the file paths and code, then try again.",
+    );
+  }
+  return response.json();
+}

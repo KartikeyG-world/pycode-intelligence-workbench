@@ -196,8 +196,11 @@ def gen_numbers(n):
         cfgs = CFGBuilder.build_all(tree)
         cfg = cfgs["gen_numbers@2"]
 
-        assert cfg.cyclomatic_status == "COMPLETE"
-        assert "Generator yield/resume control flow is summarized" not in cfg.limitations
+        assert cfg.cyclomatic_status == "PARTIAL"
+        assert cfg.decision_cyclomatic == cfg.cyclomatic_complexity == 2
+        assert cfg.graph_cyclomatic == 5
+        assert cfg.cyclomatic_discrepancy == -3
+        assert cfg.is_provisional
         edge_types = [edge.edge_type for edge in cfg.edges]
         assert "yield_suspend" in edge_types
         assert "yield_resume" in edge_types

@@ -53,6 +53,9 @@ CFGEdgeType = Literal[
     "with_cleanup",
     "yield_suspend",
     "yield_resume",
+    "yield_send",
+    "yield_throw",
+    "yield_close",
 ]
 
 
@@ -386,6 +389,7 @@ class CFGBuilder:
         self.implicit_try_frames: List[Dict[str, Any]] = []
         self.modeled_implicit_sources: Set[str] = set()
         self.unmodeled_implicit_ops: Set[str] = set()
+        self.modeled_protocol_yield_sites: Set[Tuple[int, ...]] = set()
 
     def _collect_scope_names(self, body: List[ast.stmt]) -> Set[str]:
         names: Set[str] = set()
@@ -1197,8 +1201,61 @@ class CFGBuilder:
             )
             self._add_edge(curr.block_id, suspension.block_id, "yield_suspend", "generator suspended")
             self._add_edge(suspension.block_id, continuation.block_id, "yield_resume", "next generator advancement")
+            self._model_generator_protocol(yield_node, suspension, continuation)
             curr = continuation
         return curr
+
+    @staticmethod
+    def _protocol_yield_site(node: ast.AST) -> Tuple[int, ...]:
+        # Lowered expressions are copies, but retain their source positions.
+        # For manually constructed ASTs without positions, use object identity.
+        position = tuple(getattr(node, field, None) for field in (
+            "lineno", "col_offset", "end_lineno", "end_col_offset",
+        ))
+        return position if all(value is not None for value in position) else (id(node),)
+
+    def _model_generator_protocol(
+        self, node: ast.Yield, suspension: BasicBlock, continuation: BasicBlock,
+    ) -> None:
+        """Model external events at a local, already suspended generator yield.
+
+        The event blocks contain no AST statements: neither the sent value nor
+        the thrown exception is evaluated. In particular GeneratorExit is the
+        interpreter's built-in class, not a possibly shadowed source name.
+        """
+        if isinstance(self.scope_node, ast.AsyncFunctionDef):
+            self._add_limitation(
+                "Async generator asend/athrow/aclose protocol transitions are not modeled"
+            )
+            return
+
+        self.modeled_protocol_yield_sites.add(self._protocol_yield_site(node))
+        self._add_limitation(
+            "Generator send/throw/close transitions are external candidate events; "
+            "caller values, exception types and generator lifecycle state are unresolved"
+        )
+        self._add_edge(suspension.block_id, continuation.block_id, "yield_send", "send (external value)")
+
+        thrown = self._create_block(
+            block_type="raise_block", label="throw (external exception)", lineno=suspension.lineno,
+        )
+        thrown.terminator_type = "raise"
+        self._add_edge(suspension.block_id, thrown.block_id, "yield_throw", "throw (candidate)")
+        self._finish_exception_dispatch(
+            thrown, None, True, suspension.lineno, "throw (unhandled candidate)",
+        )
+
+        closing = self._create_block(
+            block_type="raise_block", label="close (GeneratorExit)", lineno=suspension.lineno,
+        )
+        closing.terminator_type = "raise"
+        self._add_edge(suspension.block_id, closing.block_id, "yield_close", "close (GeneratorExit)")
+        self._finish_exception_dispatch(
+            closing, [ExceptionComposition(tuple(
+                base for base in GeneratorExit.__mro__ if issubclass(base, BaseException)
+            ))], False,
+            suspension.lineno, "close (GeneratorExit terminates generator)",
+        )
 
     def _get_statement_yields(self, stmt: ast.stmt) -> List[ast.AST]:
         """Return yield expressions evaluated by this statement, in evaluation order.
@@ -1575,7 +1632,12 @@ class CFGBuilder:
         sources, uncovered = (
             (sources_override, uncovered_override)
             if sources_override is not None
-            else self.implicit_analyzer.statement_sources(stmt)
+            else self.implicit_analyzer.statement_sources(
+                stmt,
+                protocol_yield_modeled=lambda node: (
+                    self._protocol_yield_site(node) in self.modeled_protocol_yield_sites
+                ),
+            )
         )
         if isinstance(stmt, (ast.With, ast.AsyncWith)):
             suppress_items = [
@@ -2222,7 +2284,15 @@ class CFGBuilder:
 
             for handler, target in context.handlers:
                 if handler_ancestors is None:
-                    match = None
+                    # Unknown injected exceptions can match any typed clause,
+                    # but an unconditional catch-all stops further dispatch.
+                    match = True if handler.type is None else None
+                    if handler.type is not None and self.exception_types is not None:
+                        resolved, ids = self.exception_types.resolve_handler_types(
+                            handler, self.exception_scope
+                        )
+                        if resolved and ids is not None and BaseException in ids:
+                            match = True
                 else:
                     match = self._residual_handler_matches(handler, handler_ancestors)
                 if match is False:

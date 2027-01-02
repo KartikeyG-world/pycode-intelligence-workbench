@@ -17,7 +17,7 @@ import ast
 import builtins
 import operator
 from dataclasses import dataclass
-from typing import List, Optional, Set, Tuple
+from typing import Callable, List, Optional, Set, Tuple
 
 IMPLICIT_EXCEPTION_TABLE_VERSION = "1.4"
 
@@ -198,8 +198,12 @@ class ImplicitExceptionAnalyzer:
     def _table_or_unknown(self, kind: str, proven: bool):
         return IMPLICIT_EXCEPTION_TABLE[kind] if proven else None
 
-    def statement_sources(self, stmt: ast.stmt) -> Tuple[List[ImplicitSource], List[str]]:
+    def statement_sources(
+        self, stmt: ast.stmt,
+        protocol_yield_modeled: Optional[Callable[[ast.AST], bool]] = None,
+    ) -> Tuple[List[ImplicitSource], List[str]]:
         """Return (sources, uncovered operation descriptions) for one statement."""
+        self.protocol_yield_modeled = protocol_yield_modeled
         self.sources: List[ImplicitSource] = []
         self.uncovered: List[str] = []
         if isinstance(stmt, _INERT_STATEMENTS):
@@ -557,7 +561,12 @@ class ImplicitExceptionAnalyzer:
         if isinstance(node, (ast.Yield, ast.YieldFrom)):
             if node.value is not None:
                 self.visit(node.value)
-            self.uncovered.append("exception injection at yield suspension")
+            if not (
+                isinstance(node, ast.Yield)
+                and self.protocol_yield_modeled is not None
+                and self.protocol_yield_modeled(node)
+            ):
+                self.uncovered.append("exception injection at yield suspension")
             return
 
         if isinstance(node, ast.Await):

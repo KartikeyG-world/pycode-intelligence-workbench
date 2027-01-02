@@ -417,6 +417,10 @@ def _extract_parameters(args: ast.arguments) -> Dict[str, Any]:
     }
 
 
+# Marks a class whose attributes may be rewritten under a name that is not known statically.
+ANY_ATTRIBUTE = "*"
+
+
 class FunctionInfo:
     """Represents a statically indexed Python function, method, or module entrypoint."""
 
@@ -527,7 +531,25 @@ class ClassInfo:
         self.decorators = decorators or []
         self.has_unknown_decorator = has_unknown_decorator
         self.rebound_attributes: Set[str] = set()
+        # Attribute name -> index of the first module statement that can patch it from outside.
+        self.patched_attributes: Dict[str, int] = {}
         self.has_wildcard_import: bool = False
+
+    def record_patch(self, name: str, statement: int) -> None:
+        self.patched_attributes[name] = min(statement, self.patched_attributes.get(name, statement))
+
+    def is_rebound(self, name: str, position: Optional[int] = None) -> bool:
+        """True unless ``name`` is provably untouched when the code at ``position`` runs.
+
+        ``position`` is the module statement that runs the code during import,
+        or ``None`` when that order is unknown, so that any patch counts.
+        """
+        if name in self.rebound_attributes:
+            return True
+        return any(
+            first is not None and (position is None or position >= first)
+            for first in (self.patched_attributes.get(name), self.patched_attributes.get(ANY_ATTRIBUTE))
+        )
 
 
 class FunctionIndex:
@@ -574,6 +596,8 @@ class FunctionIndex:
         self._has_dynamic_sys_modules_mutation: bool = False
         # Lexical scope-level origin tables for scope-aware resolve_origin().
         self._module_node: Optional[ast.Module] = None
+        self._import_time_calls: Dict[ast.Call, int] = {}
+        self._first_attribute_write: Dict[str, int] = {}
         self._scope_origins: Dict[ast.AST, Dict[str, List[Tuple[str, int, int, bool]]]] = {}
         self._scope_parents: Dict[ast.AST, Optional[ast.AST]] = {}
         self._scope_globals: Dict[ast.AST, Set[str]] = {}
@@ -1727,29 +1751,95 @@ class FunctionIndex:
         # syntactic write makes dispatch through that attribute uncertain.
         module_node = self.module_func.node if self.module_func else None
         if module_node is not None:
-            for node in ast.walk(module_node):
-                targets: List[ast.AST] = []
-                if isinstance(node, ast.Assign):
-                    targets = list(node.targets)
-                elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
-                    targets = [node.target]
-                elif isinstance(node, ast.Delete):
-                    targets = list(node.targets)
-                for target in targets:
-                    if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
-                        for owner in self.name_to_classes.get(target.value.id, []):
-                            owner.rebound_attributes.add(target.attr)
-                if (
-                    isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Name)
-                    and node.func.id == "setattr"
-                    and len(node.args) >= 2
-                    and isinstance(node.args[0], ast.Name)
-                    and isinstance(node.args[1], ast.Constant)
-                    and isinstance(node.args[1].value, str)
-                ):
-                    for owner in self.name_to_classes.get(node.args[0].id, []):
-                        owner.rebound_attributes.add(node.args[1].value)
+            aliases = self._collect_class_aliases(module_node)
+            # Module statements run once, in order. Nothing inside statement N,
+            # a function body included, can run before statement N is reached.
+            for statement, top_level in enumerate(module_node.body):
+                self._record_import_time_calls(top_level, statement)
+                for node in ast.walk(top_level):
+                    self._record_reflective_patch(node, aliases, statement)
+                    if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                        self._first_attribute_write.setdefault(node.attr, statement)
+                    targets: List[ast.AST] = []
+                    if isinstance(node, ast.Assign):
+                        targets = list(node.targets)
+                    elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                        targets = [node.target]
+                    elif isinstance(node, ast.Delete):
+                        targets = list(node.targets)
+                    for target in targets:
+                        if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+                            for owner in aliases.get(target.value.id, []):
+                                owner.record_patch(target.attr, statement)
+
+    def _record_import_time_calls(self, node: ast.AST, statement: int) -> None:
+        """Records the calls that run while the module statement ``statement`` executes.
+
+        Function, lambda and generator bodies can run later, so they are left out.
+        Class bodies and comprehensions bind names of their own and are left out too.
+        """
+        skipped = (
+            ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
+            ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp,
+        )
+        pending = [node]
+        while pending:
+            current = pending.pop()
+            if isinstance(current, skipped):
+                continue
+            if isinstance(current, ast.Call):
+                self._import_time_calls[current] = statement
+            pending.extend(ast.iter_child_nodes(current))
+
+    def _collect_class_aliases(self, module_node: ast.AST) -> Dict[str, List[ClassInfo]]:
+        """Names that may denote each source class: its own name and plain ``A = Class`` aliases.
+
+        Deliberately over-approximate, because it only ever makes dispatch
+        less certain.
+        """
+        aliases = {name: list(classes) for name, classes in self.name_to_classes.items()}
+        pairs = [
+            (target.id, node.value.id)
+            for node in ast.walk(module_node)
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Name)
+            for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+            if isinstance(target, ast.Name)
+        ]
+        changed = True
+        while changed:
+            changed = False
+            for alias, source in pairs:
+                known = aliases.setdefault(alias, [])
+                for owner in aliases.get(source, []):
+                    if owner not in known:
+                        known.append(owner)
+                        changed = True
+        return aliases
+
+    def _record_reflective_patch(
+        self, node: ast.AST, aliases: Dict[str, List[ClassInfo]], statement: int
+    ) -> None:
+        """Records ``setattr``-style writes and deletes whose target may be a source class.
+
+        A literal attribute name invalidates that attribute. A computed name
+        could be any of them, recorded as ``ANY_ATTRIBUTE``.
+        """
+        if not isinstance(node, ast.Call):
+            return
+        func = node.func
+        direct = isinstance(func, ast.Name) and func.id in {"setattr", "delattr"}
+        through_type = (
+            isinstance(func, ast.Attribute)
+            and func.attr in {"__setattr__", "__delattr__"}
+            and isinstance(func.value, ast.Name)
+            and func.value.id in {"type", "object"}
+        )
+        if not (direct or through_type) or len(node.args) < 2 or not isinstance(node.args[0], ast.Name):
+            return
+        name = node.args[1]
+        literal = isinstance(name, ast.Constant) and isinstance(name.value, str)
+        for owner in aliases.get(node.args[0].id, []):
+            owner.record_patch(name.value if literal else ANY_ATTRIBUTE, statement)
 
     @staticmethod
     def is_canonical_super_receiver(expr: ast.AST) -> bool:
@@ -1906,7 +1996,7 @@ class FunctionIndex:
                 enclosing_cls = self.classes.get(scope_id)
                 if check_shadowing and enclosing_cls and (
                     enclosing_cls.has_wildcard_import
-                    or base_name in enclosing_cls.rebound_attributes
+                    or enclosing_cls.is_rebound(base_name)
                     or any(c.parent_scope_id == scope_id for c in self.name_to_classes.get(base_name, []))
                 ):
                     return None, []
@@ -2085,7 +2175,7 @@ class FunctionIndex:
                 return None
             visited.add(next_base.class_id)
 
-            if next_base.has_wildcard_import or attr_name in next_base.rebound_attributes:
+            if next_base.has_wildcard_import or next_base.is_rebound(attr_name):
                 return None
 
             matches = self.class_methods.get((next_base.class_id, attr_name), [])
@@ -2115,7 +2205,7 @@ class FunctionIndex:
         while current is not None:
             if current.startswith("class:"):
                 owner = self.classes.get(current)
-                if owner is None or owner.has_wildcard_import or name in owner.rebound_attributes:
+                if owner is None or owner.has_wildcard_import or owner.is_rebound(name):
                     return None
             elif current == "<module>":
                 if self._has_module_wildcard_import or name in self._module_rebound_names:
@@ -2204,7 +2294,7 @@ class FunctionIndex:
         return [cls] + merged
 
     def _resolve_method_in_mro(
-        self, receiver_class: ClassInfo, attr_name: str
+        self, receiver_class: ClassInfo, attr_name: str, position: Optional[int] = None
     ) -> Optional[FunctionInfo]:
         """Resolve the first effective method in a proven C3 MRO."""
         mro = self._static_class_mro(receiver_class)
@@ -2213,8 +2303,8 @@ class FunctionIndex:
         for owner in mro:
             if (
                 owner.has_wildcard_import
-                or attr_name in owner.rebound_attributes
-                or "__getattribute__" in owner.rebound_attributes
+                or owner.is_rebound(attr_name, position)
+                or owner.is_rebound("__getattribute__", position)
                 or self.class_methods.get((owner.class_id, "__getattribute__"))
             ):
                 # Custom attribute lookup can redirect even an otherwise
@@ -2265,6 +2355,16 @@ class FunctionIndex:
         if not type_name.isidentifier():
             return None
         return self._resolve_class_name_in_scope(caller, type_name)
+
+    def _module_class_receiver(self, call_node: ast.Call) -> Optional[ClassInfo]:
+        """The source class named by ``Class.method()`` in a module statement, if certain."""
+        receiver = call_node.func.value
+        if not isinstance(receiver, ast.Name) or self._has_dynamic_globals_mutation:
+            return None
+        candidate = self.resolve_visible_class("<module>", receiver.id)
+        if candidate is None or candidate.lineno >= call_node.lineno:
+            return None
+        return candidate
 
     def resolve_call(
         self, caller_id: str, call_node: ast.Call
@@ -2334,19 +2434,19 @@ class FunctionIndex:
             attr_name = call_node.func.attr
             # Instance attribute writes can replace a method even when the
             # receiver's annotated class and MRO are known.
-            module_node = self.module_func.node if self.module_func else None
-            if module_node is not None and any(
-                isinstance(node, ast.Attribute)
-                and node.attr == attr_name
-                and isinstance(node.ctx, (ast.Store, ast.Del))
-                for node in ast.walk(module_node)
-            ):
+            position = self._import_time_calls.get(call_node)
+            first_write = self._first_attribute_write.get(attr_name)
+            if first_write is not None and (position is None or position >= first_write):
                 return None, f"dynamic_dispatch:{attr_name}"
 
             receiver_class = self._receiver_class_for_call(caller, call_node.func.value)
+            module_class = None
+            if receiver_class is None and position is not None:
+                module_class = self._module_class_receiver(call_node)
+                receiver_class = module_class
             if receiver_class is not None:
-                target = self._resolve_method_in_mro(receiver_class, attr_name)
-                is_class_receiver = (
+                target = self._resolve_method_in_mro(receiver_class, attr_name, position)
+                is_class_receiver = module_class is not None or (
                     isinstance(call_node.func.value, ast.Name)
                     and (
                         call_node.func.value.id == "cls"

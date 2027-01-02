@@ -54,9 +54,7 @@ class ComplexityAnalyzer:
         # File-wide operation diagnostics (each scope analysed on its own) for
         # optimization suggestions; per-function costs come from CostComposer.
         op_report = self.operation_analyzer.analyze_all_scopes(
-            tree, container_calls={id(site.call_node): site.container_receiver.kind
-                                   for site in call_graph.call_sites
-                                   if site.container_receiver is not None},
+            tree, container_calls=call_graph.container_call_kinds(),
         )
 
         has_recursion = len(recurrence_relations) > 0 or len(call_graph.recursion_components) > 0

@@ -32,6 +32,8 @@ sequence types, opaque imports and unsupported APIs remain unresolved.
 | [`bisect`](https://docs.python.org/3/library/bisect.html) `bisect`, `bisect_left`, `bisect_right` | O(log n) | Searches a list or tuple without mutation; a fixed literal upper bound can make the search constant. |
 | `bisect.insort`, `insort_left`, `insort_right` | O(n) | Searches and then shifts list items to insert one; bounding the search does not bound the shifting. |
 
+For bisect and insort, a prior module-level function that simply returns its argument or a literal is treated as a constant-cost key. Search applies the key to each probed item. Insertion also applies it once to the item being inserted. Dynamic callbacks and custom sequences remain unresolved.
+
 Here `n` is the input sequence length at the operation (its maximum over
 calls when used in a loop), not the number of items in the search key. When
 the sequence size is independent of the surrounding loop bounds, it is shown

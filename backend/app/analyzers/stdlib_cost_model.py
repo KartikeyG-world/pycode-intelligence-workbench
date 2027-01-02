@@ -36,7 +36,7 @@ SEQUENCE_OPERATIONS = {
 }
 
 
-def sequence_argument(origin: str, call: ast.Call) -> Optional[ast.expr]:
+def sequence_argument(origin: str, call: ast.Call, *, proven_key: bool = False) -> Optional[ast.expr]:
     """Bind supported arguments without guessing at unpacking, callbacks or bounds."""
     operation = SEQUENCE_OPERATIONS[origin]
     if any(isinstance(arg, ast.Starred) for arg in call.args):
@@ -57,6 +57,8 @@ def sequence_argument(origin: str, call: ast.Call) -> Optional[ast.expr]:
         if name not in arguments:
             continue
         arg = arguments[name]
+        if name == "key" and proven_key:
+            continue
         if not isinstance(arg, ast.Constant):
             return None
         if name == "key" and arg.value is not None:
@@ -137,6 +139,36 @@ class SequenceOperationOrigins:
                         if module in ("heapq", "bisect"):
                             self._escaped_modules.add(module)
         return self._bindings
+
+    def constant_bisect_key(self, caller_id: str, call: ast.Call) -> bool:
+        """Prove a simple local key returns its input or a constant in O(1).
+
+        More complex or rebound callbacks stay unresolved. A module definition
+        must precede the caller, just like the imported sequence operation.
+        """
+        key = next((kw.value for kw in call.keywords if kw.arg == "key"), None)
+        if not isinstance(key, ast.Name) or self.module is None:
+            return False
+        bindings = self._collect_bindings().get(key.id, [])
+        if len(bindings) != 1 or not isinstance(bindings[0], ast.FunctionDef):
+            return False
+        fn = bindings[0]
+        caller = self.index.functions.get(caller_id)
+        boundary = caller.node if caller and caller.node is not self.module else call
+        if fn not in self.module.body or (fn.end_lineno, fn.end_col_offset) >= (boundary.lineno, boundary.col_offset):
+            return False
+        args = fn.args
+        params = [*args.posonlyargs, *args.args]
+        if (fn.decorator_list or len(params) != 1 or args.vararg or args.kwarg
+                or args.kwonlyargs or args.defaults):
+            return False
+        body = list(fn.body)
+        if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+            body = body[1:]
+        return len(body) == 1 and isinstance(body[0], ast.Return) and (
+            isinstance(body[0].value, ast.Constant)
+            or isinstance(body[0].value, ast.Name) and body[0].value.id == params[0].arg
+        )
 
     def grows_iterated_list(self, call: ast.Call, sequence: ast.expr) -> bool:
         if not isinstance(sequence, ast.Name):

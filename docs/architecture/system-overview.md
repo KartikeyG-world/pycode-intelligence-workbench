@@ -1,6 +1,6 @@
 # System Architecture Overview
 
-**Canonical repository baseline:** `main`, merge commit `e298ebba14b69a5c494e4b07308d3bd40aae1cd5` (integrating Phase 1C via PR #27; feature branch final commit `d6160f1983183273f20f29fc0af960236ac20984`, implementation checkpoint `9f70e57624aca59017fc5b570e42c67340987260`).
+**Historical implementation snapshot:** `main`, merge commit `e298ebba14b69a5c494e4b07308d3bd40aae1cd5` (integrating Phase 1C via PR #27; feature branch final commit `d6160f1983183273f20f29fc0af960236ac20984`, implementation checkpoint `9f70e57624aca59017fc5b570e42c67340987260`).
 **Previous backend baseline:** public `main`, commit `c26fdd36837bc0782c9e840b370f478e306857a2` (Phase 1B.2 Unit 6 at `64adf3d256f04ff43796b933875887b2f34d3179` via PR #26).
 
 ---

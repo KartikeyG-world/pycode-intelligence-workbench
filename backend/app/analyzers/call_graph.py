@@ -24,6 +24,7 @@ from app.analyzers.generator_delegation import AsyncBound, Delegation, Delegatio
 from app.analyzers.iterator_state import collect_iterator_bounds
 
 from app.analyzers.container_receivers import BUILTIN_CONTAINER_METHODS, ContainerReceivers, Receiver
+from app.analyzers.cross_module_constants import UNRESOLVED as _CONST_UNRESOLVED, ScopedConstantEnv
 
 
 def _in_async_loop(loops: List[ast.AST]) -> bool:
@@ -149,10 +150,11 @@ class RecursionComponent:
 class CallGraph:
     """Constructs and analyzes the interprocedural static call graph."""
 
-    def __init__(self, function_index: FunctionIndex):
+    def __init__(self, function_index: FunctionIndex, constant_env: Optional[ScopedConstantEnv] = None):
         self.index = function_index
+        self.constant_env = constant_env
         self.container_receivers = ContainerReceivers(function_index)
-        self.delegation_resolver = DelegationResolver(function_index)
+        self.delegation_resolver = DelegationResolver(function_index, constant_env=constant_env)
         self.async_bounds: Dict[ast.expr, AsyncBound] = {}
         # Loops and comprehension clauses that repeat each eagerly evaluated
         # list/set/dict comprehension, outermost first.
@@ -1114,6 +1116,8 @@ class CallGraph:
                 a = a.value
             if isinstance(a, ast.Constant):
                 classifications.append({"category": "CONSTANT", "detail": str(a.value)})
+            elif self.constant_env is not None and (cval := self.constant_env.eval_expr(a)) is not _CONST_UNRESOLVED:
+                classifications.append({"category": "CONSTANT", "detail": str(cval)})
             elif isinstance(a, ast.Name):
                 if a.id in active_loop_vars:
                     classifications.append({"category": "LOOP_VARIABLE_SIZE", "detail": a.id})
@@ -1153,6 +1157,8 @@ class CallGraph:
         """Classifies an argument passed at a call site to evaluate input size scaling."""
         if isinstance(arg_node, ast.Constant):
             return f"constant:{arg_node.value}"
+        if self.constant_env is not None and (cval := self.constant_env.eval_expr(arg_node)) is not _CONST_UNRESOLVED:
+            return f"constant:{cval}"
         if isinstance(arg_node, ast.Name):
             return f"var:{arg_node.id}"
         if isinstance(arg_node, ast.Subscript) and isinstance(arg_node.slice, ast.Slice):

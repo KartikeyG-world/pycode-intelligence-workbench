@@ -8,6 +8,7 @@ import ast
 from dataclasses import dataclass
 from typing import Optional
 
+from app.analyzers.cross_module_constants import UNRESOLVED, ScopedConstantEnv
 from app.analyzers.function_index import FunctionIndex, bound_names, iter_binding_nodes
 
 
@@ -24,20 +25,29 @@ _DYNAMIC_NAMESPACE = {"globals", "locals", "vars", "eval", "exec"}
 _ASYNC_NAMESPACE_RISKS = _DYNAMIC_NAMESPACE | {"setattr", "delattr", "__globals__"}
 
 
-def _integer(node: ast.AST) -> Optional[int]:
+def _integer(node: ast.AST, constant_env: Optional[ScopedConstantEnv] = None) -> Optional[int]:
     if isinstance(node, ast.Constant) and type(node.value) is int:
         return node.value
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
         value = node.operand
         if isinstance(value, ast.Constant) and type(value.value) is int:
             return -value.value if isinstance(node.op, ast.USub) else value.value
+    if constant_env is not None:
+        return constant_env.eval_int(node)
     return None
 
 
-def _scalar_literal(node: ast.AST) -> bool:
-    return isinstance(node, ast.Constant) and type(node.value) in (
+def _scalar_literal(node: ast.AST, constant_env: Optional[ScopedConstantEnv] = None) -> bool:
+    if isinstance(node, ast.Constant) and type(node.value) in (
         int, float, complex, bool, str, bytes, type(None),
-    )
+    ):
+        return True
+    if constant_env is not None:
+        value = constant_env.eval_expr(node)
+        return value is not UNRESOLVED and type(value) in (
+            int, float, complex, bool, str, bytes, type(None),
+        )
+    return False
 
 
 def _arguments_fit(call: ast.Call, fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -88,8 +98,9 @@ def fixed_range_count(start: int, stop: Optional[int] = None, step: int = 1) -> 
 class DelegationResolver:
     """Shared evidence for call-graph costs and CFG delegation summaries."""
 
-    def __init__(self, index: FunctionIndex):
+    def __init__(self, index: FunctionIndex, constant_env: Optional[ScopedConstantEnv] = None):
         self.index = index
+        self.constant_env = constant_env
         self._namespace_scanned = False
         self._dynamic_namespace = False
         self._declared_elsewhere: set[str] = set()
@@ -258,7 +269,7 @@ class DelegationResolver:
             # One forwarding layer only. Restrict the inner call to literals
             # so specializing the wrapper cannot hide eager argument work.
             if (not allow_forward or not isinstance(source, ast.Call) or source.keywords
-                    or not all(_scalar_literal(arg) for arg in source.args)):
+                    or not all(_scalar_literal(arg, self.constant_env) for arg in source.args)):
                 return None
             inner = self.async_bound(target, source, allow_forward=False)
             if inner is None:
@@ -275,7 +286,7 @@ class DelegationResolver:
             if (isinstance(source, ast.Name) and source.id == params[0].arg
                     and isinstance(argument, (ast.List, ast.Tuple))):
                 source = argument
-        if isinstance(source, (ast.List, ast.Tuple)) and all(_scalar_literal(x) for x in source.elts):
+        if isinstance(source, (ast.List, ast.Tuple)) and all(_scalar_literal(x, self.constant_env) for x in source.elts):
             return AsyncBound(len(source.elts), f"{target}: literal sequence", limitations)
         if (not isinstance(source, ast.Call) or not isinstance(source.func, ast.Name)
                 or source.func.id != "range" or not self._builtin("range")
@@ -286,7 +297,7 @@ class DelegationResolver:
         if (argument is not None and len(args) == 1 and isinstance(args[0], ast.Name)
                 and args[0].id == params[0].arg):
             args = [argument]
-        values = [_integer(arg) for arg in args]
+        values = [_integer(arg, self.constant_env) for arg in args]
         if None in values or (len(values) == 3 and values[2] == 0):
             return None
         return AsyncBound(fixed_range_count(*values), f"{target}: fixed builtin range", limitations)
@@ -294,7 +305,7 @@ class DelegationResolver:
     def _range(self, caller_id: str, call: ast.Call) -> Delegation:
         if not self._builtin("range") or call.keywords or not 1 <= len(call.args) <= 3:
             return UNKNOWN
-        values = [_integer(arg) for arg in call.args]
+        values = [_integer(arg, self.constant_env) for arg in call.args]
         step = values[2] if len(values) == 3 else 1
         if step is None or step == 0:
             return UNKNOWN

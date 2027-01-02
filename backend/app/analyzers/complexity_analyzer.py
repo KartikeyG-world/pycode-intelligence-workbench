@@ -7,6 +7,7 @@ from app.analyzers.recurrence_solver import RecurrenceRelation
 from app.analyzers.operation_analyzer import OperationAnalyzer, OperationReport
 from app.analyzers.structure_analyzer import StructureAnalyzer
 from app.analyzers.complexity_classes import ComplexityClass
+from app.analyzers.cross_module_constants import ScopedConstantEnv
 from app.analyzers.function_index import FunctionIndex
 from app.analyzers.call_graph import CallGraph
 from app.analyzers.cost_composer import CostComposer, FunctionCost
@@ -38,17 +39,26 @@ class ComplexityAnalyzer:
         self,
         tree: ast.AST,
         target_python_syntax_version: Optional[str] = None,
+        module_constants: Optional[Dict[str, Any]] = None,
     ) -> AnalyzeResponse:
         # 0. Execute unified Phase 1B.2 static metrics pipeline
         scope_metrics, project_metrics = self.metrics_pipeline.run(tree)
 
         # 1. Index functions and construct interprocedural call graph
+        constant_env = (
+            ScopedConstantEnv(tree, module_constants)
+            if module_constants
+            else None
+        )
         function_index = FunctionIndex.from_ast(tree)
-        call_graph = CallGraph(function_index)
+        call_graph = CallGraph(function_index, constant_env=constant_env)
 
         # 2. Extract global loop and recurrence objects for backward compatibility
         loops = self.loop_analyzer.analyze(
-            tree, async_bounds=call_graph.async_bounds, iterator_bounds=call_graph.iterator_bounds
+            tree,
+            async_bounds=call_graph.async_bounds,
+            iterator_bounds=call_graph.iterator_bounds,
+            constant_env=constant_env,
         )
         recurrence_relations = self.recursion_analyzer.analyze(tree)
         # File-wide operation diagnostics (each scope analysed on its own) for
@@ -57,6 +67,7 @@ class ComplexityAnalyzer:
             tree, container_calls={id(site.call_node): site.container_receiver.kind
                                    for site in call_graph.call_sites
                                    if site.container_receiver is not None},
+            constant_env=constant_env,
         )
 
         has_recursion = len(recurrence_relations) > 0 or len(call_graph.recursion_components) > 0

@@ -1,6 +1,7 @@
 import ast
 from typing import List, Dict, Any, Optional, Set, Tuple
 
+from app.analyzers.cross_module_constants import UNRESOLVED as _CONST_UNRESOLVED, ScopedConstantEnv
 from app.analyzers.function_index import FunctionIndex, iter_scope_nodes
 from app.analyzers.generator_delegation import AsyncBound, DelegationResolver, fixed_range_count
 from app.analyzers.iterator_state import IteratorBound, collect_iterator_bounds
@@ -140,16 +141,19 @@ class LoopAnalyzer:
         self._len_is_bound_anywhere: bool = False
         self._len_binding_cache: Dict[int, bool] = {}
         self._helper_resolver: Optional[HelperProgressResolver] = None
+        self._constant_env: Optional[ScopedConstantEnv] = None
 
     def analyze(
         self, tree: ast.AST, skip_nested_functions: bool = False,
         module_tree: Optional[ast.Module] = None,
         async_bounds: Optional[Dict[ast.expr, AsyncBound]] = None,
         iterator_bounds: Optional[Dict[ast.expr, IteratorBound]] = None,
+        constant_env: Optional[ScopedConstantEnv] = None,
     ) -> List[LoopInfo]:
         self.loops = []
         self._loop_counter = 0
         self._root = module_tree if module_tree is not None else tree
+        self._constant_env = constant_env
         self._async_bounds = async_bounds if async_bounds is not None else {}
         # Standalone callers may not have built the pipeline's call graph.
         module = module_tree if module_tree is not None else tree
@@ -409,6 +413,21 @@ class LoopAnalyzer:
                         False,
                         1.0,
                     )
+                if self._constant_env is not None:
+                    for part in ast.walk(bound_arg):
+                        if isinstance(part, ast.Name):
+                            cval = self._constant_env.resolve_name(part)
+                            if cval is not _CONST_UNRESOLVED and (
+                                isinstance(cval, bool) or not isinstance(cval, int)
+                            ):
+                                return (
+                                    "unknown",
+                                    "Unknown",
+                                    f"Range bound '{iterable_str}' uses a non-integer constant; growth cannot be classified statically.",
+                                    iterable_str,
+                                    False,
+                                    1.0,
+                                )
 
                 # Check if bound_arg depends on an outer loop variable
                 dep_var, dep_deg = self._check_outer_var_dependence(bound_arg, outer_vars)
@@ -478,6 +497,10 @@ class LoopAnalyzer:
                     return inner_symbol, "O(n)", f"Enumerating over {inner_symbol}.", iterable_str, False, 1.0
 
         # Iterating over collection: for x in arr:
+        if self._constant_env is not None:
+            cval = self._constant_env.eval_expr(iter_node)
+            if cval is not _CONST_UNRESOLVED and isinstance(cval, (str, bytes, tuple)):
+                return "constant", "O(1)", "Iterating over proven constant collection.", iterable_str, False, 0.0
         symbol = self._extract_symbol(iter_node)
         if symbol == "constant":
             return "constant", "O(1)", "Iterating over constant collection.", iterable_str, False, 0.0
@@ -534,6 +557,12 @@ class LoopAnalyzer:
             return {(): node.value} if node.value != 0 else {}
 
         if isinstance(node, ast.Name):
+            if self._constant_env is not None:
+                cval = self._constant_env.resolve_name(node)
+                if cval is not _CONST_UNRESOLVED:
+                    if isinstance(cval, bool) or not isinstance(cval, int):
+                        return None
+                    return {(): cval} if cval != 0 else {}
             return {((("var", node.id), 1),): 1}
 
         if isinstance(node, ast.Call):
@@ -699,24 +728,28 @@ class LoopAnalyzer:
         # single representable bound under the bound_symbol contract.
         return None
 
-    @staticmethod
-    def _int_literal(node: ast.AST) -> Optional[int]:
-        """Value of an integer literal such as ``3`` or ``-1``; None for anything else."""
+    def _int_literal(self, node: ast.AST) -> Optional[int]:
+        """Value of an integer literal or proven imported integer constant; None otherwise."""
+        if self._constant_env is not None:
+            return self._constant_env.eval_int(node)
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
-            inner = LoopAnalyzer._int_literal(node.operand)
+            inner = self._int_literal(node.operand)
             if inner is None:
                 return None
             return -inner if isinstance(node.op, ast.USub) else inner
-        if isinstance(node, ast.Constant) and isinstance(node.value, int):
+        if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
             return int(node.value)
         return None
 
-    @staticmethod
-    def _non_int_literal(node: ast.AST) -> bool:
-        """True for a literal that range() rejects with TypeError, such as ``3.0``, ``-1.5`` or ``"3"``."""
+    def _non_int_literal(self, node: ast.AST) -> bool:
+        """True for a literal or proven imported constant that range() rejects, such as ``3.0`` or ``"3"``."""
+        if self._constant_env is not None:
+            val = self._constant_env.eval_expr(node)
+            if val is not _CONST_UNRESOLVED:
+                return isinstance(val, bool) or not isinstance(val, int)
         while isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
             node = node.operand
-        return isinstance(node, ast.Constant) and not isinstance(node.value, int)
+        return isinstance(node, ast.Constant) and (isinstance(node.value, bool) or not isinstance(node.value, int))
 
     def _range_count_bound(self, args: List[ast.expr], keywords: List[ast.keyword], iterable_str: str):
         """Relate ``range(start, stop, step)`` to its iteration count.
@@ -824,6 +857,10 @@ class LoopAnalyzer:
         return None, 1.0
 
     def _extract_symbol(self, node: ast.AST) -> str:
+        if self._constant_env is not None:
+            cval = self._constant_env.eval_expr(node)
+            if cval is not _CONST_UNRESOLVED and isinstance(cval, (int, str, bytes, tuple)) and not isinstance(cval, bool):
+                return "constant"
         if isinstance(node, ast.Name):
             return node.id
         elif isinstance(node, ast.Constant):

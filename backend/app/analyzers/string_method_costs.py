@@ -2,7 +2,7 @@
 
 import ast
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from app.analyzers.complexity_classes import ComplexityClass
 
@@ -30,11 +30,18 @@ class StringMethodCost:
     explanation: str
 
 
-def _fixed_text(node: ast.AST) -> bool:
-    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+def _fixed_text(node: ast.AST, constant_env: Any = None) -> bool:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return True
+    if constant_env is not None:
+        return isinstance(constant_env.eval_expr(node), str)
+    return False
 
 
-def _fixed_index(node: ast.AST) -> bool:
+def _fixed_index(node: ast.AST, constant_env: Any = None) -> bool:
+    if constant_env is not None and not isinstance(node, ast.Constant):
+        if constant_env.eval_int(node) is not None:
+            return True
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
         node = node.operand
     return isinstance(node, ast.Constant) and type(node.value) is int
@@ -46,11 +53,11 @@ def _term(*factors: str) -> ComplexityClass:
     return ComplexityClass.from_big_o(f"O({expression})")
 
 
-def _size(node: ast.AST, variable: str) -> str:
-    return "1" if _fixed_text(node) else variable
+def _size(node: ast.AST, variable: str, constant_env: Any = None) -> str:
+    return "1" if _fixed_text(node, constant_env) else variable
 
 
-def _bind(method: str, call: ast.Call) -> Optional[dict[str, ast.AST]]:
+def _bind(method: str, call: ast.Call, constant_env: Any = None) -> Optional[dict[str, ast.AST]]:
     parameters, required, keywords = STRING_METHODS[method]
     if len(call.args) > len(parameters) or any(isinstance(a, ast.Starred) for a in call.args):
         return None
@@ -61,13 +68,15 @@ def _bind(method: str, call: ast.Call) -> Optional[dict[str, ast.AST]]:
         bound[keyword.arg] = keyword.value
     if any(name not in bound for name in parameters[:required]):
         return None
-    if any(not _fixed_index(bound[name]) for name in ("start", "end", "count", "maxsplit") if name in bound):
+    if any(not _fixed_index(bound[name], constant_env) for name in ("start", "end", "count", "maxsplit") if name in bound):
         return None
     return bound
 
 
 def model_string_method(
-    call: ast.Call, builtin_type: Callable[[ast.AST], Optional[str]]
+    call: ast.Call,
+    builtin_type: Callable[[ast.AST], Optional[str]],
+    constant_env: Any = None,
 ) -> Optional[StringMethodCost]:
     """Model valid direct calls from proven evidence; never evaluate source."""
     if not isinstance(call.func, ast.Attribute):
@@ -76,11 +85,11 @@ def model_string_method(
     receiver = call.func.value
     if method not in STRING_METHODS or builtin_type(receiver) != "str":
         return None
-    bound = _bind(method, call)
+    bound = _bind(method, call, constant_env=constant_env)
     if bound is None:
         return None
 
-    source = _size(receiver, "s")
+    source = _size(receiver, "s", constant_env)
     constant = ComplexityClass.constant()
     if method == "join":
         items = bound["iterable"]
@@ -91,7 +100,7 @@ def model_string_method(
             ):
                 return None
             cardinality = "1"
-            text = "1" if all(_fixed_text(item) for item in items.elts) else "t"
+            text = "1" if all(_fixed_text(item, constant_env) for item in items.elts) else "t"
             separators = _term(source) if len(items.elts) >= 2 else constant
             auxiliary = constant
         else:
@@ -100,7 +109,7 @@ def model_string_method(
                 return None
             # For exact str iteration the item count and total text length
             # share a dimension. CPython materializes its characters for join.
-            cardinality = _size(items, "k")
+            cardinality = _size(items, "k", constant_env)
             text = cardinality if kind == "str" else "t"
             separators = _term(cardinality, source)
             auxiliary = _term(cardinality) if kind == "str" else constant
@@ -111,13 +120,15 @@ def model_string_method(
 
     pattern = bound.get("sub", bound.get("sep", bound.get("old")))
     whitespace = method in {"split", "rsplit"} and (
-        pattern is None or isinstance(pattern, ast.Constant) and pattern.value is None
+        pattern is None
+        or (isinstance(pattern, ast.Constant) and pattern.value is None)
+        or (constant_env is not None and constant_env.eval_expr(pattern) is None)
     )
     if not whitespace and (pattern is None or builtin_type(pattern) != "str"):
         return None
     # A fixed separator reduces to a source scan. For a variable substring use
     # a safe comparison bound rather than asserting a tight interpreter bound.
-    pattern_size = "1" if whitespace else _size(pattern, "p")
+    pattern_size = "1" if whitespace else _size(pattern, "p", constant_env)
     search = _term(source, pattern_size)
     # CPython may widen the separator/needle to the source's Unicode width.
     search_auxiliary = _term(pattern_size)
@@ -132,7 +143,7 @@ def model_string_method(
         # At most s+1 matches, including the empty old string case. The
         # coarse upper bound intentionally does not specialize literal count.
         result = ComplexityClass.dominant_of(
-            _term(source), _term(source, _size(replacement, "r"))
+            _term(source), _term(source, _size(replacement, "r", constant_env))
         )
         # Width normalization can keep widened inputs or an intermediate
         # output buffer alive. The output bound dominates source/replacement.

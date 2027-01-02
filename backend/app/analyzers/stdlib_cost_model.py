@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from app.analyzers.complexity_classes import ComplexityClass
+from app.analyzers.cross_module_constants import UNRESOLVED, ScopedConstantEnv
 from app.analyzers.function_index import FunctionIndex, bound_names
 
 
@@ -36,7 +37,23 @@ SEQUENCE_OPERATIONS = {
 }
 
 
-def sequence_argument(origin: str, call: ast.Call) -> Optional[ast.expr]:
+def _sequence_bound_value(
+    node: ast.expr, constant_env: Optional[ScopedConstantEnv] = None
+) -> tuple[bool, Any]:
+    if isinstance(node, ast.Constant):
+        return True, node.value
+    if constant_env is not None:
+        value = constant_env.eval_expr(node)
+        if value is not UNRESOLVED:
+            return True, value
+    return False, None
+
+
+def sequence_argument(
+    origin: str,
+    call: ast.Call,
+    constant_env: Optional[ScopedConstantEnv] = None,
+) -> Optional[ast.expr]:
     """Bind supported arguments without guessing at unpacking, callbacks or bounds."""
     operation = SEQUENCE_OPERATIONS[origin]
     if any(isinstance(arg, ast.Starred) for arg in call.args):
@@ -56,31 +73,42 @@ def sequence_argument(origin: str, call: ast.Call) -> Optional[ast.expr]:
     for name in ("lo", "hi", "key"):
         if name not in arguments:
             continue
-        arg = arguments[name]
-        if not isinstance(arg, ast.Constant):
+        resolved, value = _sequence_bound_value(arguments[name], constant_env)
+        if not resolved:
             return None
-        if name == "key" and arg.value is not None:
+        if name == "key" and value is not None:
             return None
         if name in ("lo", "hi") and not (
-            type(arg.value) is int and arg.value >= 0
-            or name == "hi" and arg.value is None
+            type(value) is int and value >= 0
+            or name == "hi" and value is None
         ):
             return None
     return arguments["a"]
 
 
-def sequence_time_bound(origin: str, call: ast.Call, sequence: ast.expr) -> ComplexityClass:
+def sequence_time_bound(
+    origin: str,
+    call: ast.Call,
+    sequence: ast.expr,
+    constant_env: Optional[ScopedConstantEnv] = None,
+) -> ComplexityClass:
     operation = SEQUENCE_OPERATIONS[origin]
     if isinstance(sequence, (ast.List, ast.Tuple)) and not any(
         isinstance(elt, ast.Starred) for elt in sequence.elts
     ):
         return ComplexityClass.constant()
+    if constant_env is not None:
+        seq_val = constant_env.eval_expr(sequence)
+        if isinstance(seq_val, tuple):
+            return ComplexityClass.constant()
     if operation is _SEARCH:
         hi = call.args[3] if len(call.args) > 3 else next(
             (kw.value for kw in call.keywords if kw.arg == "hi"), None
         )
-        if isinstance(hi, ast.Constant) and type(hi.value) is int:
-            return ComplexityClass.constant()
+        if hi is not None:
+            resolved, hi_val = _sequence_bound_value(hi, constant_env)
+            if resolved and type(hi_val) is int:
+                return ComplexityClass.constant()
     return ComplexityClass.from_big_o(operation.time_bound)
 
 

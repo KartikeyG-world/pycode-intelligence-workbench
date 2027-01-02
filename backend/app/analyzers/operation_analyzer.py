@@ -3,6 +3,7 @@ import weakref
 from functools import partial
 from typing import Collection, Callable, FrozenSet, Iterator, List, Dict, Any, Tuple, Set, Optional
 
+from app.analyzers.cross_module_constants import UNRESOLVED, ScopedConstantEnv
 from app.analyzers.function_index import (
     IMMEDIATE_KEY_CALLBACK_FUNCTIONS,
     IMMEDIATE_KEY_CALLBACK_METHODS,
@@ -41,7 +42,11 @@ def _merge_type_environments(envs: List[Dict[str, str]]) -> Dict[str, str]:
     return merged
 
 
-def _constant_iter_size(node: ast.AST, shadowed_names: Set[str]) -> Optional[int]:
+def _constant_iter_size(
+    node: ast.AST,
+    shadowed_names: Set[str],
+    constant_env: Optional[ScopedConstantEnv] = None,
+) -> Optional[int]:
     """Return a proven literal iteration count, or None when unknown."""
     if isinstance(node, ast.List):
         if any(isinstance(element, ast.Starred) for element in node.elts):
@@ -67,10 +72,14 @@ def _constant_iter_size(node: ast.AST, shadowed_names: Set[str]) -> Optional[int
         return len(node.keys)
     if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
         return len(node.value)
+    if constant_env is not None and isinstance(node, ast.Name):
+        cval = constant_env.resolve_name(node)
+        if isinstance(cval, (str, bytes, tuple)):
+            return len(cval)
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "range":
         if node.func.id in shadowed_names:
             return None
-        args = [_constant_int_value(arg) for arg in node.args]
+        args = [_constant_int_value(arg, constant_env) for arg in node.args]
         if len(node.keywords) != 0 or any(arg is None for arg in args):
             return None
         if 1 <= len(args) <= 3 and (len(args) < 3 or args[2] != 0):
@@ -78,7 +87,10 @@ def _constant_iter_size(node: ast.AST, shadowed_names: Set[str]) -> Optional[int
     return None
 
 
-def _constant_bool_value(node: Optional[ast.AST]) -> Optional[bool]:
+def _constant_bool_value(
+    node: Optional[ast.AST],
+    constant_env: Optional[ScopedConstantEnv] = None,
+) -> Optional[bool]:
     """Return a proven boolean condition value, or None when unknown."""
     if node is None:
         return None
@@ -89,6 +101,10 @@ def _constant_bool_value(node: Optional[ast.AST]) -> Optional[bool]:
             return False
         if isinstance(node.value, (int, float, str, bytes)):
             return bool(node.value)
+    if constant_env is not None and not isinstance(node, ast.Constant):
+        cval = constant_env.eval_expr(node)
+        if cval is not UNRESOLVED and type(cval) in (bool, int, float, str, bytes, tuple, type(None)):
+            return bool(cval)
     return None
 
 
@@ -344,13 +360,20 @@ def _is_collection_literal_or_comp(node: ast.AST) -> bool:
     )
 
 
-def _is_constant_int(node: ast.AST) -> bool:
+def _is_constant_int(
+    node: ast.AST,
+    constant_env: Optional[ScopedConstantEnv] = None,
+) -> bool:
     """Return True when ``node`` is an integer literal (not a bool).
 
     Any integer literal is a compile-time constant, so a collection scaled
     by one allocates a fixed number of elements, independent of the input.
     """
-    return isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool)
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return True
+    if constant_env is not None and not isinstance(node, ast.Constant):
+        return constant_env.eval_int(node) is not None
+    return False
 
 
 def _may_yield_items(node: ast.AST) -> bool:
@@ -410,7 +433,11 @@ MATERIALIZING_COLLECTION_CONSTRUCTORS: FrozenSet[str] = frozenset({
 })
 
 
-def _is_constant_sized_iter(node: ast.AST, shadowed_names: Optional[Set[str]] = None) -> bool:
+def _is_constant_sized_iter(
+    node: ast.AST,
+    shadowed_names: Optional[Set[str]] = None,
+    constant_env: Optional[ScopedConstantEnv] = None,
+) -> bool:
     """Return True when iterating ``node`` runs a provably constant number
     of times.
 
@@ -424,23 +451,30 @@ def _is_constant_sized_iter(node: ast.AST, shadowed_names: Optional[Set[str]] = 
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "range":
         if "range" in shadowed or node.keywords or not (1 <= len(node.args) <= 3):
             return False
-        return all(_constant_int_value(arg) is not None for arg in node.args)
+        return all(_constant_int_value(arg, constant_env) is not None for arg in node.args)
     if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
         return all(
-            _is_constant_sized_iter(elt.value, shadowed) if isinstance(elt, ast.Starred) else True
+            _is_constant_sized_iter(elt.value, shadowed, constant_env) if isinstance(elt, ast.Starred) else True
             for elt in node.elts
         )
     if isinstance(node, ast.Dict):
         return all(
-            _is_constant_sized_iter(val, shadowed) if key is None else True
+            _is_constant_sized_iter(val, shadowed, constant_env) if key is None else True
             for key, val in zip(node.keys, node.values)
         )
     if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
         return True
+    if constant_env is not None and isinstance(node, ast.Name):
+        cval = constant_env.resolve_name(node)
+        if isinstance(cval, (str, bytes, tuple)):
+            return True
     return False
 
 
-def _constant_int_value(node: Optional[ast.AST]) -> Optional[int]:
+def _constant_int_value(
+    node: Optional[ast.AST],
+    constant_env: Optional[ScopedConstantEnv] = None,
+) -> Optional[int]:
     """Return the integer value when ``node`` is an integer literal.
 
     A leading unary minus or plus is unwrapped (``-3`` is a UnaryOp in
@@ -452,14 +486,19 @@ def _constant_int_value(node: Optional[ast.AST]) -> Optional[int]:
     if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
         return node.value
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
-        value = _constant_int_value(node.operand)
+        value = _constant_int_value(node.operand, constant_env)
         if value is None:
             return None
         return -value if isinstance(node.op, ast.USub) else value
+    if constant_env is not None:
+        return constant_env.eval_int(node)
     return None
 
 
-def _is_constant_bounded_slice(slice_node: ast.Slice) -> bool:
+def _is_constant_bounded_slice(
+    slice_node: ast.Slice,
+    constant_env: Optional[ScopedConstantEnv] = None,
+) -> bool:
     """Return True when a slice copies at most a constant number of elements.
 
     The size of ``seq[lower:upper:step]`` is bounded by a constant
@@ -473,9 +512,9 @@ def _is_constant_bounded_slice(slice_node: ast.Slice) -> bool:
     from the end (``row[:-3:-1]``) or a fixed starting index
     (``row[10::-1]``) bounds it instead.
     """
-    lower = _constant_int_value(slice_node.lower)
-    upper = _constant_int_value(slice_node.upper)
-    step = _constant_int_value(slice_node.step)
+    lower = _constant_int_value(slice_node.lower, constant_env)
+    upper = _constant_int_value(slice_node.upper, constant_env)
+    step = _constant_int_value(slice_node.step, constant_env)
     if slice_node.step is not None and step is None:
         # A variable step may reverse the slice, so the direction — and
         # therefore the size — cannot be bounded from the bounds alone.
@@ -489,9 +528,16 @@ def _is_constant_bounded_slice(slice_node: ast.Slice) -> bool:
     return (upper is not None and upper >= 0) or (lower is not None and lower < 0)
 
 
-def _membership_target_is_static(node: Optional[ast.AST]) -> bool:
+def _membership_target_is_static(
+    node: Optional[ast.AST],
+    constant_env: Optional[ScopedConstantEnv] = None,
+) -> bool:
     """A list/tuple literal of constants: scanning it is O(1) (issue #345)."""
-    return isinstance(node, (ast.List, ast.Tuple)) and all(isinstance(e, ast.Constant) for e in node.elts)
+    if isinstance(node, (ast.List, ast.Tuple)) and all(isinstance(e, ast.Constant) for e in node.elts):
+        return True
+    if constant_env is not None and isinstance(node, ast.Name):
+        return isinstance(constant_env.resolve_name(node), tuple)
+    return False
 
 
 def _inside_deferred_or_comprehension(target: ast.AST, root: ast.AST) -> bool:
@@ -571,6 +617,7 @@ def _collect_comprehension_shadows(nodes: List[ast.AST]) -> Dict[int, Set[str]]:
 def _classify_starred_call_args(
     args: List[ast.AST],
     shadowed_names: Set[str],
+    constant_env: Optional[ScopedConstantEnv] = None,
 ) -> Tuple[List[str], bool]:
     """Classify positional call arguments, expanding starred sequence literals.
 
@@ -594,23 +641,27 @@ def _classify_starred_call_args(
                     if isinstance(elt, ast.Starred):
                         _visit_arg(elt.value, unpacked=True)
                     else:
-                        arg_sizes.append(_classify_iterable_size(elt, shadowed_names))
+                        arg_sizes.append(_classify_iterable_size(elt, shadowed_names, constant_env))
                 return
             if isinstance(arg, ast.Constant) and isinstance(arg.value, (str, bytes)):
                 for _ in arg.value:
                     arg_sizes.append("constant")
                 return
             has_opaque_starred = True
-            arg_sizes.append(_classify_iterable_size(arg, shadowed_names))
+            arg_sizes.append(_classify_iterable_size(arg, shadowed_names, constant_env))
             return
-        arg_sizes.append(_classify_iterable_size(arg, shadowed_names))
+        arg_sizes.append(_classify_iterable_size(arg, shadowed_names, constant_env))
 
     for arg in args:
         _visit_arg(arg, unpacked=False)
     return arg_sizes, has_opaque_starred
 
 
-def _classify_materializing_call_size(node: ast.Call, shadowed_names: Set[str]) -> str:
+def _classify_materializing_call_size(
+    node: ast.Call,
+    shadowed_names: Set[str],
+    constant_env: Optional[ScopedConstantEnv] = None,
+) -> str:
     """Classify the element count of a materializing built-in call as
     ``'constant'``, ``'dynamic'``, or ``'unknown'``.
     """
@@ -620,7 +671,7 @@ def _classify_materializing_call_size(node: ast.Call, shadowed_names: Set[str]) 
     if fname in shadowed_names or fname not in MATERIALIZING_COLLECTION_CONSTRUCTORS:
         return "unknown"
 
-    pos_sizes, _ = _classify_starred_call_args(node.args, shadowed_names)
+    pos_sizes, _ = _classify_starred_call_args(node.args, shadowed_names, constant_env)
     pos_size = (
         "constant"
         if not pos_sizes
@@ -633,7 +684,7 @@ def _classify_materializing_call_size(node: ast.Call, shadowed_names: Set[str]) 
 
     if fname == "dict":
         kw_sizes = [
-            _classify_iterable_size(kw.value, shadowed_names)
+            _classify_iterable_size(kw.value, shadowed_names, constant_env)
             for kw in node.keywords
             if kw.arg is None
         ]
@@ -647,16 +698,20 @@ def _classify_materializing_call_size(node: ast.Call, shadowed_names: Set[str]) 
     return pos_size
 
 
-def _classify_iterable_size(node: ast.AST, shadowed_names: Set[str]) -> str:
+def _classify_iterable_size(
+    node: ast.AST,
+    shadowed_names: Set[str],
+    constant_env: Optional[ScopedConstantEnv] = None,
+) -> str:
     """Classify the size of an iterable expression as ``'constant'``,
     ``'dynamic'`` (evidently input-sized), or ``'unknown'``.
     """
     if isinstance(node, ast.NamedExpr):
-        return _classify_iterable_size(node.value, shadowed_names)
+        return _classify_iterable_size(node.value, shadowed_names, constant_env)
 
     if isinstance(node, ast.IfExp):
-        left = _classify_iterable_size(node.body, shadowed_names)
-        right = _classify_iterable_size(node.orelse, shadowed_names)
+        left = _classify_iterable_size(node.body, shadowed_names, constant_env)
+        right = _classify_iterable_size(node.orelse, shadowed_names, constant_env)
         if "dynamic" in (left, right):
             return "dynamic"
         if left == "constant" and right == "constant":
@@ -670,7 +725,7 @@ def _classify_iterable_size(node: ast.AST, shadowed_names: Set[str]) -> str:
         starred = [elt.value for elt in node.elts if isinstance(elt, ast.Starred)]
         if not starred:
             return "constant"
-        sizes = [_classify_iterable_size(val, shadowed_names) for val in starred]
+        sizes = [_classify_iterable_size(val, shadowed_names, constant_env) for val in starred]
         if "dynamic" in sizes:
             return "dynamic"
         return "constant" if all(s == "constant" for s in sizes) else "unknown"
@@ -679,7 +734,7 @@ def _classify_iterable_size(node: ast.AST, shadowed_names: Set[str]) -> str:
         unpacked = [val for key, val in zip(node.keys, node.values) if key is None]
         if not unpacked:
             return "constant"
-        sizes = [_classify_iterable_size(val, shadowed_names) for val in unpacked]
+        sizes = [_classify_iterable_size(val, shadowed_names, constant_env) for val in unpacked]
         if "dynamic" in sizes:
             return "dynamic"
         return "constant" if all(s == "constant" for s in sizes) else "unknown"
@@ -688,7 +743,7 @@ def _classify_iterable_size(node: ast.AST, shadowed_names: Set[str]) -> str:
         comp_shadowed = set(shadowed_names)
         gen_sizes: List[str] = []
         for gen in node.generators:
-            gen_sizes.append(_classify_iterable_size(gen.iter, comp_shadowed))
+            gen_sizes.append(_classify_iterable_size(gen.iter, comp_shadowed, constant_env))
             comp_shadowed.update(_collect_target_names(gen.target))
         if "dynamic" in gen_sizes:
             return "dynamic"
@@ -696,28 +751,35 @@ def _classify_iterable_size(node: ast.AST, shadowed_names: Set[str]) -> str:
 
     if isinstance(node, ast.Subscript):
         if isinstance(node.slice, ast.Slice):
-            if _is_constant_bounded_slice(node.slice):
+            if _is_constant_bounded_slice(node.slice, constant_env):
                 return "constant"
-            base_size = _classify_iterable_size(node.value, shadowed_names)
+            base_size = _classify_iterable_size(node.value, shadowed_names, constant_env)
             if base_size in ("constant", "unknown"):
                 return base_size
             return "dynamic"
-        return "unknown" if _classify_iterable_size(node.value, shadowed_names) == "unknown" else "dynamic"
+        return "unknown" if _classify_iterable_size(node.value, shadowed_names, constant_env) == "unknown" else "dynamic"
 
-    if isinstance(node, (ast.Name, ast.Attribute)):
+    if isinstance(node, ast.Name):
+        if constant_env is not None:
+            cval = constant_env.resolve_name(node)
+            if isinstance(cval, (str, bytes, tuple)):
+                return "constant"
+        return "dynamic"
+
+    if isinstance(node, ast.Attribute):
         return "dynamic"
 
     if isinstance(node, ast.BinOp):
         if isinstance(node.op, ast.Mult):
             for collection, other in ((node.left, node.right), (node.right, node.left)):
                 if _is_nonempty_collection_operand(collection):
-                    return "constant" if _constant_int_value(other) is not None else "dynamic"
+                    return "constant" if _constant_int_value(other, constant_env) is not None else "dynamic"
                 if isinstance(collection, ast.List) and not _may_yield_items(collection):
                     return "constant"
             return "unknown"
         if isinstance(node.op, ast.Add):
-            left = _classify_iterable_size(node.left, shadowed_names)
-            right = _classify_iterable_size(node.right, shadowed_names)
+            left = _classify_iterable_size(node.left, shadowed_names, constant_env)
+            right = _classify_iterable_size(node.right, shadowed_names, constant_env)
             if "dynamic" in (left, right):
                 return "dynamic"
             if left == "constant" and right == "constant":
@@ -729,14 +791,14 @@ def _classify_iterable_size(node: ast.AST, shadowed_names: Set[str]) -> str:
         if isinstance(node.func, ast.Name) and node.func.id not in shadowed_names:
             fname = node.func.id
             if fname == "range":
-                return "constant" if _is_constant_sized_iter(node, shadowed_names) else "dynamic"
+                return "constant" if _is_constant_sized_iter(node, shadowed_names, constant_env) else "dynamic"
             if fname in MATERIALIZING_COLLECTION_CONSTRUCTORS:
-                return _classify_materializing_call_size(node, shadowed_names)
+                return _classify_materializing_call_size(node, shadowed_names, constant_env)
             if fname in ("enumerate", "reversed", "iter", "filter"):
-                return _classify_iterable_size(node.args[0], shadowed_names) if node.args else "unknown"
+                return _classify_iterable_size(node.args[0], shadowed_names, constant_env) if node.args else "unknown"
             if fname == "map":
                 if len(node.args) >= 2:
-                    iter_sizes, _ = _classify_starred_call_args(node.args[1:], shadowed_names)
+                    iter_sizes, _ = _classify_starred_call_args(node.args[1:], shadowed_names, constant_env)
                     if "constant" in iter_sizes:
                         return "constant"
                     if "dynamic" in iter_sizes:
@@ -745,7 +807,7 @@ def _classify_iterable_size(node: ast.AST, shadowed_names: Set[str]) -> str:
             if fname == "zip":
                 if not node.args:
                     return "constant"
-                arg_sizes, _ = _classify_starred_call_args(node.args, shadowed_names)
+                arg_sizes, _ = _classify_starred_call_args(node.args, shadowed_names, constant_env)
                 if not arg_sizes:
                     return "constant"
                 if "constant" in arg_sizes:
@@ -759,22 +821,30 @@ def _classify_iterable_size(node: ast.AST, shadowed_names: Set[str]) -> str:
             and not node.args
             and not node.keywords
         ):
-            return _classify_iterable_size(node.func.value, shadowed_names)
+            return _classify_iterable_size(node.func.value, shadowed_names, constant_env)
         return "unknown"
 
     return "unknown"
 
 
-def is_constant_sized_materializing_call(node: ast.AST, shadowed_names: Optional[Set[str]] = None) -> bool:
+def is_constant_sized_materializing_call(
+    node: ast.AST,
+    shadowed_names: Optional[Set[str]] = None,
+    constant_env: Optional[ScopedConstantEnv] = None,
+) -> bool:
     """Return True when ``node`` is a non-shadowed materializing built-in call
     whose materialized container has a provably constant element count.
     """
     if not isinstance(node, ast.Call):
         return False
-    return _classify_materializing_call_size(node, shadowed_names or set()) == "constant"
+    return _classify_materializing_call_size(node, shadowed_names or set(), constant_env) == "constant"
 
 
-def _has_dynamic_inner_allocation(elt: ast.AST, shadowed_names: Optional[Set[str]] = None) -> bool:
+def _has_dynamic_inner_allocation(
+    elt: ast.AST,
+    shadowed_names: Optional[Set[str]] = None,
+    constant_env: Optional[ScopedConstantEnv] = None,
+) -> bool:
     """Return True when evaluating ``elt`` once per outer iteration allocates
     non-constant, input-sized space.
 
@@ -800,37 +870,52 @@ def _has_dynamic_inner_allocation(elt: ast.AST, shadowed_names: Optional[Set[str
     shadowed = shadowed_names or set()
     # Walrus: the allocated value is the wrapped expression.
     if isinstance(elt, ast.NamedExpr):
-        return _has_dynamic_inner_allocation(elt.value, shadowed)
+        return _has_dynamic_inner_allocation(elt.value, shadowed, constant_env)
     # Conditional: dynamic when either branch is dynamic.
     if isinstance(elt, ast.IfExp):
-        return _has_dynamic_inner_allocation(elt.body, shadowed) or _has_dynamic_inner_allocation(elt.orelse, shadowed)
+        return (
+            _has_dynamic_inner_allocation(elt.body, shadowed, constant_env)
+            or _has_dynamic_inner_allocation(elt.orelse, shadowed, constant_env)
+        )
     # A nested comprehension is dynamic unless every generator iterates a
     # provably constant-sized collection (e.g. range(<int_const>)).
     if isinstance(elt, (ast.ListComp, ast.SetComp, ast.DictComp)):
         comp_shadowed = set(shadowed)
         for gen in elt.generators:
-            if not _is_constant_sized_iter(gen.iter, comp_shadowed):
+            if not _is_constant_sized_iter(gen.iter, comp_shadowed, constant_env):
                 return True
             comp_shadowed.update(_collect_target_names(gen.target))
         if isinstance(elt, ast.DictComp):
-            return _has_dynamic_inner_allocation(elt.key, comp_shadowed) or _has_dynamic_inner_allocation(elt.value, comp_shadowed)
-        return _has_dynamic_inner_allocation(elt.elt, comp_shadowed)
+            return (
+                _has_dynamic_inner_allocation(elt.key, comp_shadowed, constant_env)
+                or _has_dynamic_inner_allocation(elt.value, comp_shadowed, constant_env)
+            )
+        return _has_dynamic_inner_allocation(elt.elt, comp_shadowed, constant_env)
     # A collection literal is dynamic when one of its elements is (or unpacks
     # a dynamic iterable).
     if isinstance(elt, (ast.List, ast.Tuple, ast.Set)):
         for element in elt.elts:
             if isinstance(element, ast.Starred):
-                if _classify_iterable_size(element.value, shadowed) == "dynamic" or _has_dynamic_inner_allocation(element.value, shadowed):
+                if (
+                    _classify_iterable_size(element.value, shadowed, constant_env) == "dynamic"
+                    or _has_dynamic_inner_allocation(element.value, shadowed, constant_env)
+                ):
                     return True
-            elif _has_dynamic_inner_allocation(element, shadowed):
+            elif _has_dynamic_inner_allocation(element, shadowed, constant_env):
                 return True
         return False
     if isinstance(elt, ast.Dict):
         for key, value in zip(elt.keys, elt.values):
             if key is None:
-                if _classify_iterable_size(value, shadowed) == "dynamic" or _has_dynamic_inner_allocation(value, shadowed):
+                if (
+                    _classify_iterable_size(value, shadowed, constant_env) == "dynamic"
+                    or _has_dynamic_inner_allocation(value, shadowed, constant_env)
+                ):
                     return True
-            elif _has_dynamic_inner_allocation(key, shadowed) or _has_dynamic_inner_allocation(value, shadowed):
+            elif (
+                _has_dynamic_inner_allocation(key, shadowed, constant_env)
+                or _has_dynamic_inner_allocation(value, shadowed, constant_env)
+            ):
                 return True
         return False
     # Scalar multiplication is a matrix only when a non-empty collection (or
@@ -838,7 +923,7 @@ def _has_dynamic_inner_allocation(elt: ast.AST, shadowed_names: Optional[Set[str
     # iteration, [0] * 3 is a fixed size, and value * 2 is a scalar.
     if isinstance(elt, ast.BinOp) and isinstance(elt.op, ast.Mult):
         for collection, other in ((elt.left, elt.right), (elt.right, elt.left)):
-            if _is_nonempty_collection_operand(collection) and not _is_constant_int(other):
+            if _is_nonempty_collection_operand(collection) and not _is_constant_int(other, constant_env):
                 return True
         return False
     # A slice copies the sliced value, so it is dynamic when the slice
@@ -847,11 +932,11 @@ def _has_dynamic_inner_allocation(elt: ast.AST, shadowed_names: Optional[Set[str
     # A constant-bounded slice (row[:10], row[2:5], row[-3:]) copies at
     # most a fixed number of elements per iteration.
     if isinstance(elt, ast.Subscript) and isinstance(elt.slice, ast.Slice):
-        if _has_dynamic_inner_allocation(elt.value, shadowed):
+        if _has_dynamic_inner_allocation(elt.value, shadowed, constant_env):
             return True
-        if _is_constant_bounded_slice(elt.slice):
+        if _is_constant_bounded_slice(elt.slice, constant_env):
             return False
-        return _classify_iterable_size(elt.value, shadowed) == "dynamic"
+        return _classify_iterable_size(elt.value, shadowed, constant_env) == "dynamic"
     # Materializing built-in collection constructors allocate input-sized
     # storage when given an input-sized iterable (or dynamic inner elements),
     # while fixed-size calls (list(range(10))), scalar constructors (int(i)),
@@ -862,7 +947,7 @@ def _has_dynamic_inner_allocation(elt: ast.AST, shadowed_names: Optional[Set[str
             and elt.func.id not in shadowed
             and elt.func.id in MATERIALIZING_COLLECTION_CONSTRUCTORS
         ):
-            if _classify_materializing_call_size(elt, shadowed) == "dynamic":
+            if _classify_materializing_call_size(elt, shadowed, constant_env) == "dynamic":
                 return True
             for arg in elt.args:
                 target = arg.value if isinstance(arg, ast.Starred) else arg
@@ -870,12 +955,12 @@ def _has_dynamic_inner_allocation(elt: ast.AST, shadowed_names: Optional[Set[str
                     gen_shadowed = set(shadowed)
                     for gen in target.generators:
                         gen_shadowed.update(_collect_target_names(gen.target))
-                    if _has_dynamic_inner_allocation(target.elt, gen_shadowed):
+                    if _has_dynamic_inner_allocation(target.elt, gen_shadowed, constant_env):
                         return True
-                elif _has_dynamic_inner_allocation(target, shadowed):
+                elif _has_dynamic_inner_allocation(target, shadowed, constant_env):
                     return True
             for kw in elt.keywords:
-                if _has_dynamic_inner_allocation(kw.value, shadowed):
+                if _has_dynamic_inner_allocation(kw.value, shadowed, constant_env):
                     return True
         return False
     # Names, attributes, constants, scalar BinOps and generator expressions
@@ -884,7 +969,11 @@ def _has_dynamic_inner_allocation(elt: ast.AST, shadowed_names: Optional[Set[str
     return False
 
 
-def _is_established_subscript_receiver(node: ast.AST, active: FrozenSet[str]) -> bool:
+def _is_established_subscript_receiver(
+    node: ast.AST,
+    active: FrozenSet[str],
+    constant_env: Optional[ScopedConstantEnv] = None,
+) -> bool:
     """Return True when ``node`` is a receiver whose ``__getitem__`` result
     size is statically established for :func:`_is_proven_constant_element`.
 
@@ -899,6 +988,10 @@ def _is_established_subscript_receiver(node: ast.AST, active: FrozenSet[str]) ->
         return True
     if isinstance(node, ast.Constant):
         return isinstance(node.value, (str, bytes))
+    if constant_env is not None and isinstance(node, ast.Name):
+        cval = constant_env.resolve_name(node)
+        if isinstance(cval, (str, bytes, tuple)):
+            return True
     if isinstance(node, ast.Call):
         if not (isinstance(node.func, ast.Name) and node.func.id not in active):
             return False
@@ -906,15 +999,18 @@ def _is_established_subscript_receiver(node: ast.AST, active: FrozenSet[str]) ->
             return True
         return (
             node.func.id in MATERIALIZING_COLLECTION_CONSTRUCTORS
-            and _classify_materializing_call_size(node, set(active)) == "constant"
+            and _classify_materializing_call_size(node, set(active), constant_env) == "constant"
         )
     if isinstance(node, ast.Subscript):
-        return _is_established_subscript_receiver(node.value, active)
+        return _is_established_subscript_receiver(node.value, active, constant_env)
     return False
 
 
 def comprehension_work(
-    node: ast.expr, shadowed_names: Set[str], comp_shadows: Dict[int, Set[str]]
+    node: ast.expr,
+    shadowed_names: Set[str],
+    comp_shadows: Dict[int, Set[str]],
+    constant_env: Optional[ScopedConstantEnv] = None,
 ) -> Tuple[List[bool], bool]:
     """Whether each clause has a fixed size, and whether an element does O(n) work.
 
@@ -926,17 +1022,21 @@ def comprehension_work(
     def names(child: ast.AST) -> Set[str]:
         return shadowed_names | comp_shadows.get(id(child), set())
 
-    fixed = [_classify_iterable_size(gen.iter, names(gen.iter)) == "constant" for gen in node.generators]
+    fixed = [_classify_iterable_size(gen.iter, names(gen.iter), constant_env) == "constant" for gen in node.generators]
     elements = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
     linear_element = any(
-        _has_dynamic_inner_allocation(element, names(element))
+        _has_dynamic_inner_allocation(element, names(element), constant_env)
         for element in elements
         if not isinstance(element, (ast.ListComp, ast.SetComp, ast.DictComp))
     )
     return fixed, linear_element
 
 
-def _is_proven_constant_element(elt: ast.AST, shadowed_names: Optional[Set[str]] = None) -> bool:
+def _is_proven_constant_element(
+    elt: ast.AST,
+    shadowed_names: Optional[Set[str]] = None,
+    constant_env: Optional[ScopedConstantEnv] = None,
+) -> bool:
     """Return True when evaluating ``elt`` once is proven to allocate O(1) space.
 
     This is stricter than "not a dynamic inner allocation": an unproven call
@@ -961,7 +1061,7 @@ def _is_proven_constant_element(elt: ast.AST, shadowed_names: Optional[Set[str]]
     them, following comprehension scoping.
     """
     shadowed = shadowed_names or set()
-    if _has_dynamic_inner_allocation(elt, shadowed):
+    if _has_dynamic_inner_allocation(elt, shadowed, constant_env):
         return False
     stack: List[Tuple[ast.AST, FrozenSet[str]]] = [(elt, frozenset(shadowed))]
     while stack:
@@ -991,7 +1091,7 @@ def _is_proven_constant_element(elt: ast.AST, shadowed_names: Optional[Set[str]]
             # result size. The receiver/index children are still visited
             # below, so an unproven access nested inside a literal
             # receiver (``[view[0], 2][0]``) is rejected too.
-            if not _is_established_subscript_receiver(node.value, active):
+            if not _is_established_subscript_receiver(node.value, active, constant_env):
                 return False
         if isinstance(node, ast.Call):
             if not (isinstance(node.func, ast.Name) and node.func.id not in active):
@@ -999,7 +1099,7 @@ def _is_proven_constant_element(elt: ast.AST, shadowed_names: Optional[Set[str]]
             if node.func.id == "range":
                 pass
             elif node.func.id in MATERIALIZING_COLLECTION_CONSTRUCTORS:
-                if _classify_materializing_call_size(node, set(active)) != "constant":
+                if _classify_materializing_call_size(node, set(active), constant_env) != "constant":
                     return False
             else:
                 return False
@@ -1831,6 +1931,7 @@ class OperationAnalyzer:
         self, tree: ast.AST, eager_annotations: Optional[bool] = None,
         module_tree: Optional[ast.Module] = None, container_calls: Optional[Dict[int, str]] = None,
         fixed_async_sources: Collection[ast.expr] = (),
+        constant_env: Optional[ScopedConstantEnv] = None,
     ) -> OperationReport:
         """Report for one lexical execution scope.
 
@@ -1851,14 +1952,20 @@ class OperationAnalyzer:
         shadowed_names = self.get_shadowed_names(body, tree=tree, module_tree=module_tree)
         comp_shadows = self.get_comprehension_shadows(body, tree=tree)
         self._inspect_allocations(body, report, walk, shadowed_names=shadowed_names,
-                                  comp_shadows=comp_shadows, fixed_async_sources=fixed_async_sources)
-        self._inspect_calls_and_operations(body, report, walk, tree, module_tree, shadowed_names=shadowed_names, comp_shadows=comp_shadows, container_calls=container_calls)
-        self._record_deferred_callbacks(body, report, kind, eager_annotations)
+                                  comp_shadows=comp_shadows, fixed_async_sources=fixed_async_sources,
+                                  constant_env=constant_env)
+        self._inspect_calls_and_operations(body, report, walk, tree, module_tree, shadowed_names=shadowed_names, comp_shadows=comp_shadows, container_calls=container_calls, constant_env=constant_env)
+        self._record_deferred_callbacks(body, report, kind, eager_annotations, constant_env=constant_env)
         return report
 
-    def _callback_work(self, lam: ast.Lambda, eager_annotations: bool) -> Tuple[List[str], List[str]]:
+    def _callback_work(
+        self,
+        lam: ast.Lambda,
+        eager_annotations: bool,
+        constant_env: Optional[ScopedConstantEnv] = None,
+    ) -> Tuple[List[str], List[str]]:
         """Cost-relevant work in a lambda body: (operations, called names)."""
-        inner = self.analyze(lam, eager_annotations=eager_annotations)
+        inner = self.analyze(lam, eager_annotations=eager_annotations, constant_env=constant_env)
         operations = sorted({op["name"] for op in inner.operations})
         operations += [a["type"] for a in inner.detected_allocations]
         if any(isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp))
@@ -1876,7 +1983,14 @@ class OperationAnalyzer:
                     calls.append("<dynamic>")
         return list(dict.fromkeys(operations)), list(dict.fromkeys(calls))
 
-    def _record_deferred_callbacks(self, body, report: OperationReport, kind: str, eager_annotations: bool):
+    def _record_deferred_callbacks(
+        self,
+        body,
+        report: OperationReport,
+        kind: str,
+        eager_annotations: bool,
+        constant_env: Optional[ScopedConstantEnv] = None,
+    ):
         """Reports deferred lambdas and repeatedly invoked key= callbacks."""
         deferred: List[ast.Lambda] = []
         repeated: List[Tuple[ast.Lambda, str]] = []
@@ -1893,7 +2007,7 @@ class OperationAnalyzer:
                     repeated.extend((kw.value, invoked_by) for kw in node.keywords
                                     if kw.arg == "key" and isinstance(kw.value, ast.Lambda))
         for lam in deferred:
-            operations, calls = self._callback_work(lam, eager_annotations)
+            operations, calls = self._callback_work(lam, eager_annotations, constant_env=constant_env)
             if operations or calls:
                 report.deferred_callbacks.append({
                     "line": getattr(lam, "lineno", 0),
@@ -1905,7 +2019,7 @@ class OperationAnalyzer:
                     "node": lam,
                 })
         for lam, invoked_by in repeated:
-            operations, calls = self._callback_work(lam, eager_annotations)
+            operations, calls = self._callback_work(lam, eager_annotations, constant_env=constant_env)
             if operations or calls:
                 report.repeated_callbacks.append({
                     "line": getattr(lam, "lineno", 0),
@@ -1915,7 +2029,12 @@ class OperationAnalyzer:
                     "node": lam,
                 })
 
-    def analyze_all_scopes(self, tree: ast.AST, container_calls: Optional[Dict[int, str]] = None) -> OperationReport:
+    def analyze_all_scopes(
+        self,
+        tree: ast.AST,
+        container_calls: Optional[Dict[int, str]] = None,
+        constant_env: Optional[ScopedConstantEnv] = None,
+    ) -> OperationReport:
         """File-wide diagnostics: every scope analysed separately, then merged.
 
         Used for whole-file optimization suggestions. Each scope (the module
@@ -1929,7 +2048,7 @@ class OperationAnalyzer:
         eager = annotations_evaluated_eagerly(tree) if isinstance(tree, ast.Module) else None
         module_tree = tree if isinstance(tree, ast.Module) else None
         for scope in scopes:
-            part = self.analyze(scope, eager_annotations=eager, module_tree=module_tree, container_calls=container_calls)
+            part = self.analyze(scope, eager_annotations=eager, module_tree=module_tree, container_calls=container_calls, constant_env=constant_env)
             merged.has_linear_search = merged.has_linear_search or part.has_linear_search
             merged.operations.extend(part.operations)
             merged.unresolved_slices.extend(part.unresolved_slices)
@@ -1959,6 +2078,7 @@ class OperationAnalyzer:
         shadowed_names: Optional[Set[str]] = None,
         comp_shadows: Optional[Dict[int, Set[str]]] = None,
         fixed_async_sources: Collection[ast.expr] = (),
+        constant_env: Optional[ScopedConstantEnv] = None,
     ):
         """Detects data structure creations like [0]*n, [[0]*n for _ in range(n)] and set/dict comprehensions."""
         shadowed = shadowed_names or set()
@@ -1971,17 +2091,17 @@ class OperationAnalyzer:
                     key_shadowed = shadowed | comp_shadow_map.get(id(node.key), set())
                     val_shadowed = shadowed | comp_shadow_map.get(id(node.value), set())
                     has_dynamic_inner = (
-                        _has_dynamic_inner_allocation(node.key, key_shadowed)
-                        or _has_dynamic_inner_allocation(node.value, val_shadowed)
+                        _has_dynamic_inner_allocation(node.key, key_shadowed, constant_env)
+                        or _has_dynamic_inner_allocation(node.value, val_shadowed, constant_env)
                     )
                     element_is_constant = (
-                        _is_proven_constant_element(node.key, key_shadowed)
-                        and _is_proven_constant_element(node.value, val_shadowed)
+                        _is_proven_constant_element(node.key, key_shadowed, constant_env)
+                        and _is_proven_constant_element(node.value, val_shadowed, constant_env)
                     )
                 else:
                     elt_shadowed = shadowed | comp_shadow_map.get(id(node.elt), set())
-                    has_dynamic_inner = _has_dynamic_inner_allocation(node.elt, elt_shadowed)
-                    element_is_constant = _is_proven_constant_element(node.elt, elt_shadowed)
+                    has_dynamic_inner = _has_dynamic_inner_allocation(node.elt, elt_shadowed, constant_env)
+                    element_is_constant = _is_proven_constant_element(node.elt, elt_shadowed, constant_env)
                 # The element test alone is not enough: a comprehension
                 # that runs a fixed number of times allocates at most a
                 # constant multiple of the per-iteration size, so
@@ -1992,7 +2112,11 @@ class OperationAnalyzer:
                 # input-dependent generator keeps the matrix.
                 all_generators_constant = all(
                     gen.iter in fixed_async_sources
-                    or _is_constant_sized_iter(gen.iter, shadowed | comp_shadow_map.get(id(gen.iter), set()))
+                    or _is_constant_sized_iter(
+                        gen.iter,
+                        shadowed | comp_shadow_map.get(id(gen.iter), set()),
+                        constant_env,
+                    )
                     for gen in node.generators
                 )
                 is_matrix = has_dynamic_inner and not all_generators_constant
@@ -2059,10 +2183,18 @@ class OperationAnalyzer:
 
                 # Only a non-empty literal grows with the multiplier: [] * n is
                 # always [], while [[]] * n holds n references to one shared list.
-                if _is_nonempty_list_literal(node.left) and isinstance(node.right, (ast.Name, ast.Call)):
+                if (
+                    _is_nonempty_list_literal(node.left)
+                    and isinstance(node.right, (ast.Name, ast.Call))
+                    and _constant_int_value(node.right, constant_env) is None
+                ):
                     is_list_mult = True
                     var_operand = ast.unparse(node.right) if hasattr(ast, "unparse") else "n"
-                elif _is_nonempty_list_literal(node.right) and isinstance(node.left, (ast.Name, ast.Call)):
+                elif (
+                    _is_nonempty_list_literal(node.right)
+                    and isinstance(node.left, (ast.Name, ast.Call))
+                    and _constant_int_value(node.left, constant_env) is None
+                ):
                     is_list_mult = True
                     var_operand = ast.unparse(node.left) if hasattr(ast, "unparse") else "n"
 
@@ -2090,6 +2222,7 @@ class OperationAnalyzer:
         shadowed_names: Optional[Set[str]] = None,
         container_calls: Optional[Dict[int, str]] = None,
         comp_shadows: Optional[Dict[int, Set[str]]] = None,
+        constant_env: Optional[ScopedConstantEnv] = None,
     ):
         # 1. Identify all nodes located inside loops of this scope and their depth.
         nodes = list(walk(body))
@@ -2116,7 +2249,7 @@ class OperationAnalyzer:
                         )
 
         # 2. Local type inference over this scope's own statements only
-        self._analyze_scope_operations(body, loop_depths, report, walk, scope_node, module_tree, shadowed_names=shadowed_names, comp_shadows=comp_shadows, container_calls=container_calls)
+        self._analyze_scope_operations(body, loop_depths, report, walk, scope_node, module_tree, shadowed_names=shadowed_names, comp_shadows=comp_shadows, container_calls=container_calls, constant_env=constant_env)
 
         # 3. Loops that repeat each operand-sized operation
         # Assignments that give a name a value not built from the name itself.
@@ -2149,6 +2282,7 @@ class OperationAnalyzer:
         shadowed_names: Optional[Set[str]] = None,
         comp_shadows: Optional[Dict[int, Set[str]]] = None,
         container_calls: Optional[Dict[int, str]] = None,
+        constant_env: Optional[ScopedConstantEnv] = None,
     ):
         if shadowed_names is None:
             shadowed_names = self.get_shadowed_names(statements, tree=tree, module_tree=module_tree)
@@ -2343,6 +2477,14 @@ class OperationAnalyzer:
             comprehension target or an untracked binding of the same name
             is a different object from the one the environment describes.
             """
+            if constant_env is not None and isinstance(node, ast.Name):
+                cval = constant_env.resolve_name(node)
+                if isinstance(cval, str):
+                    return "str"
+                if isinstance(cval, bytes):
+                    return "bytes"
+                if isinstance(cval, tuple):
+                    return "tuple"
             for child in ast.walk(node):
                 if isinstance(child, ast.Name) and (
                     child.id in comp_shadowed or child.id in untracked_bound_names
@@ -2368,8 +2510,8 @@ class OperationAnalyzer:
             parameters=parameters,
             shadowed_names=shadowed_names,
             is_constant_sized=lambda operand: (
-                _is_constant_sized_iter(operand, shadowed_names)
-                or is_constant_sized_materializing_call(operand, shadowed_names)
+                _is_constant_sized_iter(operand, shadowed_names, constant_env)
+                or is_constant_sized_materializing_call(operand, shadowed_names, constant_env)
             ),
             is_fixed_size_local=bindings.is_fixed_size,
             local_value=bindings.single_value,
@@ -2581,7 +2723,7 @@ class OperationAnalyzer:
                         # Built-in list(): copying an iterable, unless the
                         # constructed list is provably constant-sized
                         # (list(), list([1, 2]), list(range(3))).
-                        size = _classify_materializing_call_size(child, shadowed_names)
+                        size = _classify_materializing_call_size(child, shadowed_names, constant_env)
                         if size == "constant":
                             report.operations.append({
                                 "name": "list_construction",
@@ -2675,7 +2817,7 @@ class OperationAnalyzer:
 
                     elif (func_name == "insert" and isinstance(child.func, ast.Attribute)
                           and (container_calls is None or container_calls.get(id(child)) == "list")):
-                        if child.args and isinstance(child.args[0], ast.Constant) and child.args[0].value == 0:
+                        if child.args and _constant_int_value(child.args[0], constant_env) == 0:
                             report.has_quadratic_insert = True
                             if in_loop:
                                 report.optimization_hints.append(
@@ -2718,7 +2860,7 @@ class OperationAnalyzer:
                                 "basis": basis,
                             })
                             if (not in_loop and comp_type in ("list", "tuple")
-                                    and not _membership_target_is_static(comparator)
+                                    and not _membership_target_is_static(comparator, constant_env)
                                     and not _inside_deferred_or_comprehension(child, node)):
                                 # One scan of a proven list or tuple (issue #345).
                                 report.has_linear_search = True
@@ -2928,7 +3070,7 @@ class OperationAnalyzer:
 
                 if isinstance(stmt, (ast.For, ast.AsyncFor)):
                     inspect_node_operations(stmt.iter, current_env)
-                    iter_count = _constant_iter_size(stmt.iter, shadowed_names)
+                    iter_count = _constant_iter_size(stmt.iter, shadowed_names, constant_env)
                     body_entry = pre_env.copy()
                     # Assigning the loop target overwrites the previous local type.
                     # An unrebound range(...) iterator always yields int values.
@@ -2948,7 +3090,7 @@ class OperationAnalyzer:
                     inspect_node_operations(stmt.test, current_env)
                     iter_count = None
                     body_entry = pre_env.copy()
-                    while_constant = _constant_bool_value(stmt.test)
+                    while_constant = _constant_bool_value(stmt.test, constant_env)
 
                 body_env = body_entry.copy()
                 loop_frame = {

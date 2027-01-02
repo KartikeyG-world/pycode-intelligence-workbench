@@ -14,6 +14,11 @@ from app.analyzers.function_index import (
 )
 from app.analyzers.call_graph import CallGraph, CallSite, RecursionComponent, BUILTIN_CONTAINER_METHODS
 from app.analyzers.container_receivers import CONTAINER_METHODS
+from app.analyzers.cross_module_constants import (
+    UNRESOLVED as _CONST_UNRESOLVED,
+    ScopedConstantEnv,
+    is_constant_bounded_single_range_call,
+)
 from app.analyzers.loop_analyzer import LoopAnalyzer, LoopInfo
 from app.analyzers.property_resolution import UNRESOLVED_PREFIX, describe_unresolved_reason
 from app.analyzers.recursion_analyzer import RecursionAnalyzer
@@ -531,6 +536,9 @@ class CostComposer:
         self.recursion_analyzer = recursion_analyzer
         self.operation_analyzer = operation_analyzer
         self.loop_tree_evaluator = loop_tree_evaluator
+        self.constant_env: Optional[ScopedConstantEnv] = getattr(
+            call_graph, "constant_env", None
+        )
         self.computed_costs: Dict[str, FunctionCost] = {}
         # Operation diagnostics retained per execution scope for cost evidence.
         self.operation_reports: Dict[str, OperationReport] = {}
@@ -744,6 +752,7 @@ class CostComposer:
             module_tree=module_tree,
             async_bounds=self.call_graph.async_bounds,
             iterator_bounds=self.call_graph.iterator_bounds,
+            constant_env=self.constant_env,
         )
         cost.loops = loops
 
@@ -756,6 +765,7 @@ class CostComposer:
             container_calls={id(site.call_node): site.container_receiver.kind
                              for site in self.call_graph.call_sites
                              if site.caller_id == func_id and site.container_receiver is not None},
+            constant_env=self.constant_env,
         )
         self.operation_reports[func_id] = op_report
         # Must follow loop_analyzer.analyze() above: it reuses that scope's names.
@@ -1295,6 +1305,7 @@ class CostComposer:
                         site.property_lambda.lambda_node,
                         eager_annotations=self.index.eager_annotations,
                         module_tree=self.index.module_func.node if self.index.module_func else None,
+                        constant_env=self.constant_env,
                     )
                     if lam_op.space_complexity_from_allocations != "O(1)":
                         simul_heap = ComplexityClass.dominant_of(
@@ -1413,7 +1424,7 @@ class CostComposer:
                 if not isinstance(loop, ast.While):
                     outer_vars.extend(sorted(_collect_target_names(loop.target)))
 
-            fixed_clauses, linear_element = comprehension_work(node, shadowed, comp_shadows)
+            fixed_clauses, linear_element = comprehension_work(node, shadowed, comp_shadows, constant_env=self.constant_env)
             for clause, fixed in zip(node.generators, fixed_clauses):
                 clause_classes[clause] = clause_class(clause, fixed, outer_vars)
                 outer_vars.extend(sorted(_collect_target_names(clause.target)))
@@ -1460,7 +1471,10 @@ class CostComposer:
 
         def iterations(node: ast.AST) -> ComplexityClass:
             if isinstance(node, ast.comprehension):
-                if node.iter in self.call_graph.async_bounds or _is_constant_sized_iter(node.iter, shadowed):
+                if (
+                    node.iter in self.call_graph.async_bounds
+                    or _is_constant_sized_iter(node.iter, shadowed, constant_env=self.constant_env)
+                ):
                     return ComplexityClass.constant()
                 if isinstance(node.iter, ast.Name) and node.iter.id in symbols:
                     return ComplexityClass.linear(symbols[node.iter.id])
@@ -1658,6 +1672,7 @@ class CostComposer:
                 loops = self.loop_analyzer.analyze(
                     finfo.node, skip_nested_functions=True, module_tree=module_tree,
                     iterator_bounds=self.call_graph.iterator_bounds,
+                    constant_env=self.constant_env,
                 )
                 for loop in loops:
                     tree_c = loop.compute_tree_complexity()
@@ -2060,6 +2075,19 @@ class CostComposer:
             return "str"
 
         if isinstance(node, ast.Name):
+            if self.constant_env is not None:
+                cval = self.constant_env.resolve_name(node)
+                if cval is not _CONST_UNRESOLVED:
+                    if isinstance(cval, str):
+                        return "str"
+                    if isinstance(cval, bool):
+                        return "bool"
+                    if isinstance(cval, int):
+                        return "int"
+                    if isinstance(cval, float):
+                        return "float"
+                    return "unknown"
+
             # Variables introduced by range(...) loops are integers,
             # provided the built-in range name has not been rebound.
             if scope is not None and not _name_is_rebound(scope, "range"):
@@ -2322,6 +2350,8 @@ class CostComposer:
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
             if isinstance(node.operand, ast.Constant) and isinstance(node.operand.value, int):
                 return -node.operand.value
+        if self.constant_env is not None:
+            return self.constant_env.eval_int(node)
         return None
 
     def _resolve_container_method_cost(
@@ -3523,6 +3553,16 @@ class CostComposer:
             if isinstance(node.value, bytes):
                 return self._builtin_receiver("bytes", "bytes literal")
             return LengthReceiver.unknown("a constant of a type that has no length")
+        if self.constant_env is not None and isinstance(node, ast.Name) and (local_receivers is None or node.id not in local_receivers):
+            cval = self.constant_env.resolve_name(node)
+            if cval is not _CONST_UNRESOLVED:
+                if isinstance(cval, str):
+                    return self._builtin_receiver("str", "imported string constant")
+                if isinstance(cval, bytes):
+                    return self._builtin_receiver("bytes", "imported bytes constant")
+                if isinstance(cval, tuple):
+                    return self._builtin_receiver("tuple", "imported tuple constant")
+                return LengthReceiver.unknown("an imported constant of a type that has no length")
         if isinstance(node, ast.BinOp):
             return self._resolve_operated_receiver(
                 scope_id, node, depth, local_receivers,
@@ -5068,7 +5108,26 @@ class CostComposer:
         if (
             fname in MATERIALIZING_COLLECTION_CONSTRUCTORS
             and call is not None
-            and is_constant_sized_materializing_call(call, self._shadowed_names_for_caller(site.caller_id, call))
+            and (
+                is_constant_sized_materializing_call(call, self._shadowed_names_for_caller(site.caller_id, call))
+                or (
+                    self.constant_env is not None
+                    and len(call.args) == 1
+                    and not call.keywords
+                    and (
+                        isinstance(self.constant_env.eval_expr(call.args[0]), (str, bytes, tuple))
+                        or (
+                            isinstance(call.args[0], ast.Call)
+                            and isinstance(call.args[0].func, ast.Name)
+                            and call.args[0].func.id == "range"
+                            and "range" not in self._shadowed_names_for_caller(site.caller_id, call.args[0])
+                            and 1 <= len(call.args[0].args) <= 3
+                            and not call.args[0].keywords
+                            and all(self.constant_env.eval_int(a) is not None for a in call.args[0].args)
+                        )
+                    )
+                )
+            )
         ):
             return (
                 ComplexityClass.constant(),
@@ -5127,7 +5186,7 @@ class CostComposer:
             return self._sequence_operation_cache[id(call)]
 
         origin = self._sequence_operation_origins.resolve(site.caller_id, call)
-        sequence = sequence_argument(origin, call) if origin else None
+        sequence = sequence_argument(origin, call, constant_env=self.constant_env) if origin else None
         bound = None
         detail = ""
         if origin and sequence is None:
@@ -5141,7 +5200,7 @@ class CostComposer:
             elif receiver.kind != "builtin" or receiver.detail not in allowed:
                 detail = f"requires evidence of a built-in {' or '.join(allowed)} argument"
             else:
-                bound = sequence_time_bound(origin, call, sequence)
+                bound = sequence_time_bound(origin, call, sequence, constant_env=self.constant_env)
                 evidence = f"{receiver.detail} established by {receiver.basis}"
                 if receiver.assumed:
                     evidence += "; assumes the built-in runtime type"
@@ -5267,6 +5326,18 @@ class CostComposer:
             parent = parents.get(id(parent))
 
         def builtin_type(value: ast.AST) -> Optional[str]:
+            if (
+                self.constant_env is not None
+                and not self._source_may_hide_bindings()
+                and not isinstance(value, ast.Constant)
+            ):
+                cval = self.constant_env.eval_expr(value)
+                if cval is not _CONST_UNRESOLVED:
+                    if isinstance(cval, str):
+                        return "str"
+                    if isinstance(cval, tuple):
+                        return "tuple"
+                    return None
             if (implicit_scope or self._source_may_hide_bindings()) and any(
                 isinstance(node, ast.Name) for node in ast.walk(value)
             ):
@@ -5290,7 +5361,7 @@ class CostComposer:
                     return None
             return evidence.detail
 
-        profile = model_string_method(call, builtin_type)
+        profile = model_string_method(call, builtin_type, constant_env=self.constant_env)
         self._string_call_cache[key] = profile
         return profile
 
@@ -5388,47 +5459,8 @@ class CostComposer:
                 resolved_cost = callee_cost.time_complexity
                 node = callee_info.node if callee_info else None
 
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    parameters = list(node.args.posonlyargs) + list(node.args.args)
-                    if (
-                        len(parameters) == 1
-                        and not node.args.vararg
-                        and not node.args.kwarg
-                        and not node.args.kwonlyargs
-                        and len(node.body) == 1
-                        and isinstance(node.body[0], ast.For)
-                    ):
-                        parameter_name = parameters[0].arg
-                        loop = node.body[0]
-                        call = site.call_node
-                        argument = None
-
-                        if call is not None:
-                            if len(call.args) == 1 and not call.keywords:
-                                argument = call.args[0]
-                            elif (
-                                not call.args
-                                and len(call.keywords) == 1
-                                and call.keywords[0].arg == parameter_name
-                            ):
-                                argument = call.keywords[0].value
-
-                        if (
-                            isinstance(argument, ast.Constant)
-                            and isinstance(argument.value, int)
-                            and not isinstance(argument.value, bool)
-                            and isinstance(loop.iter, ast.Call)
-                            and isinstance(loop.iter.func, ast.Name)
-                            and loop.iter.func.id == "range"
-                            and len(loop.iter.args) == 1
-                            and not loop.iter.keywords
-                            and isinstance(loop.iter.args[0], ast.Name)
-                            and loop.iter.args[0].id == parameter_name
-                            and len(loop.body) == 1
-                            and isinstance(loop.body[0], ast.Pass)
-                            and not loop.orelse
-                        ):
-                            resolved_cost = ComplexityClass.constant()
+                if is_constant_bounded_single_range_call(node, site.call_node, self.constant_env):
+                    resolved_cost = ComplexityClass.constant()
 
                 if not callee_cost.cost_model_complete or resolved_cost.category == "unknown":
                     reason = f"Cost of resolved user function '{site.callee_name}' cannot be bounded statically"
@@ -5535,6 +5567,7 @@ class CostComposer:
             lam,
             eager_annotations=self.index.eager_annotations,
             module_tree=module_tree,
+            constant_env=self.constant_env,
         )
         if op_report.unresolved_slices:
             reason = op_report.unresolved_slices[0].get("reason") or "unresolved slice in returned lambda"

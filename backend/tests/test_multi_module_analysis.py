@@ -1293,3 +1293,345 @@ def test_valid_single_and_multi_dot_relative_imports_resolve_inside_package():
         assert mod.unresolved_imports == []
         assert "pkg.helpers" in mod.imported_local_modules
         assert "helpers" not in mod.imported_local_modules
+
+
+def test_cross_module_constant_range_bounds_change_loop_and_project_complexity():
+    worker_code = (
+        "def scan(items):\n"
+        "    total = 0\n"
+        "    for x in items:\n"
+        "        total += x\n"
+        "    return total\n"
+    )
+    const_res = _analyze(
+        [
+            ("config.py", "MAX_ITEMS = 5\n"),
+            ("worker.py", worker_code),
+            (
+                "app.py",
+                "from config import MAX_ITEMS\n"
+                "from worker import scan\n"
+                "def run(items):\n"
+                "    ans = 0\n"
+                "    for _ in range(MAX_ITEMS):\n"
+                "        ans += scan(items)\n"
+                "    return ans\n",
+            ),
+        ],
+        entrypoint="app.py",
+    )
+    assert const_res.success is True
+    assert const_res.analysis_status == "COMPLETE"
+    assert const_res.time_complexity == "O(n)"
+    assert const_res.unresolved_calls == []
+    app_mod = _mod(const_res, "app")
+    assert app_mod.unresolved_imports == []
+    assert _funcs(app_mod)["run"]["time_complexity"] == "O(n)"
+
+    dynamic_res = _analyze(
+        [
+            ("worker.py", worker_code),
+            (
+                "app.py",
+                "from worker import scan\n"
+                "def run(items, limit):\n"
+                "    ans = 0\n"
+                "    for _ in range(limit):\n"
+                "        ans += scan(items)\n"
+                "    return ans\n",
+            ),
+        ],
+        entrypoint="app.py",
+    )
+    assert dynamic_res.success is True
+    assert dynamic_res.time_complexity == "O(n²)"
+    assert _funcs(_mod(dynamic_res, "app"))["run"]["time_complexity"] == "O(n²)"
+
+
+def test_cross_module_constant_call_args_comprehensions_and_stdlib_consumers():
+    res = _analyze(
+        [
+            (
+                "limits.py",
+                "CAP = 10\n"
+                "TAG = 'v1'\n"
+                "PAIRS = (1, 2, 3)\n",
+            ),
+            (
+                "helpers.py",
+                "def spin(n):\n"
+                "    for _ in range(n):\n"
+                "        pass\n",
+            ),
+            (
+                "app.py",
+                "from limits import CAP, PAIRS, TAG\n"
+                "from helpers import spin\n\n"
+                "def fixed_comp():\n"
+                "    return [i for i in range(CAP)]\n\n"
+                "def repeated_fixed_comp(items):\n"
+                "    total = 0\n"
+                "    for x in items:\n"
+                "        chunk = [i for i in range(CAP)]\n"
+                "        total += len(chunk) + x\n"
+                "    return total\n\n"
+                "def bounded_matrix(matrix):\n"
+                "    return [[0] * CAP for _ in matrix]\n\n"
+                "def fixed_call():\n"
+                "    print(TAG)\n"
+                "    return spin(CAP)\n\n"
+                "def fixed_list():\n"
+                "    return list(range(CAP))\n\n"
+                "def iterate_tuple():\n"
+                "    total = 0\n"
+                "    for item in PAIRS:\n"
+                "        total += item\n"
+                "    return total\n",
+            ),
+        ],
+        entrypoint="app.py",
+    )
+
+    assert res.success is True
+    app_mod = _mod(res, "app")
+    assert app_mod.analysis.analysis_status == "COMPLETE"
+    assert _mod(res, "limits").analysis.analysis_status == "COMPLETE"
+    assert app_mod.unresolved_imports == []
+    fns = _funcs(app_mod)
+    assert fns["fixed_comp"]["space_complexity"] == "O(1)"
+    assert fns["repeated_fixed_comp"]["time_complexity"] == "O(n)"
+    assert fns["repeated_fixed_comp"]["space_complexity"] == "O(1)"
+    assert fns["bounded_matrix"]["space_complexity"] == "O(n)"
+    assert fns["fixed_call"]["time_complexity"] == "O(1)"
+    assert fns["fixed_list"]["time_complexity"] == "O(1)"
+    assert fns["fixed_list"]["space_complexity"] == "O(1)"
+    assert fns["iterate_tuple"]["time_complexity"] == "O(1)"
+
+    # String method & external bisect models also consume proven imported constants:
+    # `NEEDLE` reduces `text.find(NEEDLE)` from O(s*p) to O(s), and `hi=UPPER`
+    # bounds `bisect_left` to O(1).
+    stdlib_res = _analyze(
+        [
+            ("limits.py", "HI_BOUND = 8\nNEEDLE = 'err'\n"),
+            (
+                "app.py",
+                "import bisect\n"
+                "from limits import HI_BOUND as UPPER, NEEDLE\n"
+                "def fixed_bisect(arr: list):\n"
+                "    return bisect.bisect_left(arr, 1, hi=UPPER)\n"
+                "def find_needle(text: str):\n"
+                "    return text.find(NEEDLE)\n",
+            ),
+        ],
+        entrypoint="app.py",
+    )
+    assert stdlib_res.success is True
+    stdlib_mod = _mod(stdlib_res, "app")
+    assert stdlib_mod.unresolved_imports == []
+    stdlib_fns = _funcs(stdlib_mod)
+    assert stdlib_fns["fixed_bisect"]["time_complexity"] == "O(1)"
+    assert stdlib_fns["find_needle"]["time_complexity"] == "O(s)"
+    assert any("O(s)" in pat for pat in stdlib_fns["find_needle"]["patterns"])
+
+
+def test_cross_module_constant_relative_reexport_and_async_delegation():
+    res = _analyze(
+        [
+            ("pkg/__init__.py", "from .consts import FIXED_N\n"),
+            ("pkg/consts.py", "FIXED_N = 6\n"),
+            ("pkg/sub/__init__.py", ""),
+            (
+                "pkg/sub/consumer.py",
+                "from .. import FIXED_N\n\n"
+                "def delegate():\n"
+                "    yield from range(FIXED_N)\n\n"
+                "async def source():\n"
+                "    for i in range(FIXED_N):\n"
+                "        yield i\n\n"
+                "async def drain():\n"
+                "    total = 0\n"
+                "    async for item in source():\n"
+                "        total += item\n"
+                "    return total\n",
+            ),
+        ],
+        entrypoint="pkg/sub/consumer.py",
+    )
+
+    assert res.success is True
+    mod = _mod(res, "pkg.sub.consumer")
+    assert mod.unresolved_imports == []
+    fns = _funcs(mod)
+    assert fns["delegate"]["analysis_status"] == "COMPLETE"
+    assert fns["delegate"]["time_complexity"] == "O(1)"
+    assert fns["drain"]["analysis_status"] == "COMPLETE"
+    assert fns["drain"]["time_complexity"] == "O(1)"
+
+
+def test_cross_module_constants_zero_execution_and_shadowing_isolation(monkeypatch):
+    def _forbid(*args, **kwargs):
+        raise AssertionError("Analyzer must never execute user code")
+
+    monkeypatch.setattr("builtins.exec", _forbid)
+    monkeypatch.setattr("builtins.eval", _forbid)
+
+    res = _analyze(
+        [
+            (
+                "cfg.py",
+                "raise RuntimeError('must never execute')\n"
+                "LIMIT = 5\n",
+            ),
+            (
+                "app.py",
+                "from cfg import LIMIT\n\n"
+                "def shadowed(LIMIT):\n"
+                "    total = 0\n"
+                "    for i in range(LIMIT):\n"
+                "        total += i\n"
+                "    return total\n\n"
+                "def unshadowed():\n"
+                "    total = 0\n"
+                "    for i in range(LIMIT):\n"
+                "        total += i\n"
+                "    return total\n",
+            ),
+        ],
+        entrypoint="app.py",
+    )
+
+    assert res.success is True
+    app_mod = _mod(res, "app")
+    assert app_mod.analysis.analysis_status == "COMPLETE"
+    assert app_mod.unresolved_imports == []
+    fns = _funcs(app_mod)
+    assert fns["shadowed"]["time_complexity"] == "O(n)"
+    assert fns["unshadowed"]["time_complexity"] == "O(1)"
+
+
+def test_cross_module_constant_negative_rebinding_conditional_ambiguous_and_expressions():
+    # 1. Rebound in producer stays unresolved / O(n)
+    rebound_prod = _analyze(
+        [
+            ("cfg.py", "REBOUND = 1\nREBOUND = 2\n"),
+            (
+                "app.py",
+                "from cfg import REBOUND\n"
+                "def work():\n"
+                "    total = 0\n"
+                "    for i in range(REBOUND):\n"
+                "        total += i\n"
+                "    return total\n",
+            ),
+        ],
+        entrypoint="app.py",
+    )
+    assert rebound_prod.analysis_status == "PARTIAL"
+    assert _mod(rebound_prod, "app").unresolved_imports
+    assert _funcs(_mod(rebound_prod, "app"))["work"]["time_complexity"] == "O(n)"
+
+    # 2. Rebound in consumer stays O(n)
+    rebound_cons = _analyze(
+        [
+            ("cfg.py", "LIMIT = 5\n"),
+            (
+                "app.py",
+                "from cfg import LIMIT\n"
+                "LIMIT = 10\n"
+                "def work():\n"
+                "    total = 0\n"
+                "    for i in range(LIMIT):\n"
+                "        total += i\n"
+                "    return total\n",
+            ),
+        ],
+        entrypoint="app.py",
+    )
+    assert _funcs(_mod(rebound_cons, "app"))["work"]["time_complexity"] == "O(n)"
+
+    # 3. Conditional declaration stays unresolved / O(n)
+    conditional = _analyze(
+        [
+            ("cfg.py", "FLAG = True\nif FLAG:\n    COND = 5\n"),
+            (
+                "app.py",
+                "from cfg import COND\n"
+                "def work():\n"
+                "    total = 0\n"
+                "    for i in range(COND):\n"
+                "        total += i\n"
+                "    return total\n",
+            ),
+        ],
+        entrypoint="app.py",
+    )
+    assert conditional.analysis_status == "PARTIAL"
+    assert _mod(conditional, "app").unresolved_imports
+    assert _funcs(_mod(conditional, "app"))["work"]["time_complexity"] == "O(n)"
+
+    # 4. Ambiguous / duplicate imports across modules stay unresolved / O(n)
+    ambiguous = _analyze(
+        [
+            ("a.py", "LIMIT = 5\n"),
+            ("b.py", "LIMIT = 10\n"),
+            (
+                "app.py",
+                "from a import LIMIT\n"
+                "from b import LIMIT\n"
+                "def work():\n"
+                "    total = 0\n"
+                "    for i in range(LIMIT):\n"
+                "        total += i\n"
+                "    return total\n",
+            ),
+        ],
+        entrypoint="app.py",
+    )
+    assert ambiguous.analysis_status == "PARTIAL"
+    assert _mod(ambiguous, "app").unresolved_imports
+    assert _funcs(_mod(ambiguous, "app"))["work"]["time_complexity"] == "O(n)"
+
+    # 5. Mutable containers & dynamic expressions stay unresolved / PARTIAL
+    unsupported = _analyze(
+        [
+            ("cfg.py", "ARR = [1, 2, 3]\nDYN = len('abc')\n"),
+            (
+                "app.py",
+                "from cfg import ARR, DYN\n"
+                "def work():\n"
+                "    total = 0\n"
+                "    for i in range(DYN):\n"
+                "        total += i\n"
+                "    return total + len(ARR)\n",
+            ),
+        ],
+        entrypoint="app.py",
+    )
+    assert unsupported.analysis_status == "PARTIAL"
+    assert len(_mod(unsupported, "app").unresolved_imports) == 2
+    work_fn = _funcs(_mod(unsupported, "app"))["work"]
+    assert work_fn["known_time_complexity"] == "O(n)"
+    assert work_fn["analysis_status"] == "PARTIAL"
+
+    # 6. Wildcard export stays PARTIAL and blocks resolution
+    wildcard = _analyze(
+        [
+            ("cfg.py", "LIMIT = 5\n"),
+            (
+                "app.py",
+                "from cfg import *\n"
+                "def work():\n"
+                "    total = 0\n"
+                "    for i in range(LIMIT):\n"
+                "        total += i\n"
+                "    return total\n",
+            ),
+        ],
+        entrypoint="app.py",
+    )
+    assert wildcard.analysis_status == "PARTIAL"
+    assert any(
+        u["reason"] == "wildcard_import_ambiguous"
+        for u in _mod(wildcard, "app").unresolved_imports
+    )
+    assert _funcs(_mod(wildcard, "app"))["work"]["time_complexity"] == "O(n)"

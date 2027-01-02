@@ -9,6 +9,11 @@ from app.analyzers.ast_parser import SafeASTParser
 from app.analyzers.call_graph import CallGraph, CallSite
 from app.analyzers.complexity_analyzer import ComplexityAnalyzer
 from app.analyzers.complexity_classes import ComplexityClass
+from app.analyzers.cross_module_constants import (
+    ScopedConstantEnv,
+    is_constant_bounded_single_range_call,
+    resolve_cross_module_constant_bindings,
+)
 from app.analyzers.function_index import FunctionIndex
 from app.analyzers.provenance import collect_analysis_provenance
 from app.core.config import settings
@@ -27,7 +32,7 @@ from app.schemas.multi_module import (
 
 @dataclass(frozen=True)
 class _SymbolBinding:
-    kind: str  # "function" | "module" | "external"
+    kind: str  # "function" | "module" | "external" | "constant"
     module_name: Optional[str] = None
     func_id: Optional[str] = None
     qualified_name: Optional[str] = None
@@ -49,6 +54,8 @@ class _ModuleRecord:
     resolved_import_lines: Set[int] = field(default_factory=set)
     symbol_bindings: Dict[str, _SymbolBinding] = field(default_factory=dict)
     raw_from_exports: Dict[str, Tuple[str, str, int]] = field(default_factory=dict)
+    resolved_constants: Dict[str, Any] = field(default_factory=dict)
+    constant_env: Optional[ScopedConstantEnv] = None
 
 
 def _count_ast_nodes(tree: ast.AST) -> int:
@@ -313,6 +320,13 @@ class ProjectAnalyzer:
                                 module_name=submod_name,
                             )
                             continue
+                        if bound_name in mod.resolved_constants:
+                            mod.symbol_bindings[bound_name] = _SymbolBinding(
+                                kind="constant",
+                                module_name=resolved_mod,
+                                qualified_name=alias.name,
+                            )
+                            continue
                         mod.raw_from_exports[bound_name] = (resolved_mod, alias.name, lineno)
                     if all_aliases_ok:
                         mod.resolved_import_lines.add(lineno)
@@ -556,6 +570,7 @@ class ProjectAnalyzer:
                 )
 
         # 1. Parse every file safely with bounded AST node count
+        parsed_modules: List[Tuple[str, str, bool, ast.AST, int]] = []
         for f in request.files:
             tree, syntax_error = self.parser.parse_code(
                 f.code,
@@ -606,15 +621,37 @@ class ProjectAnalyzer:
                 )
 
             mod_name, is_package = path_to_module_name(f.path)
+            parsed_modules.append((f.path, mod_name, is_package, tree, node_count))
+
+        # 1b. Resolve statically proven module-level constants across local imports
+        module_tree_map: Dict[str, Tuple[ast.AST, bool]] = {
+            mod_name: (tree, is_package)
+            for _path, mod_name, is_package, tree, _node_count in parsed_modules
+        }
+        resolved_constants_map, _resolved_constant_origins = (
+            resolve_cross_module_constant_bindings(
+                module_tree_map, _resolve_relative_module
+            )
+        )
+
+        for path, mod_name, is_package, tree, node_count in parsed_modules:
+            mod_constants = resolved_constants_map.get(mod_name, {})
+            constant_env = (
+                ScopedConstantEnv(tree, mod_constants) if mod_constants else None
+            )
             index = FunctionIndex.from_ast(tree)
-            call_graph = CallGraph(index)
-            analysis = self.complexity_analyzer.analyze(tree)
+            call_graph = CallGraph(index, constant_env=constant_env)
+            analysis = self.complexity_analyzer.analyze(
+                tree,
+                target_python_syntax_version=effective_target_version,
+                module_constants=mod_constants,
+            )
             analysis.provenance = collect_analysis_provenance(
                 target_python_syntax_version=effective_target_version
             )
 
             local_modules[mod_name] = _ModuleRecord(
-                path=f.path,
+                path=path,
                 module_name=mod_name,
                 is_package=is_package,
                 tree=tree,
@@ -622,6 +659,8 @@ class ProjectAnalyzer:
                 index=index,
                 call_graph=call_graph,
                 analysis=analysis,
+                resolved_constants=mod_constants,
+                constant_env=constant_env,
             )
 
         # 2. Build static import tables and detect circular imports
@@ -753,6 +792,23 @@ class ProjectAnalyzer:
                 callee_key = (edge.callee_module or "", edge.callee_id or "")
                 callee_t = fn_time_costs.get(callee_key, ComplexityClass.constant())
                 callee_s = fn_space_costs.get(callee_key, ComplexityClass.constant())
+                caller_mod = local_modules.get(edge.caller_module)
+                callee_mod = local_modules.get(edge.callee_module or "")
+                callee_info = (
+                    callee_mod.index.functions.get(edge.callee_id or "")
+                    if callee_mod is not None and edge.callee_id
+                    else None
+                )
+                if (
+                    caller_mod is not None
+                    and callee_info is not None
+                    and is_constant_bounded_single_range_call(
+                        callee_info.node,
+                        site.call_node,
+                        caller_mod.constant_env,
+                    )
+                ):
+                    callee_t = ComplexityClass.constant()
                 if site.is_in_loop:
                     loop_factor, loop_proven = _proven_enclosing_loop_factor(
                         loop_indexes.get(edge.caller_module, {}),
@@ -877,16 +933,17 @@ class ProjectAnalyzer:
                         ):
                             fa["time_complexity"] = t_cls.big_o
                             fa["space_complexity"] = s_cls.big_o
-                if (
-                    mod_name not in cycle_affected_modules
-                    and mod.analysis.analysis_status == "PARTIAL"
-                    and not mod.analysis.unresolved_calls
-                    and not mod.analysis.unresolved_costs
-                    and not mod.analysis.unsupported_patterns
-                    and not mod.unresolved_imports
-                ):
-                    mod.analysis.analysis_status = "COMPLETE"
-                    mod.analysis.analysis_complete = True
+            if (
+                (resolved_sites or mod.resolved_import_lines)
+                and mod_name not in cycle_affected_modules
+                and mod.analysis.analysis_status == "PARTIAL"
+                and not mod.analysis.unresolved_calls
+                and not mod.analysis.unresolved_costs
+                and not mod.analysis.unsupported_patterns
+                and not mod.unresolved_imports
+            ):
+                mod.analysis.analysis_status = "COMPLETE"
+                mod.analysis.analysis_complete = True
 
             if mod.unresolved_imports:
                 limitations.append(

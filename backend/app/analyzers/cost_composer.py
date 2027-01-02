@@ -753,9 +753,7 @@ class CostComposer:
             eager_annotations=self.index.eager_annotations,
             module_tree=module_tree,
             fixed_async_sources=self.call_graph.async_bounds.keys(),
-            container_calls={id(site.call_node): site.container_receiver.kind
-                             for site in self.call_graph.call_sites
-                             if site.caller_id == func_id and site.container_receiver is not None},
+            container_calls=self.call_graph.container_call_kinds(func_id),
         )
         self.operation_reports[func_id] = op_report
         # Must follow loop_analyzer.analyze() above: it reuses that scope's names.
@@ -5127,7 +5125,11 @@ class CostComposer:
             return self._sequence_operation_cache[id(call)]
 
         origin = self._sequence_operation_origins.resolve(site.caller_id, call)
-        sequence = sequence_argument(origin, call) if origin else None
+        proven_key = bool(
+            origin and origin.startswith("bisect.")
+            and self._sequence_operation_origins.constant_bisect_key(site.caller_id, call)
+        )
+        sequence = sequence_argument(origin, call, proven_key=proven_key) if origin else None
         bound = None
         detail = ""
         if origin and sequence is None:
@@ -5145,8 +5147,14 @@ class CostComposer:
                 evidence = f"{receiver.detail} established by {receiver.basis}"
                 if receiver.assumed:
                     evidence += "; assumes the built-in runtime type"
+                callback_note = (
+                    "; constant-cost key called once per comparison"
+                    if proven_key and not operation.grows else
+                    "; constant-cost key called once for insertion and once per comparison"
+                    if proven_key else ""
+                )
                 detail = (
-                    f"{bound.big_o} time, O(1) auxiliary work space; {operation.effect} "
+                    f"{bound.big_o} time, O(1) auxiliary work space; {operation.effect}{callback_note} "
                     f"({evidence}; unit-cost comparisons, excludes input storage and resizing)"
                 )
         result = (origin, sequence, bound, detail)

@@ -23,7 +23,9 @@ from app.analyzers.property_resolution import (
 from app.analyzers.generator_delegation import AsyncBound, Delegation, DelegationResolver
 from app.analyzers.iterator_state import collect_iterator_bounds
 
-from app.analyzers.container_receivers import BUILTIN_CONTAINER_METHODS, ContainerReceivers, Receiver
+from app.analyzers.container_receivers import (
+    BUILTIN_CONTAINER_METHODS, DEQUE_CONSTRUCTOR, ContainerReceivers, Receiver,
+)
 
 
 def _in_async_loop(loops: List[ast.AST]) -> bool:
@@ -174,6 +176,18 @@ class CallGraph:
         self.func_to_scc: Dict[str, int] = {}
         self._build_graph()
         self._compute_sccs()
+
+    def container_call_kinds(self, caller_id: Optional[str] = None) -> Dict[int, str]:
+        """Calls proven to use a container: receiver kind, or a deque constructor."""
+        kinds: Dict[int, str] = {}
+        for site in self.call_sites:
+            if caller_id is not None and site.caller_id != caller_id:
+                continue
+            if site.container_receiver is not None:
+                kinds[id(site.call_node)] = site.container_receiver.kind
+            elif site.unresolved_reason == "builtin:deque_constructor":
+                kinds[id(site.call_node)] = DEQUE_CONSTRUCTOR
+        return kinds
 
     def _build_graph(self):
         """Extracts call sites from each function (and module) body and links resolved edges."""

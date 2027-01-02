@@ -2,7 +2,9 @@
 
 A deterministic static-analysis workbench for inspecting Python program structure, measuring AST structural metrics, cyclomatic complexity, and Halstead properties, and reasoning about algorithmic time/space complexity without executing submitted source code.
 
-> **Development baseline:** Canonical repository baseline on `main` at merge commit `e298ebba14b69a5c494e4b07308d3bd40aae1cd5`, integrating Phase 1C Frontend Metrics Integration via PR #27 (feature branch `feat/phase-1c-metrics-overview` at final commit `d6160f1983183273f20f29fc0af960236ac20984`, incorporating implementation checkpoint `9f70e57624aca59017fc5b570e42c67340987260` and remediation `d6160f1`). The previous backend baseline on `main` was `c26fdd36837bc0782c9e840b370f478e306857a2` (PR #26, Phase 1B.2 Unit 6 at `64adf3d256f04ff43796b933875887b2f34d3179`). Phase 1C Units 1–4 are fully implemented, verified, and integrated into the frontend workspace.
+> **Documentation review baseline:** `main` at `5a791035b13ef10fa17bf222b0587f0d8b6fa4f5` (snapshot at review time).
+
+> **Development baseline:** Historical implementation snapshot on `main` at merge commit `e298ebba14b69a5c494e4b07308d3bd40aae1cd5`, integrating Phase 1C Frontend Metrics Integration via PR #27 (feature branch `feat/phase-1c-metrics-overview` at final commit `d6160f1983183273f20f29fc0af960236ac20984`, incorporating implementation checkpoint `9f70e57624aca59017fc5b570e42c67340987260` and remediation `d6160f1`). The previous backend baseline on `main` was `c26fdd36837bc0782c9e840b370f478e306857a2` (PR #26, Phase 1B.2 Unit 6 at `64adf3d256f04ff43796b933875887b2f34d3179`). Phase 1C Units 1–4 are fully implemented, verified, and integrated into the frontend workspace.
 
 ---
 

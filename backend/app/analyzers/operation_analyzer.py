@@ -17,6 +17,7 @@ from app.analyzers.generator_delegation import fixed_range_count
 from app.analyzers.operand_costs import (
     CONSTANT_SIZE,
     LIST_EQUALITY,
+    SEQUENCE_OPERATOR,
     SET_OPERATOR,
     SET_OPERATORS,
     UNPACKING,
@@ -139,6 +140,9 @@ class OperationReport:
 # assigned (issue #181); any other receiver may dispatch to a user-defined
 # ``__getitem__`` whose cost this inventory does not establish.
 BUILTIN_SLICE_RECEIVER_TYPES = frozenset({"list", "str", "tuple", "bytes"})
+# Sequence types whose function-scope slices, concatenation and repetition
+# are charged as copies (issue #342). Strings keep their own cost model.
+SEQUENCE_COPY_TYPES = frozenset({"list", "tuple"})
 
 
 def _declared_class_name(annotation: Optional[ast.AST]) -> Optional[str]:
@@ -458,6 +462,20 @@ def _constant_int_value(node: Optional[ast.AST]) -> Optional[int]:
             return None
         return -value if isinstance(node.op, ast.USub) else value
     return None
+
+
+def _is_empty_sequence_literal(node: ast.AST) -> bool:
+    """A literal that provably yields nothing (``[]``, ``()``, ``[*[]]``): repeating it stays empty."""
+    return isinstance(node, (ast.List, ast.Tuple)) and not _may_yield_items(node)
+
+
+def _is_static_sequence_literal(node: ast.AST) -> bool:
+    """A constant, or a list/tuple literal of constants: copying it is O(1)."""
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return all(isinstance(e, ast.Constant) for e in node.elts)
+    return False
 
 
 def _is_constant_bounded_slice(slice_node: ast.Slice) -> bool:
@@ -1665,9 +1683,9 @@ class _ScopeBindings:
 
 
 def _reads_accumulator(node: ast.AST, name: str) -> bool:
-    """True when a growing display or union includes the name it is assigned to."""
+    """True when a growing display, union or concatenation includes its own target."""
     if isinstance(node, ast.BinOp):
-        if not isinstance(node.op, (ast.BitOr, ast.BitXor)):
+        if not isinstance(node.op, (ast.BitOr, ast.BitXor, ast.Add)):
             return False
         return any(
             _reads_accumulator(operand, name) or (isinstance(operand, ast.Name) and operand.id == name)
@@ -2421,6 +2439,43 @@ class OperationAnalyzer:
             )
             return receiver_type if receiver_type in BUILTIN_SLICE_RECEIVER_TYPES else None
 
+        def split_repetition(
+            node: ast.BinOp, env_map: Dict[str, str], shadowed: Set[str]
+        ) -> Tuple[ast.expr, ast.expr]:
+            """``(sequence, count)`` of ``seq * count`` or ``count * seq``."""
+            left_type = LocalTypeInference.infer_expr_type(node.left, env_map, shadowed_names | shadowed)
+            if left_type in BUILTIN_SLICE_RECEIVER_TYPES:
+                return node.left, node.right
+            return node.right, node.left
+
+        def sequence_operator_type(node: ast.BinOp, env_map: Dict[str, str], shadowed: Set[str]) -> Optional[str]:
+            """Built-in sequence type of ``a + b`` / ``a * k`` when it copies input-sized data."""
+            if not isinstance(node.op, (ast.Add, ast.Mult)):
+                return None
+            for child in ast.walk(node):
+                if isinstance(child, ast.Name) and (child.id in shadowed or child.id in untracked_bound_names):
+                    return None
+            result_type = LocalTypeInference.infer_expr_type(node, env_map, shadowed_names | shadowed)
+            if result_type not in SEQUENCE_COPY_TYPES:
+                return None
+            if _classify_iterable_size(node, shadowed_names | shadowed) == "constant":
+                return None
+            if isinstance(node.op, ast.Mult):
+                # ``[0] * n`` is already an allocation; ``[1, 2] * 3`` and
+                # ``"ab" * 2`` copy a fixed amount of data.
+                if _is_nonempty_list_literal(node.left) or _is_nonempty_list_literal(node.right):
+                    return None
+                seq, count = split_repetition(node, env_map, shadowed)
+                if _is_empty_sequence_literal(seq):
+                    return None  # [] * n, () * n and "" * n are always empty
+                if _is_static_sequence_literal(seq) and _constant_int_value(count) is not None:
+                    return None
+                return result_type
+            left, right = node.left, node.right
+            if _is_static_sequence_literal(left) and _is_static_sequence_literal(right):
+                return None
+            return result_type
+
         # An input that is never rebound keeps one size for the whole scope.
         # ``s |= u`` updates the same object, so ``s`` is still the input.
         parameters: Set[str] = {name for name in env if _is_scope_parameter(tree, name)} - untracked_bound_names - {
@@ -2473,6 +2528,35 @@ class OperationAnalyzer:
                     return None
             return builtin_container_evidence(operand, env_map, tree, operand_shadows | hidden)[0]
 
+        def append_sized_operation(
+            child: Any, kind: str, time: Any, space: Any, description: str,
+            is_tight: bool, operands: Tuple[Any, ...], name: Optional[str],
+        ) -> None:
+            operation = SizedOperation(
+                kind=kind,
+                node=child,
+                line=getattr(child, "lineno", 0),
+                column=getattr(child, "col_offset", 0) + 1,
+                time=time,
+                space=space,
+                description=description,
+                operands=operands,
+                is_tight=is_tight,
+                accumulator=name if name is not None and _reads_accumulator(child, name) else None,
+            )
+            report.sized_operations.append(operation)
+            loop_depth = loop_nodes.get(id(child), 0)
+            report.operations.append({
+                "name": kind,
+                "cost": "O(n)",  # replaced by the composed bound
+                "line": operation.line,
+                "column": operation.column,
+                "in_loop": loop_depth > 0,
+                "loop_depth": loop_depth,
+                "basis": description,
+                "sized_operation": operation,
+            })
+
         def record_sized_operation(child: ast.AST, env_map: Dict[str, str], assigned: Dict[int, str]):
             """Record unpacking, set operators and list equality (issue #346)."""
             hidden = comp_shadow_map.get(id(child), set()) | lambda_shadow_map.get(id(child), set())
@@ -2504,35 +2588,50 @@ class OperationAnalyzer:
             for kind, time, space, description, is_tight, operands in found:
                 if time == CONSTANT_SIZE and space == CONSTANT_SIZE:
                     continue
-                name = assigned.get(id(child))
-                operation = SizedOperation(
-                    kind=kind,
-                    node=child,
-                    line=getattr(child, "lineno", 0),
-                    column=getattr(child, "col_offset", 0) + 1,
-                    time=time,
-                    space=space,
-                    description=description,
-                    operands=operands,
-                    is_tight=is_tight,
-                    accumulator=name if name is not None and _reads_accumulator(child, name) else None,
-                )
-                report.sized_operations.append(operation)
-                loop_depth = loop_nodes.get(id(child), 0)
-                report.operations.append({
-                    "name": kind,
-                    "cost": "O(n)",  # replaced by the composed bound
-                    "line": operation.line,
-                    "column": operation.column,
-                    "in_loop": loop_depth > 0,
-                    "loop_depth": loop_depth,
-                    "basis": description,
-                    "sized_operation": operation,
-                })
+                append_sized_operation(child, kind, time, space, description, is_tight, operands,
+                                       assigned.get(id(child)))
+
+        def record_sequence_operator(
+            node: Any, what: str, env_map: Dict[str, str], name: Optional[str] = None
+        ) -> None:
+            """Price a slice, ``a + b``, ``a * k`` or ``a += b`` by operand size (issue #342)."""
+            hidden = comp_shadow_map.get(id(node), set()) | lambda_shadow_map.get(id(node), set())
+            if isinstance(node, ast.Subscript):
+                time = space = sizer.size(node, hidden)
+                operands: Tuple[Any, ...] = (time,)
+            elif isinstance(node, ast.AugAssign):
+                # The list grows in place, so only the added elements are copied.
+                left, right = sizer.size(node.target, hidden), sizer.size(node.value, hidden)
+                time, space = right, CONSTANT_SIZE
+                operands = (left, right) if left.kind == "parameter" else (right,)
+            elif isinstance(node.op, ast.Mult):
+                sequence, count = split_repetition(node, env_map, hidden)
+                left, right = sizer.size(sequence, hidden), sizer.repetition_count(count, hidden)
+                time = space = combine("product", (left, right))
+                operands = (left, right)
+            else:
+                left, right = sizer.size(node.left, hidden), sizer.size(node.right, hidden)
+                time = space = combine("sum", (left, right))
+                operands = (left, right)
+            if time == CONSTANT_SIZE:
+                return
+            append_sized_operation(
+                node, SEQUENCE_OPERATOR, time, space, f"{what} copies its operands' elements", True, operands, name
+            )
 
         def inspect_node_operations(node: ast.AST, env_map: Dict[str, str]):
             # Nested def/class bodies are deferred: only their definition-time
             # expressions (decorators, defaults, bases) run in this scope.
+            # Sequence copies inside lambdas and comprehensions are left to
+            # the existing deferred/comprehension models (issue #342).
+            nested_ids = {
+                id(inner)
+                for outer in ast.walk(node)
+                if isinstance(outer, (ast.Lambda, ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp))
+                for inner in ast.walk(outer)
+                if inner is not outer
+            }
+
             assigned: Dict[int, str] = {}
             subscript_indexes: Set[int] = set()
             for child in walk([node]):
@@ -2547,6 +2646,20 @@ class OperationAnalyzer:
                 in_loop = loop_depth > 0
                 lineno = getattr(child, "lineno", 0)
                 column = getattr(child, "col_offset", 0) + 1
+
+                # Concatenation / repetition of a proven built-in sequence
+                # builds a new sequence (issue #342).
+                if isinstance(child, ast.BinOp) and id(child) not in nested_ids:
+                    seq_type = sequence_operator_type(
+                        child,
+                        env_map,
+                        comp_shadow_map.get(id(child), set()) | lambda_shadow_map.get(id(child), set()),
+                    )
+                    if seq_type is not None:
+                        op_word = "concatenation" if isinstance(child.op, ast.Add) else "repetition"
+                        record_sequence_operator(
+                            child, f"{seq_type} {op_word}", env_map, assigned.get(id(child))
+                        )
 
                 # Slicing detection: lst[1:], s[:k]. The built-in O(k)
                 # copy model applies only to a receiver established as a
@@ -2575,6 +2688,11 @@ class OperationAnalyzer:
                         })
                         if in_loop:
                             report.has_slice_in_loop = True
+                        elif (id(child) not in nested_ids
+                              and receiver_type in SEQUENCE_COPY_TYPES
+                              and not _is_constant_bounded_slice(child.slice)
+                              and _classify_iterable_size(child, shadowed_names) != "constant"):
+                            record_sequence_operator(child, f"{receiver_type} slice", env_map)
                     else:
                         # Custom receiver evidence for cost composition: a
                         # name whose environment entry is a custom class
@@ -2964,6 +3082,16 @@ class OperationAnalyzer:
 
             if isinstance(stmt, ast.AugAssign):
                 in_loop = id(stmt) in loop_nodes
+                if not in_loop and isinstance(stmt.op, ast.Add) and isinstance(stmt.target, ast.Name):
+                    # ``items += other`` extends a proven list in place: time
+                    # linear in the right operand, no new sequence (issue #342).
+                    if (current_env.get(stmt.target.id, "unknown") == "list"
+                            and stmt.target.id not in untracked_bound_names
+                            and LocalTypeInference.infer_expr_type(stmt.value, current_env, shadowed_names)
+                            in SEQUENCE_COPY_TYPES
+                            and not _is_static_sequence_literal(stmt.value)):
+                        record_sequence_operator(stmt, "in-place list extension", current_env)
+
                 if in_loop and isinstance(stmt.op, ast.Add):
                     target_name = stmt.target.id if isinstance(stmt.target, ast.Name) else None
                     _record_loop_accumulator_add(stmt, target_name, stmt.value, current_env)

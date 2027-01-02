@@ -9,6 +9,7 @@ from app.analyzers.provenance import collect_analysis_provenance
 from app.core.config import settings
 from app.core.python_version import format_target_python_version, validate_target_python_version
 from app.schemas.analysis import (
+    ARITHMETIC_MODEL_SCHEMA_VERSION,
     AnalyzeRequest,
     AnalyzeResponse,
     CodeStatistics,
@@ -88,7 +89,16 @@ class AnalysisService:
             ))
 
         # 2. Perform static analysis
-        response = self.analyzer.analyze(tree)
+        analyze_kwargs = {}
+        if (
+            request.arithmetic_model != "unit_cost"
+            or request.arithmetic_model_version != ARITHMETIC_MODEL_SCHEMA_VERSION
+        ):
+            analyze_kwargs = {
+                "arithmetic_model": request.arithmetic_model,
+                "arithmetic_model_version": request.arithmetic_model_version,
+            }
+        response = self.analyzer.analyze(tree, **analyze_kwargs)
         if response.provenance is None or effective_target_version is not None:
             response.provenance = collect_analysis_provenance(
                 target_python_syntax_version=effective_target_version

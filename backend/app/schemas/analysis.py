@@ -6,6 +6,8 @@ from app.core.python_version import format_target_python_version, validate_targe
 from app.schemas.metrics import UnifiedScopeMetrics, ProjectMetricsSummary
 from app.schemas.provenance import AnalysisProvenance
 
+ARITHMETIC_MODEL_SCHEMA_VERSION: str = "1.0.0"
+ArithmeticModelOption = Literal["unit_cost", "bit_complexity"]
 COST_EVIDENCE_SCHEMA_VERSION = "1.0"
 
 
@@ -13,6 +15,18 @@ class AnalyzeRequest(BaseModel):
     code: str = Field(..., min_length=1, description="Python source code to analyze")
     title: Optional[str] = Field(default="Untitled Snippet", max_length=255)
     project_id: Optional[str] = None
+    arithmetic_model: ArithmeticModelOption = Field(
+        default="unit_cost",
+        description=(
+            "Arithmetic cost model. 'unit_cost' preserves the conventional O(1) "
+            "primitive-arithmetic assumption; 'bit_complexity' adds static integer "
+            "bit-length modelling and keeps the unit-cost result for comparison."
+        ),
+    )
+    arithmetic_model_version: Literal["1.0.0"] = Field(
+        default=ARITHMETIC_MODEL_SCHEMA_VERSION,
+        description="Version of the selected arithmetic model semantics.",
+    )
     include_source: bool = Field(
         default=False,
         description="Whether to include source code in the persisted analysis snapshot",
@@ -145,6 +159,36 @@ class UnresolvedCostItem(BaseModel, Mapping):
         return key in type(self).model_fields
 
 
+class ArithmeticOperationCost(BaseModel):
+    operation: str
+    line: Optional[int] = None
+    operand_bit_lengths: List[str] = Field(default_factory=list)
+    result_bit_length_upper_bound: Optional[str] = None
+    bit_cost: str
+    bit_cost_degree: int = 0
+
+
+class ArithmeticUnresolvedCost(BaseModel):
+    operation: str
+    line: Optional[int] = None
+    reason: str
+
+
+class ArithmeticAnalysis(BaseModel):
+    model: ArithmeticModelOption = "unit_cost"
+    schema_version: str = ARITHMETIC_MODEL_SCHEMA_VERSION
+    result_source: Literal["unit_cost", "bit_complexity", "unit_cost_fallback"] = "unit_cost"
+    unit_cost_complexity: Optional[str] = None
+    unit_cost_tight_bound: Optional[str] = None
+    bit_complexity: Optional[str] = None
+    bit_tight_bound: Optional[str] = None
+    input_bit_length_variables: Dict[str, str] = Field(default_factory=dict)
+    assumptions: List[str] = Field(default_factory=list)
+    operations: List[ArithmeticOperationCost] = Field(default_factory=list)
+    unresolved: List[ArithmeticUnresolvedCost] = Field(default_factory=list)
+    limitations: List[str] = Field(default_factory=list)
+
+
 class CostEvidence(BaseModel):
     """Versioned, bounded per-operation provenance for a complexity conclusion.
 
@@ -230,6 +274,7 @@ class AnalyzeResponse(BaseModel):
     scope_metrics: List[UnifiedScopeMetrics] = Field(default_factory=list)
     project_metrics: Optional[ProjectMetricsSummary] = None
     provenance: Optional[AnalysisProvenance] = None
+    arithmetic_analysis: ArithmeticAnalysis = Field(default_factory=ArithmeticAnalysis)
     generated_at: Optional[str] = None
     field_presence: List[str] = Field(default_factory=list)
 

@@ -1,7 +1,10 @@
 import ast
 from typing import List, Dict, Any, Optional, Set, Tuple
 
-from app.analyzers.function_index import iter_scope_nodes
+from app.analyzers.function_index import FunctionIndex, iter_scope_nodes
+from app.analyzers.generator_delegation import AsyncBound, DelegationResolver, fixed_range_count
+from app.analyzers.iterator_state import IteratorBound, collect_iterator_bounds
+from app.analyzers.helper_progress import HelperProgress, HelperProgressResolver, Update
 
 
 def _has_own_break(loop: ast.AST) -> bool:
@@ -29,7 +32,15 @@ class LoopInfo:
         dependent_degree: float = 1.0,
         has_break: bool = False,
         column: int = 0,
+        async_bound: Optional[AsyncBound] = None,
+        iterator_bound: Optional[IteratorBound] = None,
+        helper_updates: Tuple[Update, ...] = (),
     ):
+        self.async_bound = async_bound
+        self.iterator_bound = iterator_bound
+        # The proof of a while bound that relies on helpers (see helper_progress).
+        self.helper_updates = helper_updates
+
         self.loop_id = loop_id
         self.loop_type = loop_type
         self.lineno = lineno
@@ -50,7 +61,7 @@ class LoopInfo:
         self.children: List["LoopInfo"] = []
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        result = {
             "loop_id": self.loop_id,
             "type": self.loop_type,
             "lineno": self.lineno,
@@ -69,6 +80,27 @@ class LoopInfo:
             "has_break": self.has_break,
             "children": [child.to_dict() for child in self.children],
         }
+
+        if self.loop_type == "async_for":
+            bound = self.async_bound
+            result.update(
+                bound_status=bound.status if bound else "unresolved",
+                iteration_bound=bound.count if bound else None,
+                bound_provenance=bound.provenance if bound else None,
+                bound_limitations=list(bound.limitations) if bound else [self.reasoning],
+            )
+
+        if self.iterator_bound:
+            result.update(
+                bound_status=self.iterator_bound.status,
+                iteration_bound=self.iterator_bound.count,
+                bound_provenance=self.iterator_bound.provenance,
+                bound_limitations=list(self.iterator_bound.limitations),
+            )
+        if self.helper_updates:
+            result["helper_updates"] = [update.to_dict() for update in self.helper_updates]
+
+        return result
 
     def compute_tree_complexity(self) -> Any:
         """Calculates the combined asymptotic complexity of this loop and all nested children."""
@@ -107,11 +139,36 @@ class LoopAnalyzer:
         self._scope_shadow_cache: Dict[int, Set[str]] = {}
         self._len_is_bound_anywhere: bool = False
         self._len_binding_cache: Dict[int, bool] = {}
+        self._helper_resolver: Optional[HelperProgressResolver] = None
 
-    def analyze(self, tree: ast.AST, skip_nested_functions: bool = False, module_tree: Optional[ast.Module] = None) -> List[LoopInfo]:
+    def analyze(
+        self, tree: ast.AST, skip_nested_functions: bool = False,
+        module_tree: Optional[ast.Module] = None,
+        async_bounds: Optional[Dict[ast.expr, AsyncBound]] = None,
+        iterator_bounds: Optional[Dict[ast.expr, IteratorBound]] = None,
+    ) -> List[LoopInfo]:
         self.loops = []
         self._loop_counter = 0
-        self._root = tree
+        self._root = module_tree if module_tree is not None else tree
+        self._async_bounds = async_bounds if async_bounds is not None else {}
+        # Standalone callers may not have built the pipeline's call graph.
+        module = module_tree if module_tree is not None else tree
+        if (async_bounds is None and isinstance(module, ast.Module)
+                and any(isinstance(n, ast.AsyncFor) for n in ast.walk(tree))):
+            index = FunctionIndex.from_ast(module)
+            resolver = DelegationResolver(index)
+            for fid, info in index.functions.items():
+                for node in iter_scope_nodes(info.node.body):
+                    if isinstance(node, ast.AsyncFor):
+                        bound = resolver.async_bound(fid, node.iter)
+                        if bound is not None:
+                            self._async_bounds[node.iter] = bound
+
+        self._iterator_bounds = iterator_bounds if iterator_bounds is not None else {}
+        if (iterator_bounds is None and isinstance(module, ast.Module)
+                and any(isinstance(n, ast.ClassDef) for n in module.body)):
+            index = FunctionIndex.from_ast(module)
+            self._iterator_bounds = collect_iterator_bounds(index, DelegationResolver(index))
 
         scope_key = id(tree)
         if scope_key in self._scope_shadow_cache:
@@ -227,9 +284,15 @@ class LoopAnalyzer:
 
         has_break = _has_own_break(node)
 
-        bound_symbol = "unknown"
-        complexity_class = "Unknown"
-        reasoning = f"Asynchronous iteration over '{iterable_str}' with statically unbounded cardinality."
+        bound = self._async_bounds.get(node.iter)
+        if bound is not None:
+            if any(isinstance(n, (ast.Break, ast.Return, ast.Raise)) for n in iter_scope_nodes(node.body)):
+                bound = AsyncBound(bound.count, bound.provenance,
+                                   bound.limitations + ("The consumer may exit early.",))
+            qualifier = "at most" if bound.limitations else "exactly"
+            reasoning = f"Asynchronous iteration over '{iterable_str}': {qualifier} {bound.count} items ({bound.provenance})."
+        else:
+            reasoning = f"Asynchronous iteration over '{iterable_str}' has no proven finite source."
 
         return LoopInfo(
             loop_id=loop_id,
@@ -240,8 +303,9 @@ class LoopAnalyzer:
             parent_id=parent.loop_id if parent else None,
             variable=var_name,
             iterable_str=iterable_str,
-            bound_symbol=bound_symbol,
-            complexity_class=complexity_class,
+            async_bound=bound,
+            bound_symbol="constant" if bound else "unknown",
+            complexity_class="O(1)" if bound else "Unknown",
             reasoning=reasoning,
             is_dependent_on_outer=False,
             dependent_degree=1.0,
@@ -267,6 +331,18 @@ class LoopAnalyzer:
             node.iter, outer_vars
         )
 
+        iterator = self._iterator_bounds.get(node.iter)
+        if iterator is not None:
+            is_dep, dep_deg = False, 0.0
+            if iterator.count is None:
+                bound_symbol, complexity_class = "unknown", "Unknown"
+                reasoning = f"Iteration over '{iterable_str}' is unresolved: {iterator.limitations[0]}"
+            else:
+                bound_symbol, complexity_class = "constant", "O(1)"
+                qualifier = "at most" if iterator.limitations else "exactly"
+                reasoning = (f"Local iterator '{iterable_str}' yields {qualifier} "
+                             f"{iterator.count} items ({iterator.provenance}).")
+
         return LoopInfo(
             loop_id=loop_id,
             loop_type="for",
@@ -282,6 +358,22 @@ class LoopAnalyzer:
             is_dependent_on_outer=is_dep,
             dependent_degree=dep_deg,
             has_break=has_break,
+            iterator_bound=iterator,
+        )
+
+    def iteration_info(self, iterable: ast.expr, outer_vars: List[str]) -> LoopInfo:
+        """Bound of one implicit pass over ``iterable``, such as a comprehension clause.
+
+        Applies the ``for``-loop rules using the names of the scope most
+        recently passed to :meth:`analyze`.
+        """
+        symbol, big_o, reasoning, iterable_str, dependent, degree = self._inspect_for_iterable(
+            iterable, outer_vars
+        )
+        return LoopInfo(
+            loop_id="", loop_type="for", lineno=getattr(iterable, "lineno", 0),
+            iterable_str=iterable_str, bound_symbol=symbol, complexity_class=big_o,
+            reasoning=reasoning, is_dependent_on_outer=dependent, dependent_degree=degree,
         )
 
     def _inspect_for_iterable(
@@ -680,7 +772,7 @@ class LoopAnalyzer:
                 # Whatever the step's sign, at most |stop - start| iterations
                 return fixed(abs(stop_v - start_v), "Fixed range of at most {count} iterations.")
             # ceil((stop - start) / step), clamped at zero
-            return fixed(max(0, -((start_v - stop_v) // step_v)), "Fixed range of {count} iterations.")
+            return fixed(fixed_range_count(start_v, stop_v, step_v), "Fixed range of {count} iterations.")
 
         if step_v is not None and step_v > 0:
             if stop_v is not None:
@@ -766,9 +858,29 @@ class LoopAnalyzer:
         has_break = _has_own_break(node)
 
         is_halving, is_doubling, is_binary_search, var_modified = self._inspect_while_body(node)
+        helper = self._helper_progress(node)
+        if helper is not None:
+            # A helper can write the condition variable, so the loop's own
+            # statements do not settle the bound: only the whole proof does.
+            is_binary_search = False
+            is_halving = helper.logarithmic and helper.shrinks
+            is_doubling = helper.logarithmic and not helper.shrinks
+            var_modified = helper.variable
         bound_symbol = var_modified or "n"
 
-        if is_binary_search:
+        if helper is not None:
+            bound_symbol = helper.bound_symbol
+            if helper.proven:
+                complexity_class = "O(log n)" if helper.logarithmic else "O(n)"
+                growth = "logarithmic O(log n)" if helper.logarithmic else "linear O(n)"
+                reasoning = f"Loop condition '{cond_str}' takes {growth} iterations: {helper.reason}."
+            else:
+                complexity_class = "Unknown"
+                reasoning = (
+                    f"While loop condition '{cond_str}' depends on a helper call and has no proven "
+                    f"iteration bound: {helper.reason}."
+                )
+        elif is_binary_search:
             complexity_class = "O(log n)"
             reasoning = "Binary search pointer adjustment halves search range in each iteration."
         elif is_halving:
@@ -780,12 +892,6 @@ class LoopAnalyzer:
         else:
             complexity_class = "O(n)"
             reasoning = f"While loop condition '{cond_str}' appears to iterate proportionally to input size."
-            deferred = self._deferred_condition_updates(node)
-            if deferred:
-                reasoning += (
-                    " " + "; ".join(deferred) + ". Interprocedural loop-bound effects are not modelled, "
-                    "so no logarithmic bound is assumed (conservative fallback)."
-                )
 
         return LoopInfo(
             loop_id=loop_id,
@@ -803,6 +909,7 @@ class LoopAnalyzer:
             is_doubling=is_doubling,
             is_binary_search=is_binary_search,
             has_break=has_break,
+            helper_updates=helper.updates if helper is not None else (),
         )
 
     def _inspect_while_body(self, while_node: ast.While) -> Tuple[bool, bool, bool, Optional[str]]:
@@ -856,35 +963,13 @@ class LoopAnalyzer:
 
         return is_halving, is_doubling, is_binary_search, target_var
 
-    def _deferred_condition_updates(self, while_node: ast.While) -> List[str]:
-        """Notes for loop-condition variables updated only via a called nested callable.
-
-        A helper declared with ``nonlocal``/``global`` can rebind a variable of
-        the loop condition when it is invoked from the loop. That effect is
-        interprocedural, so it is reported rather than used as a bound.
-        """
-        cond_vars = {n.id for n in ast.walk(while_node.test) if isinstance(n, ast.Name)}
-        called = {
-            n.func.id for n in iter_scope_nodes(while_node.body)
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-        }
-        if not cond_vars or not called or self._root is None:
-            return []
-        notes = []
-        for func in ast.walk(self._root):
-            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) or func.name not in called:
-                continue
-            rebinds = set()
-            for n in iter_scope_nodes(func.body):
-                if isinstance(n, (ast.Nonlocal, ast.Global)):
-                    rebinds.update(n.names)
-            updated = set()
-            for n in iter_scope_nodes(func.body):
-                targets = n.targets if isinstance(n, ast.Assign) else [n.target] if isinstance(n, ast.AugAssign) else []
-                updated.update(t.id for t in targets if isinstance(t, ast.Name))
-            for var in sorted(cond_vars & rebinds & updated):
-                notes.append(f"Condition variable '{var}' is updated only through nested callable '{func.name}'")
-        return list(dict.fromkeys(notes))
+    def _helper_progress(self, while_node: ast.While) -> Optional[HelperProgress]:
+        """The bound that called helpers prove or prevent; None if they play no part."""
+        if self._root is None or not any(isinstance(n, ast.Call) for n in ast.walk(while_node)):
+            return None
+        if self._helper_resolver is None or self._helper_resolver.root is not self._root:
+            self._helper_resolver = HelperProgressResolver(self._root)
+        return self._helper_resolver.analyze(while_node)
 
     def _get_target_name(self, target: ast.AST) -> str:
         if isinstance(target, ast.Name):

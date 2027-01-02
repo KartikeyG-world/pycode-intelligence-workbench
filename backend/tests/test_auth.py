@@ -6,10 +6,13 @@ algorithm), missing/invalid configuration failing closed, stable
 identity mode.
 """
 
+import threading
+
 import pytest
 import jwt
 from fastapi.testclient import TestClient
 
+from app.core import auth as auth_module
 from app.core.auth import (
     AuthConfig,
     AuthConfigurationError,
@@ -190,6 +193,91 @@ def test_same_subject_with_different_issuers_resolves_to_distinct_users():
         assert user_one.id != user_two.id
     finally:
         first.close()
+
+
+def _run_concurrent_first_logins(monkeypatch, logins):
+    """Make every session finish the email check before any insert starts."""
+
+    barrier = threading.Barrier(len(logins))
+    original = auth_module._available_email
+
+    def gated_available_email(db, value):
+        available = original(db, value)
+        barrier.wait(timeout=5)
+        return available
+
+    monkeypatch.setattr(auth_module, "_available_email", gated_available_email)
+
+    results = [None] * len(logins)
+    errors = [None] * len(logins)
+
+    def worker(index, issuer, subject, email):
+        session = SessionLocal()
+        try:
+            results[index] = get_or_create_user(
+                session,
+                issuer=issuer,
+                subject=subject,
+                email=email,
+            )
+            session.refresh(results[index])
+            results[index] = {
+                "id": results[index].id,
+                "issuer": results[index].issuer,
+                "subject": results[index].subject,
+                "email": results[index].email,
+            }
+        except Exception as exc:  # pragma: no cover - surfaced by the assertion below
+            errors[index] = exc
+        finally:
+            session.close()
+
+    threads = [
+        threading.Thread(target=worker, args=(index, issuer, subject, email))
+        for index, (issuer, subject, email) in enumerate(logins)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert errors == [None] * len(logins)
+    assert all(result is not None for result in results)
+    return results
+
+
+def test_concurrent_email_race_creates_identity_without_email(monkeypatch):
+    """Two identities that both see a free email still get separate accounts."""
+
+    email = "race@example.com"
+    first, second = _run_concurrent_first_logins(
+        monkeypatch,
+        [
+            ("https://issuer-a.example", "subject-a", email),
+            ("https://issuer-b.example", "subject-b", email),
+        ],
+    )
+
+    assert first["id"] != second["id"]
+    assert {first["email"], second["email"]} == {email, None}
+    assert {first["subject"], second["subject"]} == {"subject-a", "subject-b"}
+
+
+def test_concurrent_same_identity_returns_one_user(monkeypatch):
+    """Two first-login requests for the same identity resolve to one row."""
+
+    email = "same-identity@example.com"
+    first, second = _run_concurrent_first_logins(
+        monkeypatch,
+        [
+            ("https://issuer-same.example", "shared-subject", email),
+            ("https://issuer-same.example", "shared-subject", email),
+        ],
+    )
+
+    assert first["id"] == second["id"]
+    assert first["email"] == email
+    assert second["email"] == email
 
 
 def test_email_is_not_an_identity_key(client: TestClient, oidc_config):

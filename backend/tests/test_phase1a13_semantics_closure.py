@@ -3459,3 +3459,113 @@ def unshadowed_builtin_matrix(n):
         assert fa[name]["time_complexity"] == "O(n²)", name
         assert fa[name]["analysis_status"] == "COMPLETE", name
         assert _allocation_kinds(code, name) == [("2D Matrix / Grid", "O(n²)")], name
+
+
+# ==============================================================================
+# 20. SUM() START= KEYWORD CONTAINER-CONCATENATION ANALYSIS (Issue #158)
+# ==============================================================================
+
+
+@pytest.mark.parametrize(
+    ("positional_body", "keyword_body", "expected_time", "expected_tight", "expected_complete"),
+    [
+        (
+            "sum([[1, 2] for _ in range(n)], [])",
+            "sum([[1, 2] for _ in range(n)], start=[])",
+            "O(n²)",
+            None,
+            True,
+        ),
+        (
+            "sum([[0] * n for _ in range(n)], [])",
+            "sum([[0] * n for _ in range(n)], start=[])",
+            "O(n³)",
+            None,
+            True,
+        ),
+        (
+            "sum([[] for _ in range(n)], [])",
+            "sum([[] for _ in range(n)], start=[])",
+            "O(n)",
+            "Θ(n)",
+            True,
+        ),
+        (
+            "sum([[0] * m for _ in range(k)], [])",
+            "sum([[0] * m for _ in range(k)], start=[])",
+            "O(m*k^2)",
+            "Θ(m*k^2)",
+            True,
+        ),
+        (
+            "sum([list(range(i)) for i in range(n)], [])",
+            "sum([list(range(i)) for i in range(n)], start=[])",
+            "O(n³)",
+            "Θ(n³)",
+            True,
+        ),
+        (
+            "sum([[0] * i for i in range(n)], [])",
+            "sum([[0] * i for i in range(n)], start=[])",
+            "O(n³)",
+            "Θ(n³)",
+            True,
+        ),
+    ],
+)
+def test_158_sum_start_keyword_matches_positional_container_cases(
+    analyzer: ComplexityAnalyzer,
+    positional_body: str,
+    keyword_body: str,
+    expected_time: str,
+    expected_tight: str | None,
+    expected_complete: bool,
+):
+    """Test 158: Issue #158 - sum(..., start=[]) matches positional sum(..., [])
+    across fixed, parameterized, empty, and ragged inner-list comprehensions.
+    """
+    pos_res = analyzer.analyze(ast.parse(f"def f(n, k, m):\n    return {positional_body}\n"))
+    kw_res = analyzer.analyze(ast.parse(f"def f(n, k, m):\n    return {keyword_body}\n"))
+
+    assert pos_res.time_complexity == expected_time
+    assert kw_res.time_complexity == pos_res.time_complexity
+    assert kw_res.analysis_complete is expected_complete
+    assert pos_res.analysis_complete is expected_complete
+    if expected_tight is not None:
+        assert pos_res.tight_bound == expected_tight
+        assert kw_res.tight_bound == pos_res.tight_bound
+
+
+@pytest.mark.parametrize("start_expr", ["[]", "()", "list()", "tuple()"])
+def test_159_sum_start_keyword_unannotated_parameter_partial(
+    analyzer: ComplexityAnalyzer, start_expr: str
+):
+    """Test 159: Issue #158 - sum(nested_lists, start=<container>) stays PARTIAL / Unknown
+    with modeled O(n) outer work and unresolved sum operation, matching positional form.
+    """
+    pos_res = analyzer.analyze(
+        ast.parse(f"def flatten(nested_lists):\n    return sum(nested_lists, {start_expr})\n")
+    )
+    kw_res = analyzer.analyze(
+        ast.parse(f"def flatten(nested_lists):\n    return sum(nested_lists, start={start_expr})\n")
+    )
+
+    for res in (pos_res, kw_res):
+        assert res.analysis_status == "PARTIAL"
+        assert not res.analysis_complete
+        assert "Unknown" in res.time_complexity
+        assert res.known_time_complexity == "O(n)"
+        assert any(u["operation"] == "sum" for u in res.unresolved_costs)
+
+    assert kw_res.time_complexity == pos_res.time_complexity
+
+
+def test_160_sum_numeric_start_keyword_stays_linear(analyzer: ComplexityAnalyzer):
+    """Test 160: Issue #158 - sum(values, start=0) with a numeric start value
+    remains a complete O(n) linear scan.
+    """
+    res = analyzer.analyze(ast.parse("def total(values):\n    return sum(values, start=0)\n"))
+
+    assert res.time_complexity == "O(n)"
+    assert res.analysis_complete
+    assert res.analysis_status == "COMPLETE"

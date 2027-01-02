@@ -111,6 +111,40 @@ A scope's output must retain the status/limitations accompanying the score:
 Partial support must never be disguised as complete CFG semantics. Static reachability is not runtime test coverage.
 
 
+### Chained-comparison CFG convention
+
+Supported chained comparisons (`a < b < c`, multi-term chains, and `not`-prefixed
+forms) are decomposed into source-ordered `short_circuit_header` blocks in:
+
+- `if` and `while` conditions (including nested directly inside `BoolOp` `and`/`or`),
+- `assert` tests (including `not (BoolOp)` and `BoolOp`), and
+- `match` case guards (including `BoolOp`; the enclosing `match` scope still remains
+  `PARTIAL` due to opaque pattern predicates).
+
+Each intermediate comparison branches with `branch_true` to the next comparison and
+short-circuits on `branch_false` directly to the failure target (or the true target
+when negated). Non-atomic intermediate operands are bound once to internal temporary
+assignments so source evaluation order is preserved without duplicating subexpressions;
+synthetic temporaries are hidden from serialized snippets and the input AST is never
+mutated. Operands and user-defined comparison methods are never executed, so edges
+represent structural reachability rather than runtime truth values.
+
+A chained comparison with `k` operators contributes `k - 1` `chained_comparison`
+decisions alongside its enclosing statement decision (`if`, `while`, `assert`, or
+`match_guard`).
+
+Remaining `PARTIAL` cases keep the conservative limitation `"Chained comparison
+short-circuiting is summarized at basic-block level"` (or the embedded-branch
+limitation):
+
+- chained comparisons in value/non-branching positions (assignments, returns, calls,
+  `assert` messages),
+- chains wrapped inside arbitrary expressions inside a `BoolOp` (such as `fn(a < b < c)`,
+  `(a < b < c) == True`, `IfExp`, or `not (x or a < b < c)`),
+- embedded branching expressions (`BoolOp`/`IfExp`) inside comparison operands, and
+- `yield` expressions inside chained comparisons in `while` tests or skippable later
+  operands.
+
 ### Match/case CFG convention
 
 A `match` subject is represented once in a subject block. Each case has a source-ordered
@@ -173,7 +207,18 @@ Do not add project-wide sums of Halstead vocabulary/length, weighted Halstead to
 
 ## 9. Persistence and frontend boundaries
 
-Under Stage 1.0.2, Phase 1B.2 `scope_metrics` and `project_metrics` are computed dynamically and are not persisted in the existing `analysis_results` table. Historical retrieval therefore does not provide those fields from stored records. Any persistence change requires an explicit architecture decision and migration plan.
+`AnalysisService` saves `scope_metrics` and `project_metrics` in the same commit as the rest of the analysis result, inside the `comparison_snapshot` and `analysis_snapshot` JSON columns of `analysis_results`. The metrics schema version in force at that moment is saved as `metrics_schema_version` in the `provenance` column.
+
+Historical retrieval returns the stored values and never runs the analyzer. `classify_stored_metrics()` (`backend/app/services/metrics_persistence.py`) decides whether they can be trusted, and the history-detail API reports the outcome as `metrics_status`:
+
+| Status | Meaning |
+|---|---|
+| `AVAILABLE` | The version is supported, and the stored payload passes through its schema unchanged. |
+| `UNAVAILABLE_LEGACY` | The record has no provenance, so the schema version of any stored metrics is unknown. |
+| `UNSUPPORTED_VERSION` | The record names a metrics schema version this server does not support. |
+| `MALFORMED` | The version or the payload is missing or invalid, or the schema would alter the payload. |
+
+Raise `METRICS_SCHEMA_VERSION` when a schema or analyzer change alters what a stored payload means. Keep the previous version in `SUPPORTED_METRICS_SCHEMA_VERSIONS` only while its payloads can still be read without changing their meaning.
 
 Frontend integration is completed across Phase 1C Units 1–4 and merged into `main` via PR #27:
 - Unit 1: `MetricsOverview` and `ScopeMetricsTable`

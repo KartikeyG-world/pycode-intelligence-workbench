@@ -24,6 +24,7 @@ from app.schemas.project import (
 )
 from app.services.comparison_service import ComparisonService
 from app.services.history_trends_service import HistoryTrendsService
+from app.services.metrics_persistence import classify_stored_metrics
 
 
 router = APIRouter(prefix="/history", tags=["History"])
@@ -63,8 +64,15 @@ def _decode_cursor(cursor: str) -> tuple[datetime, str]:
         )
         payload = json.loads(raw.decode("utf-8"))
 
-        created_at = datetime.fromisoformat(payload["created_at"])
-        record_id = payload["id"]
+        if not isinstance(payload, dict):
+            raise ValueError("Cursor payload must be a JSON object.")
+
+        raw_created_at = payload.get("created_at")
+        if not isinstance(raw_created_at, str):
+            raise ValueError("Cursor timestamp must be an ISO-8601 string.")
+
+        created_at = datetime.fromisoformat(raw_created_at)
+        record_id = payload.get("id")
 
         if created_at.tzinfo is None or created_at.utcoffset() is None:
             raise ValueError("Cursor timestamp must include a timezone.")
@@ -196,7 +204,7 @@ def get_history(
         )
 
     # Keyset pagination uses both timestamp and unique record ID.
-    if cursor:
+    if cursor is not None:
         cursor_created_at, cursor_id = _decode_cursor(cursor)
 
         query = query.filter(
@@ -310,6 +318,7 @@ def get_history_trends(
         )
 
     records = []
+    seen_record_ids = set()
 
     for requested_id in submission_ids:
         result = (
@@ -331,6 +340,13 @@ def get_history_trends(
                 detail="One or more requested analysis runs were not found.",
             )
 
+        if result.id in seen_record_ids:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Duplicate analysis run IDs are not allowed.",
+            )
+
+        seen_record_ids.add(result.id)
         records.append(result)
 
     return HistoryTrendsService.build(records)
@@ -414,6 +430,8 @@ def get_history_detail(
                 "field_presence": stored_snapshot.get("field_presence", []),
             }
 
+    metrics_state = classify_stored_metrics(result.comparison_snapshot, result.provenance)
+
     return HistoryDetailResponse(
         id=result.id,
         submission_id=result.submission_id,
@@ -431,6 +449,9 @@ def get_history_detail(
         comparison_snapshot=result.comparison_snapshot,
         provenance=provenance,
         analysis_snapshot=restored_snapshot,
+        metrics_status=metrics_state.status,
+        metrics_schema_version=metrics_state.schema_version,
+        metrics_status_reason=metrics_state.reason,
         created_at=result.created_at,
     )
 

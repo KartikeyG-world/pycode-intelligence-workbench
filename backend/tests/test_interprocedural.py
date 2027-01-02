@@ -1133,7 +1133,7 @@ def test_issue_93_ambiguous_or_unprovable_super_calls_stay_unresolved(analyzer, 
 
 
 def test_issue_93_shadowed_and_non_canonical_super_remain_unresolved(analyzer, parser):
-    """Shadowed `super` and two-argument `super(Child, self)` never resolve as canonical super()."""
+    """Shadowed `super` and a two-argument form naming another class never resolve as canonical super()."""
     shadowed_param_code = """
 class Base:
     def execute(self):
@@ -1182,7 +1182,7 @@ class Base:
 
 class Child(Base):
     def execute(self):
-        return super(Child, self).execute()
+        return super(Base, self).execute()
 """
     tree3, err3 = parser.parse_code(two_arg_code)
     assert err3 is None

@@ -1,4 +1,5 @@
 import React from "react";
+import userEvent from "@testing-library/user-event";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { render, screen, fireEvent, cleanup, waitFor, act } from "@testing-library/react";
 import type { HistoryComparisonResponse, HistoryDeleteOutcome, HistoryItem, HistoryTrendsResponse } from "@/types/analysis";
@@ -112,7 +113,222 @@ describe("HistoryDrawer filters and pagination", () => {
     expect(screen.getAllByText("Binary Search").length).toBeGreaterThan(0);
     expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
   });
+
+  it("shows a loading-more state and ignores duplicate clicks while a page request is in flight", async () => {
+    const pendingPage = deferred<{ items: HistoryItem[]; next_cursor: string | null }>();
+    mockedGetHistory
+      .mockResolvedValueOnce({
+        items: [{ ...ITEMS[0] }],
+        next_cursor: "cursor-page-2",
+      })
+      .mockReturnValueOnce(pendingPage.promise);
+
+    await renderDrawer();
+
+    const loadMoreButton = screen.getByRole("button", { name: "Load more" });
+    fireEvent.click(loadMoreButton);
+    fireEvent.click(loadMoreButton);
+
+    const loadingButton = screen.getByRole("button", { name: "Loading..." }) as HTMLButtonElement;
+    expect(loadingButton.disabled).toBe(true);
+    expect(loadingButton.getAttribute("aria-busy")).toBe("true");
+    expect(mockedGetHistory).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      pendingPage.resolve({
+        items: [{ ...ITEMS[1] }],
+        next_cursor: null,
+      });
+    });
+
+    await screen.findByText("Binary Search");
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+  });
+
+  it("deduplicates overlapping items across paginated responses by result id", async () => {
+    mockedGetHistory
+      .mockResolvedValueOnce({
+        items: [{ ...ITEMS[0] }],
+        next_cursor: "cursor-page-2",
+      })
+      .mockResolvedValueOnce({
+        items: [{ ...ITEMS[0] }, { ...ITEMS[1] }],
+        next_cursor: null,
+      });
+
+    await renderDrawer();
+
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    await screen.findByText("Binary Search");
+
+    expect(screen.getAllByRole("button", { name: /Restore analysis/ })).toHaveLength(2);
+  });
+
+  it("preserves distinct history result IDs that share the same submission_id", async () => {
+    mockedGetHistory
+      .mockResolvedValueOnce({
+        items: [{ ...ITEMS[0] }],
+        next_cursor: "cursor-page-2",
+      })
+      .mockResolvedValueOnce({
+        items: [
+          {
+            ...ITEMS[0],
+            id: "result-1-rerun",
+            title: "Pair Finder (Second Result)",
+            created_at: "2026-12-08T10:30:00Z",
+          },
+          { ...ITEMS[1] },
+        ],
+        next_cursor: null,
+      });
+
+    await renderDrawer();
+
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    await screen.findByText("Binary Search");
+
+    expect(screen.getByText("Pair Finder")).toBeTruthy();
+    expect(screen.getByText("Pair Finder (Second Result)")).toBeTruthy();
+    expect(screen.getByText("Binary Search")).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: /Restore analysis/ })).toHaveLength(3);
+  });
+
+  it("keeps loaded items on load-more error and allows retrying", async () => {
+    mockedGetHistory
+      .mockResolvedValueOnce({
+        items: [{ ...ITEMS[0] }],
+        next_cursor: "cursor-page-2",
+      })
+      .mockRejectedValueOnce(new Error("Temporary network failure"))
+      .mockResolvedValueOnce({
+        items: [{ ...ITEMS[1] }],
+        next_cursor: null,
+      });
+
+    await renderDrawer();
+
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Temporary network failure");
+    expect(screen.getByText("Pair Finder")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    await screen.findByText("Binary Search");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("discards stale load-more responses when history is refreshed", async () => {
+    const stalePage = deferred<{ items: HistoryItem[]; next_cursor: string | null }>();
+    mockedGetHistory
+      .mockResolvedValueOnce({
+        items: [{ ...ITEMS[0] }],
+        next_cursor: "cursor-page-2",
+      })
+      .mockReturnValueOnce(stalePage.promise)
+      .mockResolvedValueOnce({
+        items: [{ ...ITEMS[1] }],
+        next_cursor: null,
+      });
+
+    await renderDrawer();
+
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    fireEvent.click(screen.getByTitle("Refresh History"));
+
+    await screen.findByText("Binary Search");
+
+    await act(async () => {
+      stalePage.resolve({
+        items: [
+          {
+            id: "result-stale",
+            submission_id: "99999999-aaaa-bbbb-cccc-000000000009",
+            title: "Stale Item",
+            code_snippet: "x = 9",
+            time_complexity: "O(1)",
+            space_complexity: "O(1)",
+            confidence: "HIGH",
+            created_at: "2026-12-08T09:00:00Z",
+          },
+        ],
+        next_cursor: "stale-next-cursor",
+      });
+    });
+
+    expect(screen.queryByText("Stale Item")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+  });
 });
+describe("HistoryDrawer keyboard actions", () => {
+  it.each(["{Enter}", " "])("restores the focused analysis with %s", async (key) => {
+    const user = userEvent.setup();
+    const { onClose, onSelectSubmission } = await renderDrawer();
+    screen.getByRole("button", { name: "Apply filters" }).focus();
+
+    await user.tab();
+    const restore = screen.getByRole("button", { name: 'Restore analysis "Pair Finder"' });
+    expect(document.activeElement).toBe(restore);
+    expect(restore.hasAttribute("aria-pressed")).toBe(false);
+    await user.keyboard(key);
+
+    expect(onSelectSubmission).toHaveBeenCalledExactlyOnceWith(ITEMS[0].submission_id);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(mockedDeleteHistoryItem).not.toHaveBeenCalled();
+  });
+
+  it("exposes compare selection and deselection without restoring the record", async () => {
+    const user = userEvent.setup();
+    const { onClose, onSelectSubmission } = await renderDrawer();
+    screen.getByTitle("Toggle Compare Mode").focus();
+    await user.keyboard("{Enter}");
+    screen.getByRole("button", { name: "Apply filters" }).focus();
+    await user.tab();
+
+    const toggle = screen.getByRole("button", { name: 'Compare analysis "Pair Finder"', pressed: false });
+    expect(document.activeElement).toBe(toggle);
+    await user.keyboard(" ");
+    expect(screen.getByRole("button", { name: 'Compare analysis "Pair Finder"', pressed: true })).toBe(toggle);
+    expect(screen.getByText("BASE")).toBeTruthy();
+    await user.keyboard("{Enter}");
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.queryByText("BASE")).toBeNull();
+    expect(onSelectSubmission).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("keeps delete separate, restores focus on Escape, and deletes only after confirmation", async () => {
+    const user = userEvent.setup();
+    mockedDeleteHistoryItem.mockResolvedValueOnce("deleted");
+    const { onClose, onSelectSubmission } = await renderDrawer();
+    const restore = screen.getByRole("button", { name: 'Restore analysis "Pair Finder"' });
+    const trigger = screen.getByRole("button", { name: 'Delete analysis "Pair Finder"' });
+    restore.focus();
+    await user.tab();
+    expect(document.activeElement).toBe(trigger);
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(restore);
+    await user.tab();
+    await user.keyboard("{Enter}");
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
+    expect((restore as HTMLButtonElement).disabled).toBe(true);
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).toBe(trigger);
+    expect(screen.queryByRole("group")).toBeNull();
+    expect(mockedDeleteHistoryItem).not.toHaveBeenCalled();
+
+    await user.keyboard(" ");
+    await user.tab();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Delete" }));
+    await user.keyboard("{Enter}");
+    expect(mockedDeleteHistoryItem).toHaveBeenCalledExactlyOnceWith(ITEMS[0].submission_id);
+    expect(screen.queryByText("Pair Finder")).toBeNull();
+    expect(onSelectSubmission).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+});
+
 describe("HistoryDrawer delete controls", () => {
   it("renders a keyboard-accessible delete button for every history item", async () => {
     await renderDrawer();

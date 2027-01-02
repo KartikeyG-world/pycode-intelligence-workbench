@@ -205,14 +205,12 @@ Unit 4 reconciled the independent analytical components into a professional, coh
 
 ## 7. Persistence & Historical Data Behavior
 
-Under the Stage 1.0.2 persistence architecture:
-1. `scope_metrics` and `project_metrics` are **dynamically computed** per analysis request.
-2. The database model (`AnalysisResult`) stores core complexity outcomes, legacy statistics, AST structure, and theoretical graph data. It does not contain columns for Phase 1B.2 scope or project metrics.
-3. When viewing historical submissions via `GET /api/history/{submission_id}`, `scope_metrics` and `project_metrics` are absent (`undefined`).
-4. The frontend detects missing metric payloads and renders explicit informational notices:
-   - `MetricsOverview`: Displays *"Detailed static AST metrics are not stored in historical analysis records."*
-   - `ScopeMetricsTable`: Displays *"Per-scope AST metrics are unavailable for this historical record."*
-   - `ProjectCorrelationSection`: Displays *"Project-level correlation analysis is only available for live static analysis runs."*
+1. `scope_metrics` and `project_metrics` are computed per analysis request and saved with the result (see [Phase 1B Metrics, section 9](phase-1b-metrics.md#9-persistence-and-frontend-boundaries)).
+2. `GET /api/history/{submission_id}` returns the stored metrics and a `metrics_status`.
+3. When a record is restored, the workbench shows its stored metrics only if `metrics_status` is `AVAILABLE`. A response without `metrics_status` comes from an older backend and is restored as before.
+4. Otherwise the metric panels say that the metrics are unavailable:
+   - `MetricsOverview`: *"Project-level metrics are unavailable for this analysis run."*
+   - `ProjectCorrelationSection`: *"Correlation metrics are not available for this historical analysis record."*
 5. No synthetic zero or default data is fabricated for historical records.
 
 ---

@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from app.analyzers.complexity_classes import ComplexityClass
 from app.analyzers.loop_analyzer import LoopInfo
+from app.analyzers.operand_costs import OPERAND_SIZED_OPERATIONS
 from app.analyzers.operation_analyzer import OperationReport
 from app.schemas.analysis import CostEvidence
 
@@ -107,7 +108,7 @@ def _loop_index(cost: "FunctionCost") -> Dict[str, LoopInfo]:
 
 
 def _loop_bound_class(loop: LoopInfo) -> Optional[ComplexityClass]:
-    if loop.loop_type == "async_for" or loop.bound_symbol == "unknown":
+    if loop.bound_symbol == "unknown":
         return None
     notation = loop.complexity_class or "Unknown"
     symbol = (loop.bound_symbol or "").strip()
@@ -253,7 +254,7 @@ def _call_composition(
             f"Unresolved operation excluded from proven bounds; known contribution remains "
             f"{known} and the analysis is PARTIAL."
         )
-    if site.is_in_async_loop:
+    if site.is_in_async_loop and loop_multiplier_class is None:
         return (
             f"Inside async/dynamic iteration at depth {max(1, loop_depth)}; iteration "
             "cardinality is unresolved, so this contribution is not bounded."
@@ -295,10 +296,13 @@ def _call_evidence(
 ) -> CostEvidence:
     call_cost, complete, description = composer._resolve_call_site_cost(site)
     depth = max(1, site.loop_depth) if site.is_in_loop else 0
-    loop_multiplier_class = _call_loop_context(cost, site)
+    loop_multiplier_class = (
+        composer.async_loop_multiplier(site, cost.loops)
+        if site.is_in_async_loop else _call_loop_context(cost, site)
+    )
     bound = (
         "Unknown"
-        if not complete or site.is_in_async_loop
+        if not complete or (site.is_in_async_loop and loop_multiplier_class is None)
         else call_cost.big_o
     )
     arguments = _clip_list(site.arg_descriptions)
@@ -330,6 +334,10 @@ def _call_evidence(
         receiver_evidence = _clip_list([description])
         if site.delegation.kind == "linear":
             assumptions = ["The range bound is a valid integer input size; delegated iteration is measured up to exhaustion."]
+    elif getattr(site, "property_lambda", None) is not None and complete:
+        source_kind = "resolved_user_function"
+        target = site.property_lambda.getter.func_id
+        receiver_evidence = _clip_list([description])
     elif site.is_builtin:
         source_kind, target, receiver_evidence, assumptions = _builtin_call_classification(
             composer, site, description
@@ -352,7 +360,7 @@ def _call_evidence(
 
     if source_kind == "unresolved":
         confidence = "LOW"
-    elif site.is_in_async_loop:
+    elif site.is_in_async_loop and loop_multiplier_class is None:
         confidence = "LOW"
         limitations = _clip_list(
             limitations + ["Asynchronous iteration cardinality is unknown at this call site."]
@@ -408,7 +416,7 @@ def _loop_evidence(cost: "FunctionCost", loop: LoopInfo) -> CostEvidence:
     loop_index = _loop_index(cost)
     own_bound = _loop_bound_class(loop)
     bound = own_bound.big_o if own_bound is not None else (loop.complexity_class or "Unknown")
-    unknown_bound = own_bound is None or loop.loop_type == "async_for"
+    unknown_bound = own_bound is None
     multiplier = _class_to_multiplier(
         _cumulative_loop_class(loop, loop_index)
     )
@@ -417,6 +425,10 @@ def _loop_evidence(cost: "FunctionCost", loop: LoopInfo) -> CostEvidence:
             f"iterable: {loop.iterable_str}" if loop.iterable_str else None,
             f"bound symbol: {loop.bound_symbol}" if loop.bound_symbol else None,
             loop.reasoning or None,
+        ]
+        + [
+            f"helper update: {u.helper}() on line {u.helper_line} applies '{u.text}' on line {u.line}"
+            for u in loop.helper_updates if u.helper
         ]
     )
     limitations = _clip_list([loop.reasoning] if unknown_bound else [])
@@ -427,7 +439,11 @@ def _loop_evidence(cost: "FunctionCost", loop: LoopInfo) -> CostEvidence:
                 "Enclosing loop bound is unresolved; no proven loop multiplier is reported."
             ]
         )
-    if loop.loop_type == "async_for":
+    if loop.async_bound:
+        limitations.extend(loop.async_bound.limitations)
+    if loop.iterator_bound:
+        limitations.extend(loop.iterator_bound.limitations)
+    if loop.loop_type == "async_for" and unknown_bound:
         limitations = _clip_list(
             limitations
             + ["Asynchronous iteration cardinality cannot be bounded statically."]
@@ -468,7 +484,13 @@ def _operation_evidence(
     is_membership = name == "membership"
     basis = op.get("basis") or "Detected by the operation scan."
     assumptions = []
-    if not is_membership:
+    is_operand_sized = name in OPERAND_SIZED_OPERATIONS
+    if is_operand_sized:
+        assumptions.append(
+            "Operand types come from literals, constructors, assignments and annotations; "
+            "element hashing and comparison are unit cost."
+        )
+    elif not is_membership:
         assumptions.append(
             "Operation scan models standard built-in sequence behavior; receiver dispatch "
             "is not proven."
@@ -500,7 +522,11 @@ def _operation_evidence(
         source_kind="inferred",
         line=op.get("line"),
         column=op.get("column"),
-        target="container.membership" if is_membership else "sequence.slice",
+        target=(
+            "container.membership" if is_membership
+            else f"container.{name}" if is_operand_sized
+            else "sequence.slice"
+        ),
         receiver_evidence=_clip_list([basis]),
         arguments=[],
         operation_bound=bound,
@@ -771,7 +797,7 @@ def _scope_evidence(
     for op in op_report.operations:
         if op.get("name") in _CALL_LIKE_OPERATION_NAMES:
             continue
-        if op.get("name") not in ("slice", "membership"):
+        if op.get("name") not in ("slice", "membership") and op.get("name") not in OPERAND_SIZED_OPERATIONS:
             continue
         add(_operation_evidence(cost, op))
 

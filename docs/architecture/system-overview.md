@@ -128,7 +128,7 @@ For successfully parsed submissions, the `AnalyzeResponse` returned by `/api/ana
 - `scope_metrics`: Unified records binding cyclomatic, structural, and Halstead complexity per canonical scope in lexical preorder.
 - `project_metrics`: Project-wide summary aggregating procedural averages, diagnostic populations, and Pearson/Spearman correlations across the 5 approved dimensions.
 
-These dynamically calculated metrics are returned in HTTP responses but are not persisted to `AnalysisResult` in the relational database.
+These metrics are returned in HTTP responses and saved with the analysis result.
 
 For full metric specifications and mathematical formulas, see [Phase 1B Metrics: Contracts and Integration Status](phase-1b-metrics.md).
 
@@ -138,7 +138,7 @@ For full metric specifications and mathematical formulas, see [Phase 1B Metrics:
 
 `AnalysisService` persists legacy fields represented in `AnalysisResult`: core time/space complexity, confidence, reasoning, and JSON-serialized legacy statistics, structure, graph, detected patterns, and optimization suggestions.
 
-**The Phase 1B.2 metric contracts (`scope_metrics` and `project_metrics`) are computed dynamically on each request and are not stored in the database.** Historical analysis responses retrieved via `GET /api/history/{submission_id}` therefore omit these fields.
+The Phase 1B.2 metric contracts (`scope_metrics` and `project_metrics`) are saved in the same commit, inside `comparison_snapshot` and `analysis_snapshot`. `GET /api/history/{submission_id}` returns the stored values and reports in `metrics_status` whether they can be trusted. See [Phase 1B Metrics, section 9](phase-1b-metrics.md#9-persistence-and-frontend-boundaries).
 
 Persistence status is explicitly communicated via:
 - `persistence_status`: `"saved" | "failed" | "skipped" | null`

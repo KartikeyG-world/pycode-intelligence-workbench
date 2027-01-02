@@ -5,6 +5,7 @@ import re
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.core.python_version import format_target_python_version, validate_target_python_version
 from app.schemas.analysis import AnalyzeResponse, SyntaxErrorInfo
 from app.schemas.provenance import AnalysisProvenance
 
@@ -94,6 +95,21 @@ class ProjectAnalyzeRequest(BaseModel):
         max_length=255,
         description="Optional relative path of the primary module entrypoint.",
     )
+    target_python_version: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional target Python syntax version in 'major.minor' format "
+            "(for example, '3.10', '3.11', '3.13'). Defaults to the active backend interpreter version."
+        ),
+    )
+
+    @field_validator("target_python_version")
+    @classmethod
+    def _validate_target_python_version(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        parsed = validate_target_python_version(value)
+        return format_target_python_version(parsed) if parsed is not None else None
 
     @field_validator("schema_version")
     @classmethod

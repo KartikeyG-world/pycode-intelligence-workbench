@@ -181,27 +181,49 @@ If a local variable shares its name with an indexed function, the name is record
    - **External Function**: If unindexed and non-builtin, returns `unresolved_reason = "unresolved_external:{name}"`.
 2. **Method Calls (`ast.Attribute`)**:
    - **`self.method(...)` or `cls.method(...)`**: If caller is within a class scope (`parent_scope_id` starts with `"class:"`), resolves to matching method in the same class. If not found in the immediate class scope, returns `unresolved_reason = "unresolved_method:{attr_name}"`.
-   - **Canonical `super().method(...)`**: Resolved statically only for zero-argument `super().method(...)` inside non-static class methods when `super` is not shadowed or rebound and the single-inheritance ancestor chain to the defining method is statically established from the submitted AST (single-level or multi-level inheritance, without executing class bodies or importing modules). Calls remain explicitly unresolved (`unresolved_reason = "dynamic_dispatch:{attr_name}"`, and are not coerced into built-in container method models) when:
+   - **Canonical `super().method(...)`**: Resolved statically only for zero-argument `super().method(...)`, and the equivalent `super(CurrentClass, receiver).method(...)`, inside non-static class methods. In the explicit form, `CurrentClass` must denote the lexically enclosing class and `receiver` must be the method's first parameter, never rebound. Resolution applies when `super` is not shadowed or rebound and the single-inheritance ancestor chain to the defining method is statically established from the submitted AST (single-level or multi-level inheritance, without executing class bodies or importing modules). Calls remain explicitly unresolved (`unresolved_reason = "dynamic_dispatch:{attr_name}"`, and are not coerced into built-in container method models) when:
      - multiple inheritance is present anywhere in the class hierarchy (or on a subclass that can redirect cooperative `super()` dispatch);
      - any base in the chain is external/built-in/imported, dynamic, conditional, forward-referenced at the same lexical scope, or rebound/deleted (including tuple/list unpacking);
      - any class or resolved ancestor declares an unknown/custom metaclass (other than `type` / `abc.ABCMeta`) or `**kwargs` class keywords;
      - the target method is missing, defined conditionally, rebound in the class body, or is a `@property`;
      - `super` is shadowed or a non-canonical form (e.g. `super(Cls, self).method(...)`) is used.
      - *Limitation*: Post-definition attribute monkey-patching on user classes outside the class body (e.g. `Base.work = replacement`) is not tracked by lexical class indexing.
-   - **Arbitrary Object Method (`obj.method(...)`)**: Marked as dynamic dispatch, returning `unresolved_reason = "dynamic_dispatch:{attr_name}"`.
+   - **Arbitrary Object Method (`obj.method(...)`)**: Marked as dynamic dispatch, returning `unresolved_reason = "dynamic_dispatch:{attr_name}"`. A literal `getattr` form can resolve (§4.1.2).
 3. **Complex Call Expressions**:
    - Calls on expressions (e.g. `(get_func())(arg)`) return `unresolved_reason = "dynamic_call_expression"`.
 
-### 4.1.1 Property Getter Reads (receiver-aware)
+### 4.1.1 Property Accessors (receiver-aware)
 
-A non-call attribute read (`obj.value`) runs a getter only when `obj` is an instance of a class whose lookup order reaches a built-in `@property` of that name. `PropertyResolver` (`backend/app/analyzers/property_resolution.py`) resolves the receiver first and then looks the member up through that receiver's class hierarchy; the attribute name alone never selects a getter, and nothing is executed or imported.
+A non-call attribute access runs a property accessor only when `obj` is an instance of a class whose lookup order reaches a built-in `@property` of that name: `obj.value` runs the getter, `obj.value = x` the setter and `del obj.value` the deleter. `PropertyResolver` (`backend/app/analyzers/property_resolution.py`) resolves the receiver first and then looks the member up through that receiver's class hierarchy; the attribute name alone never selects an accessor, and nothing is executed or imported. A resolved accessor is composed like any other call, so its cost is multiplied by the enclosing loops, and the cost evidence says when a setter or deleter was resolved.
 
 - **Receiver evidence** (flow-insensitive per scope: *every* binding of the name must agree on one class): the first parameter of an instance method (`self`), a parameter or local annotated with a class name (plain or quoted), a constructor call `Cls(...)` of a class with no `__new__`, metaclass or unknown class decorator, and aliases of those. Any other binding of the name (destructuring, `for`/`with`/`except` targets, imports, augmented assignment, walrus, `del`, `match` captures, nested `def`/`class`, differing classes) removes the evidence. Names bound by an enclosing comprehension, immediately invoked lambda or class body, free variables of nested functions, and module names redeclared `global` elsewhere carry no evidence.
-- **Hierarchy**: the member is found along the receiver class's C3 order when every base is a unique, unconditional source class (or `object`). A base that is imported, computed, shadowed or redefined makes the hierarchy incomplete: a member found on a class *before* the unknown part still resolves, otherwise the read is unresolved. A subclass binding of the member makes a *declared* receiver (annotation or `self`) ambiguous, including through a sibling base listed ahead in multiple inheritance; constructor receivers are exact and ignore subclasses. `typing.Protocol` annotations never prove a getter.
-- **Member**: a getter resolves only when the class body binds the name with exactly one built-in `@property` (proven with `resolve_origin`, so a user-defined or aliased `property` does not count), optionally followed by `@name.setter`/`@name.deleter`, which are not getters. Plain methods and literal class attributes mean no getter runs. `@name.getter`, repeated or conditional definitions, other decorators, non-literal assignments in the body, and an overridden `__getattribute__` leave the read unresolved.
-- **Access kinds**: only reads run a getter. Writes, `del`, and the write half of `obj.value += 1` do not (the read half does). `Class.value`, `cls.value` in a `classmethod`, and `super().value` inside one return the property object and run nothing. Zero-argument `super().value` resolves to the next class in a single-inheritance chain.
-- **Unresolved reads**: if the source defines a property with that name but the receiver or member cannot be established, one unresolved site is recorded (`unresolved_reason = "unresolved_property:{name}:{code}"`, codes such as `unproven_receiver`, `ambiguous_receiver`, `possible_override`, `incomplete_hierarchy`, `custom_descriptor`, `class_patched`). It is an unresolved cost: the scope becomes `PARTIAL` with `LOW` confidence and keeps its known partial work; it is never expanded into one edge per same-named getter. A class member replaced after definition (`Cls.value = ...`, `setattr`/`delattr`/`del` on a class) unresolves every read of that name.
-- **Limitations**: custom descriptors without a same-named built-in property elsewhere, `__getattr__` fallbacks, `getattr(obj, "name")`, `type(obj).value`, a class patched through an untracked alias, an inherited `__getattribute__` from an unknown base, setter/deleter cost, and `obj.prop(...)` where the property returns a callable (still analysed as a call) are not modelled.
+- **Hierarchy**: the member is found along the receiver class's C3 order when every base is a unique, unconditional source class (or `object`). A base that is imported, computed, shadowed or redefined makes the hierarchy incomplete: a member found on a class *before* the unknown part still resolves, otherwise the access is unresolved. A subclass binding of the member makes a *declared* receiver (annotation or `self`) ambiguous, including through a sibling base listed ahead in multiple inheritance; constructor receivers are exact and ignore subclasses. `typing.Protocol` annotations never prove an accessor.
+- **Member**: an accessor resolves only when the class body binds the name with exactly one built-in `@property` getter (proven with `resolve_origin`, so a user-defined or aliased `property` does not count) and, for writes and deletions, at most one `@name.setter`/`@name.deleter` of that kind. Plain methods, literal class attributes and a property without that accessor run nothing. `@name.getter`, repeated or conditional definitions, other decorators and non-literal assignments in the body leave the access unresolved. So does an override of the method that intercepts it: `__getattribute__` for reads, `__setattr__` (or a `frozen` dataclass) for writes, `__delattr__` (or a `frozen` dataclass) for deletions.
+- **Access kinds**: assignment targets include annotated assignments with a value, unpacking, `for` and comprehension targets and `with ... as` targets. A bare annotation (`obj.value: int`) assigns nothing. `obj.value += x` runs the getter, then `x`, then the setter. `Class.value` and `cls.value` in a `classmethod` act on the property object and run nothing. Zero-argument `super().value` resolves a read to the next class in a single-inheritance chain; assigning or deleting through `super()` raises, so it runs nothing.
+- **Unresolved accesses**: if the source defines an accessor of the needed kind with that name but the receiver or member cannot be established, one unresolved site is recorded (`unresolved_reason = "unresolved_property:{name}:{code}"`, codes such as `unproven_receiver`, `ambiguous_receiver`, `possible_override`, `incomplete_hierarchy`, `custom_descriptor`, `custom_setattr`, `class_patched`). It is an unresolved cost: the scope becomes `PARTIAL` with `LOW` confidence and keeps its known partial work; it is never expanded into one edge per same-named accessor. A class member replaced after definition (`Cls.value = ...`, `setattr`/`delattr`/`del` on a class) unresolves every access to that name. Recursion that passes through an accessor is also unresolved, because no call expression carries arguments for a recurrence.
+- **Limitations**: `setattr`/`delattr` calls on instances, `type(obj).value`, a class patched through an untracked alias, an inherited `__getattribute__`, `__setattr__` or `__delattr__` from an unknown base, and a setter or deleter defined under a different name than its property are not modelled. Calls through a property value (`obj.prop(...)`) are modelled only for the narrow statically proven forms in §4.1.3.
+
+### 4.1.3 Callable Property Values (`obj.prop(...)`)
+
+`PropertyResolver.resolve_callable_return()` (`backend/app/analyzers/property_resolution.py`), `CallGraph` (`backend/app/analyzers/call_graph.py`) and `CostComposer` (`backend/app/analyzers/cost_composer.py`) perform a narrow two-stage resolution for `obj.prop(...)` without executing or mutating the AST:
+
+- **Stage 1 (Getter)**: `obj.prop` must resolve to an unambiguous, synchronous, non-generator built-in `@property` getter under the receiver and hierarchy rules of §4.1.1.
+- **Stage 2 (Returned callable)**: Every execution path in the getter's own body must terminate (`return` or `raise`), every `return` must supply a value, and all `return`s must resolve to the same unambiguous target among:
+  1. **Proven function reference**: a uniquely defined, unconditional, undecorated source function (module-level, enclosing function, or nested `def` inside the getter whose free-variable captures are proven), or a single unconditional local alias of one.
+  2. **Proven bound method**: `self.method`, `Helper().method`, `Helper.static_or_cls_method`, or canonical `super().method` when the receiver class is established, no subclass override can intercept the method (for non-exact receivers), no `__getattribute__` or class patching applies, and no instance attribute write (`_stored_names` / `_dynamic_state`) can shadow it.
+  3. **Supported lambda**: a single returned `lambda` without `yield` whose free-variable captures are all statically proven (unmodified `self` from the getter, proven source functions or classes, unshadowed built-ins, or single-bound literal constants).
+- **Cost & Evaluation Order**: Both the getter edge and the returned callable (or lambda evaluation) are recorded once in evaluation order (receiver, getter, call arguments, callable) and composed into the caller, including enclosing loop multipliers.
+- **Stays Unresolved**: Unproven or ambiguous receivers, subclass overrides, class/instance/global/nonlocal mutations, path-dependent or multi-target returns, dynamic factories, runtime callable objects, unprovable closure captures, and direct or mutual recursion cycles passing through callable properties remain unresolved (`PARTIAL` / `UNSUPPORTED`) rather than guessing or inferring an unsupported recurrence.
+
+### 4.1.2 Dynamic Attribute Lookups (`__getattr__`, descriptors, literal `getattr`)
+
+The same `PropertyResolver` uses the receiver and hierarchy evidence of §4.1.1. Source paths: `backend/app/analyzers/property_resolution.py` and `call_graph.py`; tests: `backend/tests/test_dynamic_attribute_resolution.py`. Verified against `main` commit `9924215` plus the change for issue #288.
+
+- **`__getattr__`**: a read, or the lookup in `obj.name(...)`, adds an edge to `__getattr__` when no class in the complete hierarchy binds the name, `__init__` does not assign it, and no write could create it as an instance attribute. The call of the returned value stays unresolved. Receivers that cannot reach a `__getattr__` record nothing.
+- **Custom descriptors**: a class-body assignment `name = SourceClass(...)`, `name = Alias(...)`, or `name = shared` (following a unique, unconditional, single-target local alias chain to a statically constructed `SourceClass` with no `__new__`, custom metaclass, or unknown class decorator), where `SourceClass` has `__get__`, runs that `__get__` on instance and class reads. A non-data descriptor stays unresolved (`instance_attribute`) if an instance attribute could shadow it. A data descriptor (`__set__` or `__delete__`) stays unresolved (`class_patched`) if something other than `self` writes the name.
+- **`getattr(obj, "literal")`**: when the lookup is proven, `getattr` costs O(1) and adds an edge to the getter, `__get__` or `__getattr__` it runs. `getattr(obj, "name")(...)` resolves to the method only when the name is one direct definition and is never written as an attribute.
+- **Stays unresolved**: non-literal names, a shadowed `getattr`, unproven or ambiguous receivers, a subclass override, decorated hooks, `__getattribute__`, and patched classes. Writing through `__dict__`, `__setattr__`, `vars(obj)` or `setattr` with a computed name anywhere in the module blocks the cases that instance attributes could shadow.
+- **Limitations**: decorator-style descriptors (`@MyDescriptor def name`), rebound/conditional/reflected/imported descriptor aliases, `__set__`/`__delete__` cost, and attributes written by code outside the submitted source are not modelled.
 
 ### 4.2 Built-in and Container Operation Sets
 
@@ -220,7 +242,7 @@ Tarjan's algorithm produces SCCs in reverse topological order (callees before ca
 
 ## 5. Loop Complexity Analysis
 
-`LoopAnalyzer` in `backend/app/analyzers/loop_analyzer.py` classifies individual `for` and `while` loop structures into asymptotic complexity classes.
+`LoopAnalyzer` in `backend/app/analyzers/loop_analyzer.py` classifies individual `for`, `async for` and `while` loop structures into asymptotic complexity classes.
 
 ```
 Loop Structure
@@ -235,6 +257,7 @@ Loop Structure
         ├── Halving: n //= 2, n >>= 1     --> O(log n) [Logarithmic]
         ├── Doubling: n *= 2, n <<= 1     --> O(log n) [Logarithmic]
         ├── Binary Search (mid + bounds) --> O(log n) [Logarithmic]
+        ├── Proven local helper update   --> O(log n) or O(n); Unknown when not proven
         └── Default linear condition      --> O(n) [Linear]
 ```
 
@@ -252,16 +275,85 @@ Loop Structure
 | Doubling `while` | `while i < n: i *= 2` (or `<<=`) | $O(\log n)$ | `test_recurrence_regression.py::test_doubling_while_loop_logarithmic` |
 | Binary Search | `while low <= high: mid = (low+high)//2; low = mid + 1` | $O(\log n)$ | `test_complexity_analyzer.py::test_binary_search` |
 | Update only in a nested scope | `while n > 1: def later(): nonlocal n; n //= 2` (or a class body) | $O(n)$ fallback; a halving/doubling bound needs an update in the loop's own scope | `test_while_bound_deferred_scopes.py` |
+| Update in a called local helper | `while n > 1: shrink()` where `shrink` runs `nonlocal n; n //= 2` | $O(\log n)$ or $O(n)$ when proven, otherwise `Unknown` (§5.1.1) | `test_loop_helper_progress.py` |
 
 Halving, doubling and binary-search detection only count updates that run in the loop's own scope. The scan uses `iter_scope_nodes()`, which skips the bodies of nested functions, lambdas and classes:
 - **Nested function bodies** are deferred until called.
 - **Class-body assignments** bind class attributes, not the loop variable.
 
-If the loop calls a nested helper that rebinds a condition variable through `nonlocal`/`global`, the loop keeps the conservative $O(n)$ fallback. Its reasoning then names the helper and says that interprocedural loop-bound effects are not modelled.
+#### 5.1.1 Progress through local helper calls
+
+When a loop calls a local helper that changes a condition variable through `nonlocal`/`global`, `HelperProgressResolver` in `backend/app/analyzers/helper_progress.py` tries to prove the bound. All of these must hold:
+
+- **Condition**: a comparison (`<`, `<=`, `>`, `>=`) between a plain variable and a number or an unchanged variable. It may be one part of an `and`.
+- **Same binding**: the helper's name reaches exactly one plain, undecorated `def`, and the variable it writes is the one the loop reads.
+- **Simple helper**: straight-line statements only, with no calls and no branches. Supported updates are `-=`, `+=`, `//=`, `/=`, `>>=`, `*=`, `<<=` with an integer literal, and the matching `n = n - 1` forms.
+- **Right direction**: every update that can run during the loop moves the variable towards the limit, and at least one runs on every iteration.
+- **Right side of zero**: division must end the loop at 0 (`n > 1`, not `n >= 0`), and multiplication needs a positive literal start.
+- **No hidden writers**: other calls in the loop are accepted only when the variable belongs to the function that runs the loop and every function that can write it passes the same checks. For a `global` variable the loop may call only such helpers.
+
+A division or multiplication on every iteration gives $O(\log n)$, otherwise a fixed step gives $O(n)$. The loop entry then has a `helper_updates` list (`helper`, `helper_line`, `update`, `update_line`, `every_iteration`), and the cost evidence names the helper and its update.
+
+If the proof fails, the loop's bound is `Unknown`, the scope is `PARTIAL`, and the reasoning gives the first condition that failed. The same applies when the loop never writes its counter itself and only calls helpers that update some other `nonlocal`/`global` name. Values returned by a helper (`n = half(n)`), helpers that call other helpers, and attribute counters (`self.n`) are not modelled. The proof assumes that the counter behaves like an ordinary number and that no other thread writes to it.
 
 ### 5.2 Break Statement Handling
 
 `LoopAnalyzer` inspects loop bodies for `ast.Break` statements and sets `has_break = True`. A `break` inside a nested function, lambda or class body belongs to that scope and is ignored. However, because static analysis evaluates worst-case asymptotic bounds, the presence of a `break` does not alter the worst-case asymptotic classification.
+
+### 5.3 Finite async iteration
+
+For a direct call to a unique, visible, undecorated local async generator, the analyzer checks the entire body. It accepts a sequence of unconditional literal or bare yields, one simple loop with one yield per item, or a straight-line sequence of such segments (literal yields and simple synchronous loops in any order), whose counts are summed. A filtered segment makes the total an upper bound, and any other statement in the sequence (branches, assignments, `while`, `return`, `async for`, awaited yields) leaves the source unresolved. The loop can iterate over a list or tuple of scalar literals or an unshadowed built-in `range` with fixed integer arguments and a nonzero step. A single positional literal argument can supply the sequence or the stop in `range(stop)`. One additional local generator may forward a proven source using `async for` and literal arguments.
+
+```python
+async def source(stop):
+    for x in range(stop):
+        yield x
+
+async def consume():
+    async for item in source(3):
+        pass
+```
+
+Here the consumer has a fixed count of three. In `POST /api/analyze`, each `async_for` entry in `loops` or its nested `children` includes `bound_provenance` and `bound_limitations` alongside the following fields.
+
+| `bound_status` | `iteration_bound` | Interpretation |
+|---|---|---|
+| `exact` | Integer, including zero | Items available on normal exhaustion of a fresh source. |
+| `bounded` | Integer upper bound | An item truth filter (`if x: yield x`) or a possible consumer exit (`break`, `return`, `raise`) can reduce the count. |
+| `unresolved` | `null` | No finite proof. The iteration cost stays `Unknown` and the consumer stays `PARTIAL`. |
+
+Counts apply per entry into a loop, assuming normal execution and stable bindings. They do not predict latency, cancellation, exceptions or external monkey-patching. Fixed counts contribute an $O(1)$ multiplier. An unresolved nested stream or an unknown body operation can still make total time unknown. A dynamic argument to `range`, an arbitrary async iterable, a queue, a network stream or a custom iterator supplies no proof. Single-clause eager async list, set and dict comprehensions use the same source checks for cost composition. Their output size can be smaller than the iteration count.
+
+Source and verification for #201 are in `backend/app/analyzers/{generator_delegation,call_graph,loop_analyzer,cost_composer,cost_evidence,operation_analyzer,complexity_analyzer}.py` and `backend/tests/test_async_iteration_bounds.py`, developed against base `12a67818b8365374747d08b651140c66c6e22954`.
+
+### 5.4 Local iterator state machines
+
+A synchronous `for` statement that directly constructs a local iterator class can receive a fixed bound. No instance is constructed or advanced.
+
+Class: defined once at module level, with no decorators, keywords or bases other than `object`. It contains exactly `__init__`, `__iter__` and `__next__` (plus a docstring or `pass`). The class name is used only for construction.
+
+```text
+__init__ : (self.field = INT | LITERAL_SEQUENCE | parameter)*
+__iter__ : return self
+__next__ : if self.i OP LIMIT: raise StopIteration
+           [value = self.i | self.items[self.i]]
+           self.i (+= | -=) INT
+           return value | self.i | SCALAR_LITERAL
+```
+
+Constructor arguments and defaults must be integer literals or list/tuple literals of scalars.
+
+| Form | `LIMIT` | Allowed `OP` |
+|---|---|---|
+| Counter, positive step | `INT` or `self.field` | `>=`, `>`, `==` |
+| Counter, negative step | `INT` or `self.field` | `<=`, `<`, `==` |
+| Sequence, positive step, start >= 0 | `len(self.items)` | `>=`, `==` |
+
+`==` is accepted only when the steps land exactly on the limit. The sequence form requires the `value = self.items[self.i]` statement.
+
+The loop entry carries `bound_status` (`exact`, `bounded` when the consumer may `break`, `return` or `raise`, or `unresolved`), `iteration_bound`, `bound_provenance` and `bound_limitations`. A fixed bound is an $O(1)$ multiplier. A local class with `__iter__`, `__next__` or a base class that fails these rules is `Unknown`, as is a stored instance (`it = Counter()`).
+
+Not covered: comprehensions and built-in consumers such as `list(it)`, imported classes, parameters that receive an iterator, nested classes and separate iterable/iterator class pairs. Source: `backend/app/analyzers/iterator_state.py`. Tests: `backend/tests/test_iterator_state_bounds.py`.
 
 ---
 
@@ -447,6 +539,8 @@ would be confused with a string size, the total stays partial.
 See [CPython's Unicode implementation](https://github.com/python/cpython/blob/3.13/Objects/unicodeobject.c)
 for width conversions and allocation details.
 
+**Membership outside loops (issue #345).** A single `x in seq` or `x not in seq` at function scope costs $O(n)$ time when `seq` is proven to be a built-in `list` or `tuple` (literal, constructor, agreeing assignment or annotation). Sets and dicts stay $O(1)$. A literal of constants such as `x in (1, 2, 3)` stays $O(1)$. Inside a loop the existing linear-search-in-loop rule still applies, and membership inside a lambda or comprehension is left to the rules that already handle those.
+
 Literals and agreeing local bindings supply receiver evidence. An unshadowed
 built-in annotation is a conditional contract, not a runtime guarantee; a
 source class with an unproven or non-`object` base prevents using such an
@@ -495,6 +589,30 @@ list index-based pop shifts differ from dictionary and set removal (average
 constant time under the usual hashing assumptions). The analyzer does not
 execute user code or constructors to establish a receiver.
 
+### 7.5 Operand-sized operations without a call
+
+Some syntax walks or copies its operands without calling anything. `OperationAnalyzer` records it with a symbolic operand size (`backend/app/analyzers/operand_costs.py`), and `CostComposer` turns the size into a bound:
+
+| Operation | Time | New space |
+|---|---|---|
+| `[*a, *b]`, `(*a, *b)`, `{*a, *b}` | O(n + m) | O(n + m) |
+| `s \| u`, `s ^ u` | O(n + m) | O(n + m) |
+| `s & u`, `s &= u` | O(min(n, m)) | O(min(n, m)) |
+| `s - u` | O(n) | O(n) |
+| `s \|= u`, `s ^= u` | O(m) | O(m) |
+| `s -= u` | O(m) | O(1) |
+| `a == b`, `a != b` on lists | O(min(n, m)) | O(1) |
+
+- **Evidence:** set operators and list equality are priced only when both operands are established as built-in sets or lists. Unpacking always iterates its operand, so it needs no type evidence. Hashing and comparing one element are unit cost.
+- **Sizes:** the same input always has the same size, so `[*a, *a]` is O(n). A fixed-size operand adds nothing. A local bound once is followed to the input it was built from.
+- **Symbols:** an input gets its own symbol where two inputs meet in one operation or where a loop repeats the operation. Otherwise the bound uses `n`, as sequential calls do. The evidence record names the input behind each symbol.
+- **Loops:** the cost is multiplied by every loop and comprehension clause that repeats the operation. In `res = [*res, x]` the copied list grows on each pass, so the loop is O(n²).
+- **Not priced:** dictionary unpacking and `dict | dict`, `frozenset` operands, comparisons other than list `==` and `!=`, starred assignment targets (`first, *rest = a`), and set operators or equality with an operand of unproven type.
+
+Regression tests: `test_operand_sized_operations.py`.
+
+---
+
 ## 8. Interprocedural Cost Composition
 
 `CostComposer` in `backend/app/analyzers/cost_composer.py` traverses the call graph in reverse topological order (callees before callers), composing function costs into caller frames:
@@ -504,6 +622,7 @@ execute user code or constructors to establish a receiver.
 2. **Helper Invocations in Loops**: When a helper with complexity $O(k)$ is invoked inside a loop running $n$ times:
    $$\text{Cost} = n \times O(k)$$
    *(e.g. an $O(n)$ helper called inside an $O(n)$ loop results in $O(n^2)$).*
+   **Comprehensions in Loops**: A list, set or dict comprehension inside an explicit loop is charged what the equivalent nested `for` loops would be: the product of its own clauses and of every loop or enclosing comprehension clause that repeats it. An $O(n)$ comprehension in an $O(n)$ loop costs $O(n^2)$ time. Peak space is not multiplied, because rebuilding a temporary collection does not keep earlier ones alive. A clause of unproven size keeps the $O(n)$ model. Direct accumulation (`rows.append([... for ...])`) is not yet reflected in peak space. Regression tests: `test_comprehension_loop_cost.py`.
 3. **Unresolved External Calls**: When a function invokes an unresolvable external function or unknown dynamic method without a cost model, the cost composer records an `UnresolvedCostItem` and downgrades completeness.
 4. **Deferred Callee Bodies**: Calling a generator, coroutine or async-generator function does not run its body. `CostComposer._resolve_call_site_cost()` charges only the eagerly evaluated call arguments until the body is driven:
 
@@ -513,7 +632,7 @@ execute user code or constructors to establish a receiver.
    | `"async_function"` | directly awaited (`await f(...)`) | $O(1)$ coroutine creation plus argument cost |
    | `"async_generator"` | advanced: the iterable of `async for`, an eager async list/set/dict comprehension, or the argument of `anext` | $O(1)$ object creation plus argument cost |
 
-   A generator expression (sync or async) is lazy and does not consume its iterable. When an async generator is consumed through `async for` or an async comprehension, the stream cardinality cannot be proven statically, so the consumer keeps the `Unknown` bound and `PARTIAL` status described in §9. A single `next()`/`anext()` advancement is charged with the full body cost as a conservative upper bound. Regression tests: `test_async_generator_deferred_execution.py`.
+   A generator expression (sync or async) is lazy and does not consume its iterable. Full async consumption uses the finite-source rules in §5.3. Lazy async generator expressions retain the existing unresolved cardinality diagnostic without charging the source generator body at creation. A single `next()`/`anext()` advancement is charged with the full body cost as a conservative upper bound. Regression tests: `test_async_generator_deferred_execution.py`.
 
 
 5. **Generator delegation (`yield from`)**: Direct, unambiguous local generator calls compose the delegate's full iteration cost, not merely the cost of creating its iterator. Nested delegation composes transitively; callers that only create a generator still pay eager argument evaluation and object creation. Fixed built-in iterable literals and empty built-in constructors have constant advancement cost; a proven built-in `range` with one unchanged integer-size parameter and fixed endpoints/stride has a linear upper bound under that integer-input assumption. Operand evaluation is counted separately. Dynamic iterators, generator factories, shadowed or rebound targets, recursive delegation without an exhaustion bound, and unsupported argument forms remain unresolved; full consumers inherit unresolved delegation costs.
@@ -560,6 +679,60 @@ The analyzer distinguishes between **Confidence in the derived bound** and **Com
    - `class_body`: Class body definitions. The public scope type is canonically `class_body` (matching `PublicScopeType` in `backend/app/schemas/metrics.py` and `backend/app/analyzers/scope_discovery.py`), distinguishing class definition suites from functions, methods, and modules.
 2. **Deterministic Preorder Invariant**: Scopes are indexed strictly by their occurrence in the AST:
    - Downstream metrics engines (CFG, Halstead, Structural) preserve this exact canonical sequence.
+
+### Statement-Level Implicit Exception Sources (table v1.4)
+
+Implementation sources: `backend/app/analyzers/implicit_exceptions.py` and
+`backend/app/analyzers/cfg_builder.py`.
+
+For statements evaluated inside an enclosing `try`, `finally` or `with`, the CFG builder records conservative exceptional edges that start at the basic block evaluating the statement (issue #199). The versioned table in `backend/app/analyzers/implicit_exceptions.py` defines the modeled operations. Built-in exception classes from the table are assigned only when the receiver, operands, and index/slice bounds are proven to use built-in semantics (literal values, displays, or unshadowed built-in constructors). Otherwise the source stays an unknown candidate so custom properties, descriptors, and dunder overrides can still raise types outside the table:
+
+| Operation | Conservative exception classes when built-in semantics are proven |
+|---|---|
+| Subscription `a[i]` (load/store/delete) | `IndexError`, `KeyError`, `TypeError` |
+| Slicing `a[i:j]` | `TypeError` (slice store/delete: candidate) |
+| Attribute access `a.b` (load/store/delete) | `AttributeError` |
+| Arithmetic, unary and ordering comparisons | `TypeError`, `ZeroDivisionError`, `OverflowError`, `ValueError` (shifts: `TypeError`, `ValueError`) |
+| Membership tests `in` / `not in` | candidate (unknown) |
+| Calls (dynamic calls and unproven built-in calls) | candidate (unknown) |
+| `for` iteration and comprehension/generator-expression iterables | `TypeError` |
+| Async iterator acquisition (`__aiter__`) | candidate (unknown) |
+| Async iterator advancement (`async for`, asynchronously consumed async generator expressions and comprehensions) | candidate (unknown) |
+| Iterable unpacking | `TypeError`, `ValueError` |
+| `with` context entry | candidate (unknown) |
+| `async with` context entry (`__aenter__`) | candidate (unknown) |
+| `async with` context exit (`__aexit__`) | candidate (unknown); none for a source-defined `__aexit__` proven not to raise |
+| `await` | candidate (unknown) |
+
+Operations are omitted only when literal syntax proves they cannot fail (for example `1 + 2`, `[1, 2][0]`, `len([1])`, `for i in range(3)`, or unpacking a same-length display). Built-in names bound anywhere in the module are not trusted. An unproven receiver such as `data.attr`, `left + right`, `data[0]`, or `for item in data` remains a candidate with unknown type.
+
+Generator expressions are iterable but not sized: `len(item for item in data)` is a `TypeError` candidate, and creating a generator expression evaluates only its outermost iterable. For synchronous generator expressions, consumers such as `for`, `list`, `sum`, `any`, and `all` cause the analyzer to inspect the element expression, filters, and nested generator iterables. An async generator expression whose leftmost clause uses `async for` acquires that clause's iterator during expression creation, but defers advancement and the rest of its body until asynchronous consumption; synchronous consumers do not advance it. A generator expression that is only stored, returned, or passed to an unknown call is reported as deferred/unmodeled and keeps an unknown exception candidate so later consumption cannot disappear from the CFG.
+
+Routing reuses explicit-raise dispatch: a handler that catches every possible class stops propagation (labelled `matched`); a handler that catches only some possible classes, an unresolved handler, `except*`, or an unknown-type candidate keeps later handlers and the unhandled path reachable (labelled `candidate`). Edges pass through active `finally` and `with` cleanup contexts inside-out. Async iterator acquisition (`__aiter__`) and advancement (`__anext__`) are separate unknown sources: `StopAsyncIteration` from advancement follows normal exhaustion, while acquisition failures remain routable to enclosing handlers. Context-entry failures do not pass through that same manager's cleanup. Each item in a multi-manager `async with` is modeled at its own entry point, so a later entry failure unwinds only earlier managers, in reverse order. Async context-exit failures are candidate outcomes from both normal and specialized cleanup blocks; they route through enclosing handlers and outer cleanup and replace the pending transfer on the failure path without re-entering the same manager. Async comprehension advancement is exposed as an unknown candidate on its containing statement; the separate comprehension graph remains `PARTIAL` for async suspension/cardinality. Unknown calls and dynamic protocols stay candidates and are never given a fabricated exception type.
+
+Limitations: a `try` whose body has modeled sources reports a versioned "conservative candidates" limitation; a body with unmodeled operations (`import`, `match` patterns, decorator application, deferred generator-expression execution, exception injection at `yield`) keeps the coarse try-entry candidate dispatch and reports which operations were not modeled. Async protocol implementations remain unknown because proving them would require executing user code; the exception is a source-defined `__aexit__` whose result is proven from syntax, described in the next section. Statement bodies that provably cannot raise keep their handlers unreachable. Implicit exceptions raised outside any `try`/`finally`/`with` are not drawn, since they simply leave the scope. Regression tests: `test_cfg_implicit_exceptions.py` and `test_comprehension_cfg.py`.
+
+### Exception Suppression by Source-Defined Context Managers
+
+A `with` block swallows an exception exactly when the manager's `__exit__` returns a true value (`__aexit__` for `async with`). For classes defined in the analyzed source, `backend/app/analyzers/context_managers.py` establishes that value from syntax alone (issue #321). No manager is instantiated and no method is executed.
+
+| Requirement | Proven | Left unresolved |
+|---|---|---|
+| Receiver | `with Guard():`, or a name bound only to `Guard()` calls in the same scope | parameters (annotated or not), `self`, factories, conflicting or `nonlocal` bindings, `as (a, b)` targets |
+| Class | one unconditional class whose bases are all source classes (C3 order) | imported or computed bases, unknown class decorators, custom metaclasses, `__new__` |
+| Methods | plain `def __enter__`/`__exit__`, or `async def __aenter__`/`__aexit__`, accepting the protocol's arguments | decorated, generator, reassigned, redefined or missing methods; a plain `def __aexit__` |
+| Mutation | none found | writes to the method, `__class__` or `__bases__`; `setattr`; the method named in a string (`mock.patch.object`); the class passed to a call; `globals()`/`exec` writes |
+| Return value | every `return`, and falling off the end, has one truth value built from a constant, `not` of a constant, or no value | names, calls, comparisons, `and`/`or`, or paths that disagree |
+
+Routing:
+
+- **Suppressing**: the exception runs the cleanup and continues after the `with` statement. The edge is labelled `suppressed by Guard.__exit__ (line N)`.
+- **Propagating**: the exception runs the cleanup and leaves the block. The cleanup edge is labelled `not suppressed by Guard.__exit__ (line N)`.
+- **Exit method that may itself raise** (its body has an operation from the implicit-exception table, `raise` or `assert`): the CFG is partial. A suppressing manager then keeps a `(candidate)` suppression edge and a propagation edge, because its own exception can escape.
+- **Unresolved**: unchanged. The exception propagates and the CFG is partial with the "cannot be statically proven" limitation.
+
+`return`, `break`, `continue` and normal completion always run the cleanup and ignore the result. Implicit exceptions in the block follow the same routes but remain candidates, so the CFG is partial. Regression tests: `test_cfg_context_manager_suppression.py`.
+
    - UI views (e.g. `ScopeMetricsTable.tsx`) rely on this ordering for predictable user navigation.
 
 ---
@@ -578,7 +751,27 @@ In addition to algorithmic asymptotic analysis, the workbench integrates a compr
 | **Correlation Engine** | `backend/app/analyzers/correlation_engine.py` | Pearson and Spearman rank correlation across 5 metric dimensions. |
 | **Project Summary** | `backend/app/analyzers/project_summary.py` | Project-wide aggregation, procedural averages, and diagnostic segregation. |
 
+**Chained-comparison CFG semantics.** Supported chained comparisons (including
+`not`-prefixed forms and chains directly inside `and`/`or` expressions) are decomposed
+into source-ordered `short_circuit_header` blocks in `if`, `while`, `assert`, and
+`match` guard positions. Each intermediate comparison continues on `branch_true` and
+short-circuits on `branch_false` (inverted to the true target when negated). Non-atomic
+operands are captured once into hidden internal temporaries to preserve evaluation order
+without mutating the input AST or executing comparison methods. Chained comparisons in
+non-branching/value positions (e.g. assignments, returns, calls, `assert` messages),
+wrapped inside arbitrary `BoolOp` sub-expressions, or containing embedded branching
+operands remain conservatively summarized with `PARTIAL` status. Static edges reflect
+structural reachability, not runtime truth values.
+
 **Exception-group CFG semantics.** `try`/`except*` blocks use explicit `except_group_match` dispatch, `except_group_residual` blocks, and an `except_group_continuation` block after the handlers. Static `ExceptionGroup`/`BaseExceptionGroup` literals are split by the compatible handler types in clause order; matched subgroups dispatch to their handlers, unmatched subgroups propagate to the residual path (through outer handlers or `finally` cleanup, otherwise to exit), and successful handlers continue after all clauses. Exceptions raised inside an `except*` handler are captured into a deferred final outcome that combines with unmatched residual subgroups after all sibling clauses run, then propagates to outer handlers or exit. Handler types that name an exception-group wrapper class are invalid for `except*`, are not treated as subgroup matches, and mark the CFG `PARTIAL` with a limitation. Nested groups are matched recursively. Unknown raised exceptions, unresolved group members, and unresolved handler types keep conservative candidate edges to every handler plus a candidate residual path, and mark the CFG `PARTIAL` with a limitation. Ordinary `try`/`except` dispatch is unchanged. No user exception class is constructed or executed.
+
+**Generator suspension CFG semantics.** Each modeled `yield` adds a `yield_suspension` block with `yield_suspend` and `yield_resume` edges. The rules below were verified against `backend/app/analyzers/cfg_builder.py` at commit `a3a442f` with `backend/tests/test_cfg_generators.py`.
+
+- **Conditional expressions.** In return, expression, assignment, `assert` test and `if` test positions, the condition is evaluated first and a `yield` in a result branch suspends only on that branch's path. Nested conditional expressions follow the same rule.
+- **`while` tests.** A test containing `yield` gets its own entry block. Loop back edges and `continue` return to that block, so every iteration suspends and resumes before the test is decided.
+- **Still `PARTIAL`.** A `yield` that a Boolean operator may skip; a chained comparison or Boolean operator that contains a `yield` in a `while` test; a yielding conditional-expression branch in an `assert` message, a later chained-comparison operand, or a position that is not split into branches (such as a `for` iterable or an f-string). `yield from` keeps its delegation limitation (§8).
+
+No submitted code is executed. Injected `send`, `throw` and `close` are not modeled.
 
 ### 11.2 Execution Paths and Runtime Integration
 
@@ -649,8 +842,8 @@ Early error-response return
    - While the Pydantic `AnalyzeResponse` schema specifies default values (`scope_metrics = []` and `project_metrics = None`), their presence in the schema contract does not indicate that the metrics pipeline ran for a failed parse.
    - Therefore, the metrics pipeline does **not** run for every HTTP request, and HTTP responses indicating syntax errors (`success: false`) do not contain dynamically populated metrics.
 3. **Database Persistence Boundary**:
-   - Dynamically calculated Phase 1B.2 metrics (`scope_metrics` and `project_metrics`) are computed per request and returned in the HTTP response.
-   - They are **not persisted** to historical analysis records in `AnalysisResult` (`backend/app/models/models.py`), which only stores core asymptotic results and legacy statistics.
+   - Phase 1B.2 metrics (`scope_metrics` and `project_metrics`) are computed per request and returned in the HTTP response.
+   - They are saved with the analysis result in the `comparison_snapshot` and `analysis_snapshot` columns of `AnalysisResult` (`backend/app/models/models.py`), and are not recomputed when a record is retrieved.
 
 ### 11.3 Acceptance Consideration 14 Reconciliation
 
@@ -742,13 +935,18 @@ Every technical claim in this document is verified against the upstream regressi
 | **AST Parsing Boundary** | `ast_parser.py` | `test_complexity_analyzer.py` | Rejection of syntax errors (`test_syntax_error_handling`), resource-bounded parsing. |
 | **Function Indexing** | `function_index.py` | `test_interprocedural.py` | Qualified names, shadowed variables (`test_shadowed_function_name`), module execution entrypoints (`test_top_level_executable_calling_function`). |
 | **Call Graph Resolution** | `call_graph.py` | `test_interprocedural.py` | Single call (`test_helper_called_once_linear`), mutual recursion (`test_mutual_recursion_cycle_detection`), unresolved external calls (`test_unresolved_external_call`). |
+| **Property Accessors** | `property_resolution.py`, `call_graph.py`, `cost_composer.py` | `test_property_receiver_resolution.py`, `test_property_accessor_costs.py`, `test_callable_property_resolution.py` | Receiver proof, setter and deleter costs, augmented assignment, unresolved accesses, two-stage callable property resolution. |
+| **Dynamic Attribute Lookups** | `property_resolution.py`, `call_graph.py`, `cost_composer.py` | `test_dynamic_attribute_resolution.py` | Fallback hook (`test_missing_attribute_runs_getattr`), descriptors (`test_non_data_descriptor_read_runs_get`), literal `getattr` (`test_literal_getattr_call_reaches_the_method`), no execution (`test_analysed_hooks_are_never_executed`). |
+| **Loop Progress Through Helpers** | `helper_progress.py`, `loop_analyzer.py`, `cost_evidence.py` | `test_loop_helper_progress.py` | Proven updates (`test_nonlocal_helper_that_divides_the_variable_is_logarithmic`), composition (`test_updates_in_one_direction_compose`), rejected updates (`test_unproven_updates_leave_the_loop_partial`), evidence (`test_evidence_names_the_helper_and_the_update`), no execution (`test_analysis_neither_runs_nor_changes_the_source`). |
 | **Loop Analysis** | `loop_analyzer.py` | `test_complexity_analyzer.py`, `test_recurrence_regression.py` | Linear loop (`test_single_loop_linear`), nested loops (`test_nested_loops_quadratic`), halving while (`test_halving_while_loop_logarithmic`), binary search (`test_binary_search`). |
 | **Recursion & Recurrence** | `recursion_analyzer.py`, `recurrence_solver.py` | `test_recurrence_regression.py`, `test_phase1a1_correctness.py` | Linear recursion (`test_linear_recursion`), exponential recursion (`test_exponential_recursion`), merge sort (`test_merge_sort_recurrence`), memoized recursion (`test_memoized_fibonacci_linear`). |
 | **Operation Modeling** | `operation_analyzer.py` | `test_complexity_analyzer.py`, `test_interprocedural.py` | Matrix space allocation (`test_matrix_space_allocation`), string accumulation diagnostics (`test_string_accumulation_triggers_diagnostic`). |
+| **Operand-Sized Operations** | `operand_costs.py`, `operation_analyzer.py`, `cost_composer.py` | `test_operand_sized_operations.py` | Reported cases (`test_reported_cases`), type evidence (`test_unproven_operands_are_not_priced`), loops (`test_loops_multiply_the_operation`), accumulators (`test_growing_accumulator`), symbolic arithmetic (`test_products_distribute_over_sums_and_keep_minimums`). |
 | **Class-Definition Execution** | `function_index.py`, `call_graph.py`, `loop_analyzer.py`, `cost_composer.py` | `test_class_body_module_execution.py` | Class attribute initializers, bases, keywords, decorators and nested classes composed into the enclosing scope (`test_class_attribute_initializer_is_a_module_call_site`); method bodies stay deferred (`test_method_body_is_not_charged_as_class_body_execution`); metaclass/decorator/`__init_subclass__` disclosure (`test_custom_metaclass_is_disclosed`). |
 | **Cost Composition** | `cost_composer.py` | `test_interprocedural.py` | Linear helper in linear loop (`test_helper_called_n_times_quadratic`), sequential helpers (`test_two_sequential_helpers`). |
 | **Scope Discovery** | `scope_discovery.py` | `test_scope_discovery.py` | Canonical ordering (`test_exactly_one_module_scope`), AST immutability (`test_ast_not_mutated_by_discovery`). |
-| **CFG & Cyclomatic** | `cfg_builder.py` | `test_cfg_builder.py`, `test_cfg_control_flow.py`, `test_cfg_cyclomatic.py` | Basic blocks (`test_straight_line_statements`), control flow branching (`test_if_else_branching`), decision points (`test_boolean_and_short_circuit_sub_blocks`). |
+| **CFG & Cyclomatic** | `cfg_builder.py` | `test_cfg_builder.py`, `test_cfg_control_flow.py`, `test_cfg_cyclomatic.py`, `test_cfg_generators.py` | Basic blocks (`test_straight_line_statements`), control flow branching (`test_if_else_branching`), decision points (`test_boolean_and_short_circuit_sub_blocks`), generator suspension paths (`test_yield_in_while_condition_is_on_the_repeated_test_path`). |
+| **Context-Manager Suppression** | `context_managers.py`, `property_resolution.py`, `cfg_builder.py` | `test_cfg_context_manager_suppression.py` | Proven results (`test_true_result_suppresses`, `test_false_result_propagates`), dynamic results (`test_unsupported_or_dynamic_result_stays_partial`), patched classes (`test_patched_or_rebound_class_stays_partial`), async dispatch (`test_async_exit_results`), no execution (`test_managers_are_never_instantiated_or_executed`). |
 | **Structural Metrics** | `structural_analyzer.py` | `test_structural_metrics.py` | Node distribution (`test_case_01_empty_module`), control nesting (`test_try_except_finally_nesting`), iterative traversal (`test_iterative_deeply_nested_traversal`). |
 | **Halstead Metrics** | `halstead_analyzer.py` | `test_halstead_metrics.py` | Tripartite coverage (`test_case_01_full_ordinary_function`), token normalization (`test_operand_type_segregation`). |
 | **Unified Pipeline** | `metrics_pipeline.py` | `test_metrics_pipeline_integration.py` | End-to-end integration with `ComplexityAnalyzer` and `AnalyzeResponse`. |
@@ -782,3 +980,15 @@ When contributing new rules, adhere to the architectural layers:
 | New integer bit-cost operation or assumption | `backend/app/analyzers/arithmetic_model.py` | `backend/tests/test_arithmetic_model.py` |
 | New CFG branch or AST visitor | `backend/app/analyzers/cfg_builder.py` | `backend/tests/test_cfg_control_flow.py` |
 | New Halstead token categorization | `backend/app/analyzers/halstead_analyzer.py` | `backend/tests/test_halstead_metrics.py` |
+
+## Unequal divide-and-conquer (Akra-Bazzi)
+
+Recurrences `T(n) = T(b1 n) + T(b2 n) + ... + f(n)` with constant fractions `0 < bi < 1` are solved with the Akra-Bazzi theorem. `p` is the root of `sum bi^p = 1`, and for `f(n) = n^d log^k n` the bound is `n^p` when `p > d`, `n^d log^(k+1) n` when `p = d`, and `n^d log^k n` when `p < d`.
+
+It applies only when all of these are proven; otherwise the result is `UNSUPPORTED`:
+
+- The function has one parameter, and each call passes `n // m`, `k * n // m` or the `/` forms with `0 < k < m`, not all equal.
+- Every call runs on the same path, the parameter is never reassigned, and there is a base case such as `if n <= 1: return`.
+- The local work has no calls other than `range`, no conditional expressions or comprehensions, and builds no lists, sets, dicts or powers.
+
+Assumptions and limits: subproblem sizes are rounded by floor or ceiling, which does not change the bound. A bound that depends on local work known only as an upper bound is reported as `O`, not `Θ`. Multiple parameters, mutual recursion, fractions held in variables, `int(...)` wrappers and memoized or looped recursion are not handled by this path.

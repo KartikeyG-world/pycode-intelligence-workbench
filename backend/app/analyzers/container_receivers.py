@@ -21,6 +21,9 @@ CONTAINER_METHODS = {
     "deque": frozenset({"append", "appendleft", "extend", "extendleft", "pop", "popleft",
                         "insert", "remove", "clear", "count", "index", "reverse", "copy"}),
     "tuple": frozenset({"count", "index"}),
+    # ``copy`` and ``elements`` are left out: no cost is modelled for them.
+    "counter": frozenset({"update", "subtract", "most_common", "get", "keys", "values", "items",
+                          "pop", "popitem", "setdefault", "clear"}),
 }
 BUILTIN_CONTAINER_METHODS = frozenset().union(*CONTAINER_METHODS.values())
 
@@ -32,7 +35,8 @@ _ORIGINS = {
 _ANNOTATIONS = {
     origin: kind for origin, kind in _ORIGINS.items() if origin != "builtins.sorted"
 } | {"typing.List": "list", "typing.Dict": "dict", "typing.Set": "set",
-     "typing.Tuple": "tuple", "typing.Deque": "deque"}
+     "typing.Tuple": "tuple", "typing.Deque": "deque",
+     "collections.Counter": "counter", "typing.Counter": "counter"}
 
 # Issue #204: abstract collection interfaces. Each entry lists only the
 # operations the interface itself declares, so an abstract annotation is
@@ -72,6 +76,11 @@ _ABSTRACT_SUBCLASSES = {
 
 # Marks a call proven to construct ``collections.deque`` (issue #341).
 DEQUE_CONSTRUCTOR = "collections.deque()"
+# Receiver kind of ``collections.Counter``, and the mark of an operator between
+# two proven Counters (issue #370).
+COUNTER = "counter"
+COUNTER_OPERATOR = "counter_operator"
+COUNTER_OPERATORS = (ast.Add, ast.Sub, ast.BitOr, ast.BitAnd)
 
 
 @dataclass(frozen=True)
@@ -102,6 +111,10 @@ class ContainerReceivers:
             isinstance(n, ast.Attribute) and n.attr in {"__dict__", "__class__"}
             for n in ast.walk(self._tree)
         )
+
+    def scope_bindings(self, scope: str):
+        """Binding nodes of each name in one scope."""
+        return self._scope_bindings(scope)
 
     def _scope_bindings(self, scope: str):
         if scope not in self._bindings:
@@ -223,6 +236,22 @@ class ContainerReceivers:
     def is_deque_constructor(self, call: ast.Call) -> bool:
         return self._origin(call.func) == "collections.deque"
 
+    def is_counter_constructor(self, scope: str, call: ast.Call) -> bool:
+        # Resolved in the calling scope, so an import inside another function
+        # or a local name cannot supply the origin.
+        return self._origin(call.func, self.index.functions[scope].node) == "collections.Counter"
+
+    def is_counter_operation(self, scope: str, node: ast.AST) -> bool:
+        """True for ``a + b`` or ``a += b`` between two proven Counters."""
+        if not isinstance(node, (ast.BinOp, ast.AugAssign)) or not isinstance(node.op, COUNTER_OPERATORS):
+            return False
+        sides = (node.left, node.right) if isinstance(node, ast.BinOp) else (node.target, node.value)
+        return all(self._is_counter(self.expression(scope, side)) for side in sides)
+
+    def _is_counter(self, receiver: Optional[Receiver]) -> bool:
+        return (receiver is not None and receiver.kind == COUNTER
+                and not (receiver.assumed and self._subclass_possible(COUNTER)))
+
     def _annotation(self, scope, node, local=False):
         if node is None:
             return None
@@ -276,6 +305,8 @@ class ContainerReceivers:
             if isinstance(node, types):
                 return Receiver(kind, f"{kind} literal or comprehension")
         if isinstance(node, ast.Call):
+            if self.is_counter_constructor(scope, node):
+                return Receiver(COUNTER, "collections.Counter constructor/result")
             origin = self._origin(node.func)
             if origin in _ORIGINS:
                 return Receiver(_ORIGINS[origin], f"{origin} constructor/result")
@@ -293,6 +324,10 @@ class ContainerReceivers:
                 return Receiver("list", "modeled list repetition", True)
             if isinstance(node.op, ast.Add) and isinstance(node.left, (ast.List, ast.ListComp)):
                 return Receiver("list", "modeled list concatenation", True)
+            if isinstance(node.op, COUNTER_OPERATORS):
+                sides = [self.expression(scope, side, depth + 1) for side in (node.left, node.right)]
+                if all(self._is_counter(side) for side in sides):
+                    return Receiver(COUNTER, "collections.Counter arithmetic", any(s.assumed for s in sides))
         if isinstance(node, ast.Name):
             return self._name(scope, node, depth + 1)
         return None
@@ -320,10 +355,15 @@ class ContainerReceivers:
         established = bool(evidence)
         top_level = set(info.node.body)
         augments = []
+        rebuilds = []
         for node in self._scope_bindings(scope).get(name, []):
             if isinstance(node, ast.Assign) and any(
                 isinstance(t, ast.Name) and t.id == name for t in node.targets
             ):
+                added = self._added_operand(node.value, name)
+                if added is not None:
+                    rebuilds.append(added)
+                    continue
                 evidence.append(self.expression(scope, node.value, depth + 1))
                 established |= node in top_level and (node.lineno, node.col_offset) < position
             elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
@@ -344,15 +384,31 @@ class ContainerReceivers:
             e.kind == evidence[0].kind for e in evidence
         ):
             kind = evidence[0].kind
+            if rebuilds and not (kind == COUNTER and all(
+                self._is_counter(self.expression(scope, value, depth + 1)) for value in rebuilds
+            )):
+                self._names[key] = None
+                return None
             # Only exact list += and *= preserve the container type; an
             # annotated receiver may implement an overriding operator.
             if not augments or (kind == "list" and all(
                 isinstance(n.op, (ast.Add, ast.Mult)) for n in augments
-            ) and not any(e.assumed for e in evidence)):
+            ) and not any(e.assumed for e in evidence)) or (kind == COUNTER and all(
+                isinstance(n.op, COUNTER_OPERATORS)
+                and self._is_counter(self.expression(scope, n.value, depth + 1)) for n in augments
+            )):
                 result = Receiver(kind, "; ".join(dict.fromkeys(e.basis for e in evidence)),
                                   any(e.assumed for e in evidence))
         self._names[key] = result
         return result
+
+    @staticmethod
+    def _added_operand(value: ast.AST, name: str) -> Optional[ast.expr]:
+        """``x`` in ``name = name + x``, which keeps a Counter a Counter."""
+        if (isinstance(value, ast.BinOp) and isinstance(value.op, COUNTER_OPERATORS)
+                and isinstance(value.left, ast.Name) and value.left.id == name):
+            return value.right
+        return None
 
     def _subclass_possible(self, type_name):
         # A visible subclass can override the annotated dispatch target.
@@ -387,6 +443,10 @@ class ContainerReceivers:
             if method not in CONTAINER_METHODS[receiver.kind]:
                 return None, None
             if receiver.assumed and (self._subclass_possible(receiver.kind) or self._dynamic_mutation):
+                return None, None
+            # Unlike the built-in types, Counter is a Python class whose
+            # methods can be replaced: ``Counter.update = custom``.
+            if receiver.kind == COUNTER and method in self._attribute_writes:
                 return None, None
             return receiver, None
         if receiver.kind in ABSTRACT_CONTAINER_METHODS:

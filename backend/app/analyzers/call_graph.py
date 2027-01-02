@@ -26,6 +26,7 @@ from app.analyzers.iterator_state import collect_iterator_bounds
 from app.analyzers.container_receivers import (
     BUILTIN_CONTAINER_METHODS,
     CONTAINER_METHODS,
+    COUNTER_OPERATOR,
     DEQUE_CONSTRUCTOR,
     ContainerReceivers,
     Receiver,
@@ -182,7 +183,11 @@ class CallGraph:
         self._compute_sccs()
 
     def container_call_kinds(self, caller_id: Optional[str] = None) -> Dict[int, str]:
-        """Calls proven to use a container: receiver kind, or a deque constructor."""
+        """Calls and operators proven to use a container, by node id.
+
+        The value is the receiver kind, or marks a deque constructor or an
+        operator between two Counters.
+        """
         kinds: Dict[int, str] = {}
         for site in self.call_sites:
             if caller_id is not None and site.caller_id != caller_id:
@@ -191,6 +196,16 @@ class CallGraph:
                 kinds[id(site.call_node)] = site.container_receiver.kind
             elif site.unresolved_reason == "builtin:deque_constructor":
                 kinds[id(site.call_node)] = DEQUE_CONSTRUCTOR
+        for scope in (self.index.functions if caller_id is None else (caller_id,)):
+            pending: List[ast.AST] = list(self.index.functions[scope].node.body)
+            while pending:
+                node = pending.pop()
+                if self.container_receivers.is_counter_operation(scope, node):
+                    kinds[id(node)] = COUNTER_OPERATOR
+                # Names in these scopes may hide the ones this scope proved.
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.ListComp,
+                                         ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                    pending.extend(ast.iter_child_nodes(node))
         return kinds
 
     def _build_graph(self):
@@ -727,6 +742,13 @@ class CallGraph:
                                     for p in parent_stack[:-1])
                         and self.outer.container_receivers.is_deque_constructor(node)):
                     unresolved_reason = "builtin:deque_constructor"
+
+                if (callee_info is None and not class_depth[0]
+                        and not any(isinstance(p, (ast.Lambda, ast.ListComp, ast.SetComp,
+                                                   ast.DictComp, ast.GeneratorExp))
+                                    for p in parent_stack[:-1])
+                        and self.outer.container_receivers.is_counter_constructor(caller_id, node)):
+                    unresolved_reason = "builtin:counter_constructor"
 
                 # An abstract interface is an established receiver,
                 # never a proven built-in one: its implementation is unknown, so

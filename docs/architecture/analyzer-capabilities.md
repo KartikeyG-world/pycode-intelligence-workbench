@@ -49,6 +49,36 @@ type annotation is an assumption about the actual argument, not runtime type
 checking. Custom sequences and key callbacks, dynamic search bounds or starred
 argument unpacking are not modeled. Source and imports are never executed.
 
+### `collections.Counter` operations
+
+These costs apply when the origin of `Counter` or the receiver is proven by an
+import, a constructor or an annotation. Here `n` and `m` are operand sizes.
+
+| Operation | Time | New storage |
+| --- | --- | --- |
+| `Counter(iterable)`, `Counter(mapping)`, `update`, `subtract` | O(n) in the argument | Up to one entry per element |
+| `most_common()` | O(n log n) | O(n) |
+| `most_common(3)` (integer literal) | O(n) | O(1) |
+| `most_common(k)` | O(n log n), an upper bound on O(n log k) | O(n) |
+| `a + b`, `a - b`, `a \| b` and their in-place forms | O(n + m) | O(n + m) |
+| `a & b`, `a &= b` | O(n) in the left operand | O(n) |
+
+`update` and `subtract` in a loop can add new keys on every pass, so their
+storage is multiplied by the loop bound. `total += Counter(row)` also walks the
+whole growing total on every pass, which `total.update(row)` does not.
+
+**Hashing assumption.** Each element costs one average O(1) hash, equality check
+and table access. This is the usual model for built-in keys of bounded size, not
+a worst-case guarantee. An input that visibly holds instances of a source class
+with its own `__hash__` or `__eq__`, a base class or a decorator stays
+unresolved.
+
+**Limits.** Shadowed or rebound names, `Counter` subclasses, replaced methods,
+custom or abstract iterables, `map`/`filter`, stored generators and results of
+other calls stay unresolved. `copy`, `elements`, `total`, comparisons and unary
+operators are not modeled. Arithmetic is priced only between two proven Counters
+outside comprehensions and lambdas.
+
 ---
 
 ## 2. AST Parsing Boundary and Safety Limits

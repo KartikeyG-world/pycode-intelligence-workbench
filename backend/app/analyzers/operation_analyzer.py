@@ -139,7 +139,9 @@ class OperationReport:
 # receiver must be established as exactly one of these before that cost is
 # assigned (issue #181); any other receiver may dispatch to a user-defined
 # ``__getitem__`` whose cost this inventory does not establish.
-BUILTIN_SLICE_RECEIVER_TYPES = frozenset({"list", "str", "tuple", "bytes"})
+BUILTIN_SLICE_RECEIVER_TYPES = frozenset({"list", "str", "tuple", "bytes", "bytearray"})
+BUFFER_COPY_TYPES = frozenset({"bytes", "bytearray"})
+BUILTIN_ZERO_COPY_VIEW_TYPES = frozenset({"memoryview"})
 # Sequence types whose function-scope slices, concatenation and repetition
 # are charged as copies (issue #342). Strings keep their own cost model.
 SEQUENCE_COPY_TYPES = frozenset({"list", "tuple"})
@@ -227,6 +229,20 @@ class LocalTypeInference:
                     return "tuple"
                 if fname in ("bytes",):
                     return "bytes"
+                if fname in ("bytearray",):
+                    return "bytearray"
+                if fname == "memoryview":
+                    if (
+                        len(node.args) == 1
+                        and not node.keywords
+                        and not isinstance(node.args[0], ast.Starred)
+                    ):
+                        exporter_type = LocalTypeInference.infer_expr_type(
+                            node.args[0], env, shadowed
+                        )
+                        if exporter_type in ("bytes", "bytearray", "memoryview"):
+                            return "memoryview"
+                    return "unknown"
                 if fname in ("dict",):
                     return "dict"
                 if fname in ("set",):
@@ -236,7 +252,7 @@ class LocalTypeInference:
             # Slicing a proven built-in sequence returns the same built-in
             # type, so ``items[:]`` can itself be sliced as a built-in.
             receiver_type = LocalTypeInference.infer_expr_type(node.value, env, shadowed)
-            return receiver_type if receiver_type in BUILTIN_SLICE_RECEIVER_TYPES else "unknown"
+            return receiver_type if (receiver_type in BUILTIN_SLICE_RECEIVER_TYPES or receiver_type in BUILTIN_ZERO_COPY_VIEW_TYPES) else "unknown"
         if isinstance(node, ast.IfExp):
             body_type = LocalTypeInference.infer_expr_type(node.body, env, shadowed)
             else_type = LocalTypeInference.infer_expr_type(node.orelse, env, shadowed)
@@ -302,13 +318,13 @@ class LocalTypeInference:
             declared = ann.value.strip().strip("'\"").split("[", 1)[0].strip()
             if shadowed_names and declared.split(".")[0] in shadowed_names:
                 return "unknown"
-            if declared in ("str", "int", "float", "bool", "list", "dict", "set", "tuple", "bytes"):
+            if declared in ("str", "int", "float", "bool", "list", "dict", "set", "tuple", "bytes", "bytearray", "memoryview"):
                 return declared
             if declared in ("List", "Dict", "Set", "Tuple"):
                 return declared.lower()
             return "unknown"
         if isinstance(ann, ast.Name):
-            if ann.id in ("str", "int", "float", "bool", "list", "dict", "set", "tuple", "bytes"):
+            if ann.id in ("str", "int", "float", "bool", "list", "dict", "set", "tuple", "bytes", "bytearray", "memoryview"):
                 return ann.id
         elif isinstance(ann, ast.Subscript):
             if isinstance(ann.value, ast.Name):
@@ -2357,7 +2373,7 @@ class OperationAnalyzer:
             where the function index is available.
             """
             ann_type = LocalTypeInference.infer_annotation_type(annotation, shadowed_names)
-            if ann_type in BUILTIN_SLICE_RECEIVER_TYPES and ann_type in shadowed_names:
+            if (ann_type in BUILTIN_SLICE_RECEIVER_TYPES or ann_type in BUILTIN_ZERO_COPY_VIEW_TYPES) and ann_type in shadowed_names:
                 return "unknown"
             if ann_type != "unknown":
                 return ann_type
@@ -2366,7 +2382,7 @@ class OperationAnalyzer:
             # shadowed) is not custom-class evidence either: recording it
             # as the class "set" would let membership price it as a set.
             if declared in shadowed_names and declared in (
-                "str", "int", "float", "bool", "list", "dict", "set", "tuple", "bytes",
+                "str", "int", "float", "bool", "list", "dict", "set", "tuple", "bytes", "bytearray", "memoryview",
             ):
                 return "unknown"
             return declared or "unknown"
@@ -2389,7 +2405,7 @@ class OperationAnalyzer:
                 and node.func.id
                 not in (
                     "list", "str", "tuple", "bytes", "dict", "set", "frozenset",
-                    "int", "float", "bool", "bytearray",
+                    "int", "float", "bool", "bytearray", "memoryview",
                 )
             ):
                 return node.func.id
@@ -2437,7 +2453,23 @@ class OperationAnalyzer:
             receiver_type = LocalTypeInference.infer_expr_type(
                 node, env_map, shadowed_names | comp_shadowed
             )
-            return receiver_type if receiver_type in BUILTIN_SLICE_RECEIVER_TYPES else None
+            if receiver_type in BUILTIN_ZERO_COPY_VIEW_TYPES:
+                return receiver_type
+            if receiver_type in BUILTIN_SLICE_RECEIVER_TYPES:
+                if receiver_type in BUFFER_COPY_TYPES and module_tree is not None and isinstance(node, ast.Name):
+                    # Conservatively reject annotated bytes/bytearray if a visible subclass exists in module_tree
+                    has_sub = any(
+                        isinstance(n, ast.ClassDef) and any(
+                            (isinstance(b, ast.Name) and b.id == receiver_type)
+                            or (isinstance(b, ast.Attribute) and b.attr == receiver_type)
+                            for b in n.bases
+                        )
+                        for n in ast.walk(module_tree)
+                    )
+                    if has_sub and _is_scope_parameter(tree, node.id):
+                        return None
+                return receiver_type
+            return None
 
         def split_repetition(
             node: ast.BinOp, env_map: Dict[str, str], shadowed: Set[str]
@@ -2675,7 +2707,28 @@ class OperationAnalyzer:
                         comp_shadow_map.get(id(child), set())
                         | lambda_shadow_map.get(id(child), set()),
                     )
-                    if receiver_type is not None:
+                    if receiver_type == "memoryview":
+                        report.operations.append({
+                            "name": "memoryview_slice",
+                            "target": "memoryview.__getitem__",
+                            "cost": "O(1)",
+                            "line": lineno,
+                            "column": column,
+                            "in_loop": in_loop,
+                            "loop_depth": loop_depth,
+                            "basis": (
+                                "Zero-copy view slice on proven built-in memoryview: creates a new "
+                                "memoryview header in O(1) time and O(1) auxiliary allocation while "
+                                "retaining a reference to the underlying source buffer (exporter is not freed)."
+                            ),
+                            "receiver_type": "memoryview",
+                        })
+                    elif receiver_type is not None:
+                        slice_basis = (
+                            f"Copying buffer slice on proven built-in {receiver_type}: allocates a new {receiver_type} object and copies up to k bytes."
+                            if receiver_type in BUFFER_COPY_TYPES
+                            else "Slice syntax on a subscript; built-in sequence slicing is modeled as copying up to k elements."
+                        )
                         report.operations.append({
                             "name": "slice",
                             "cost": "O(k)",
@@ -2683,13 +2736,15 @@ class OperationAnalyzer:
                             "column": column,
                             "in_loop": in_loop,
                             "loop_depth": loop_depth,
-                            "basis": "Slice syntax on a subscript; built-in sequence slicing is modeled as copying up to k elements.",
+                            "basis": slice_basis,
                             "receiver_type": receiver_type,
                         })
                         if in_loop:
                             report.has_slice_in_loop = True
+                            if receiver_type in BUFFER_COPY_TYPES and not _is_constant_bounded_slice(child.slice):
+                                _record_copy_allocation(report, f"{receiver_type} slice", lineno)
                         elif (id(child) not in nested_ids
-                              and receiver_type in SEQUENCE_COPY_TYPES
+                              and (receiver_type in SEQUENCE_COPY_TYPES or receiver_type in BUFFER_COPY_TYPES)
                               and not _is_constant_bounded_slice(child.slice)
                               and _classify_iterable_size(child, shadowed_names) != "constant"):
                             record_sequence_operator(child, f"{receiver_type} slice", env_map)

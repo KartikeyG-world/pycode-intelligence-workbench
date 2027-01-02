@@ -626,6 +626,16 @@ the class. A name the class body does not
 mention at all is looked up in the enclosing function and then the module, which
 is the closure a class body inside a function has.
 
+### 7.4.1 Receiver-gated buffer slicing (`bytes`, `bytearray`, and `memoryview`)
+
+Buffer slicing distinguishes copying buffer allocations from zero-copy view creation using static receiver provenance:
+
+| Receiver | Slice Time | Auxiliary Space | Caveats & Conservative Boundaries |
+|---|---|---|---|
+| Proven `bytes` / `bytearray` | $O(k)$ / $O(n)$ ($O(n^2)$ in linear loops) | $O(n)$ copy allocation | Allocates a new buffer object and copies sliced bytes. Annotated receivers are rejected as `PARTIAL` if a visible subclass exists. |
+| Proven `memoryview` (over `bytes`, `bytearray`, or nested `memoryview`) | $O(1)$ ($O(n)$ in linear loops) | $O(1)$ view header | Zero-copy view creation under the current abstraction; retains a reference to the underlying source buffer so the exporter is not freed. |
+| Custom buffer exporters / ambiguous receivers | Unresolved (`PARTIAL`) | Unresolved | Arbitrary buffer-protocol objects and ambiguous bindings are never assumed to be zero-copy views. |
+
 ### 7.5 Operand-sized operations without a call
 
 Some syntax walks or copies its operands without calling anything. `OperationAnalyzer` records it with a symbolic operand size (`backend/app/analyzers/operand_costs.py`), and `CostComposer` turns the size into a bound:

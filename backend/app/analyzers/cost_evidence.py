@@ -482,10 +482,17 @@ def _operation_evidence(
     bound = str(op.get("cost") or "Unknown")
     depth = int(op.get("loop_depth") or (1 if op.get("in_loop") else 0))
     is_membership = name == "membership"
+    is_memoryview_slice = name == "memoryview_slice"
     basis = op.get("basis") or "Detected by the operation scan."
     assumptions = []
     is_operand_sized = name in OPERAND_SIZED_OPERATIONS
-    if is_operand_sized:
+    if is_memoryview_slice:
+        assumptions.append(
+            "Proven built-in memoryview over a built-in buffer exporter (bytes, bytearray, or memoryview); "
+            "view slicing is O(1) time and O(1) auxiliary allocation while retaining a reference to the "
+            "underlying source buffer (exporter lifetime is preserved and not freed)."
+        )
+    elif is_operand_sized:
         assumptions.append(
             "Operand types come from literals, constructors, assignments and annotations; "
             "element hashing and comparison are unit cost."
@@ -523,7 +530,8 @@ def _operation_evidence(
         line=op.get("line"),
         column=op.get("column"),
         target=(
-            "container.membership" if is_membership
+            "memoryview.__getitem__" if is_memoryview_slice
+            else "container.membership" if is_membership
             else f"container.{name}" if is_operand_sized
             else "sequence.slice"
         ),
@@ -797,7 +805,7 @@ def _scope_evidence(
     for op in op_report.operations:
         if op.get("name") in _CALL_LIKE_OPERATION_NAMES:
             continue
-        if op.get("name") not in ("slice", "membership") and op.get("name") not in OPERAND_SIZED_OPERATIONS:
+        if op.get("name") not in ("slice", "membership", "memoryview_slice") and op.get("name") not in OPERAND_SIZED_OPERATIONS:
             continue
         add(_operation_evidence(cost, op))
 

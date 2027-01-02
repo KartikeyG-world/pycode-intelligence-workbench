@@ -19,7 +19,7 @@ CONTAINER_METHODS = {
     "dict": frozenset({"pop", "clear", "copy", "get", "keys", "values", "items", "update", "popitem", "setdefault"}),
     "set": frozenset({"pop", "remove", "clear", "copy", "update", "add", "discard"}),
     "deque": frozenset({"append", "appendleft", "extend", "extendleft", "pop", "popleft",
-                        "insert", "remove", "clear", "count", "index", "reverse", "copy"}),
+                        "insert", "remove", "clear", "count", "index", "reverse", "copy", "rotate"}),
     "tuple": frozenset({"count", "index"}),
 }
 BUILTIN_CONTAINER_METHODS = frozenset().union(*CONTAINER_METHODS.values())
@@ -406,3 +406,121 @@ class ContainerReceivers:
                 or methods[0].is_conditional or methods[0].node.decorator_list):
             return None, None
         return None, methods[0]
+
+    def _class_subclasses_builtin(self, cls, type_name: str) -> bool:
+        return any(
+            isinstance(base, ast.Name) and base.id == type_name
+            or isinstance(base, ast.Attribute) and base.attr == type_name
+            or _ANNOTATIONS.get(self._origin(base)) == type_name
+            for base in cls.node.bases
+        )
+
+    def _name_has_deque_hint(self, scope: str, name: str) -> bool:
+        """Return True when any annotation or binding of name references deque."""
+        info = self.index.functions.get(scope)
+        if info is None:
+            return False
+        arguments = getattr(info.node, "args", None)
+        if arguments is not None:
+            for arg in arguments.posonlyargs + arguments.args + arguments.kwonlyargs:
+                if arg.arg == name:
+                    ann = self._annotation(scope, arg.annotation)
+                    if ann is not None and ann.kind == "deque":
+                        return True
+        for node in self._scope_bindings(scope).get(name, []):
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == name for t in node.targets
+            ):
+                expr = self.expression(scope, node.value, 1)
+                if expr is not None and expr.kind == "deque":
+                    return True
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                ann = self._annotation(scope, node.annotation)
+                if ann is not None and ann.kind == "deque":
+                    return True
+                if node.value is not None:
+                    expr = self.expression(scope, node.value, 1)
+                    if expr is not None and expr.kind == "deque":
+                        return True
+        return False
+
+    def deque_subscript_receiver(
+        self, scope: str, node: ast.AST
+    ) -> tuple[Optional[Receiver], Optional[str]]:
+        """Classify a subscript receiver as a proven deque, an unproven deque, or non-deque.
+
+        Returns (receiver, None) for a proven collections.deque, (None, reason)
+        when deque evidence is present but invalidated by a subclass, dynamic
+        mutation, or conflicting alias, and (None, None) for unrelated receivers.
+        """
+        if scope not in self.index.functions:
+            return None, None
+        receiver = self.expression(scope, node)
+        if receiver is not None:
+            if receiver.kind == "deque":
+                if receiver.assumed and self._dynamic_mutation:
+                    return (
+                        None,
+                        "collections.deque subscript receiver cannot be assumed under dynamic namespace mutation",
+                    )
+                if receiver.assumed and self._subclass_possible("deque"):
+                    return (
+                        None,
+                        "collections.deque annotation may bind a visible deque subclass overriding subscript operations",
+                    )
+                return receiver, None
+            cls = self.index.classes.get(receiver.kind)
+            if cls is not None and self._class_subclasses_builtin(cls, "deque"):
+                return (
+                    None,
+                    f"receiver '{cls.name}' subclasses collections.deque and may override subscript operations",
+                )
+            return None, None
+        subclass_name = self._deque_subclass_name(scope, node)
+        if subclass_name is not None:
+            return (
+                None,
+                f"receiver '{subclass_name}' subclasses collections.deque and may override subscript operations",
+            )
+        if isinstance(node, ast.Name) and self._name_has_deque_hint(scope, node.id):
+            if self._dynamic_mutation:
+                return (
+                    None,
+                    f"deque receiver '{node.id}' cannot be established under dynamic namespace mutation",
+                )
+            if node.id in self._escaping_names:
+                return (
+                    None,
+                    f"deque receiver '{node.id}' escapes via global/nonlocal binding and cannot be assumed",
+                )
+            return (
+                None,
+                f"subscript receiver '{node.id}' has ambiguous or conflicting bindings involving collections.deque",
+            )
+        return None, None
+
+    def _deque_subclass_call_name(self, node: ast.AST) -> Optional[str]:
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            candidates = self.index.name_to_classes.get(node.func.id, [])
+            for cls in candidates:
+                if self._class_subclasses_builtin(cls, "deque"):
+                    return cls.name
+        return None
+
+    def _deque_subclass_name(self, scope: str, node: ast.AST) -> Optional[str]:
+        direct = self._deque_subclass_call_name(node)
+        if direct is not None:
+            return direct
+        if isinstance(node, ast.Name):
+            for bind in self._scope_bindings(scope).get(node.id, []):
+                if isinstance(bind, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == node.id for t in bind.targets
+                ):
+                    found = self._deque_subclass_call_name(bind.value)
+                    if found is not None:
+                        return found
+                elif isinstance(bind, ast.AnnAssign) and isinstance(bind.target, ast.Name) and bind.value is not None:
+                    found = self._deque_subclass_call_name(bind.value)
+                    if found is not None:
+                        return found
+        return None

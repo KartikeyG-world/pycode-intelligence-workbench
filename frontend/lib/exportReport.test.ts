@@ -1,7 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { serializeAnalysisSnapshot, REPORT_VERSION } from "./exportReport.ts";
-import type { AnalyzeResponse } from "@/types/analysis";
+import {
+  MARKDOWN_MAX_ITEMS,
+  REPORT_VERSION,
+  serializeAnalysisSnapshot,
+  serializeMarkdownReport,
+} from "./exportReport.ts";
+import type { AnalyzeResponse, CostEvidence, UnresolvedCallInfo } from "@/types/analysis";
 
 const GENERATED_AT = "2026-11-30T12:00:00.000Z";
 const SOURCE =
@@ -687,4 +692,152 @@ test("persistence warnings are never included in exported analysis values", () =
     JSON.stringify(parsed).includes("Internal database connection details"),
     false,
   );
+});
+
+function markdown(analysis: AnalyzeResponse, includeSource = true) {
+  return serializeMarkdownReport({ source: SOURCE, includeSource, analysis, generatedAt: GENERATED_AT });
+}
+
+function evidenceRecord(index: number): CostEvidence {
+  return {
+    evidence_id: `e${index}`,
+    scope_id: "fib@1",
+    scope_name: "<module>",
+    operation: `op${index}`,
+    operation_kind: "call",
+    source_kind: "proven_builtin",
+    line: index,
+    arguments: ["secret_argument"],
+    receiver_evidence: ["secret_receiver"],
+    operation_bound: "O(n)",
+    loop_depth: 1,
+    loop_multiplier: "n",
+    composition: "left | right\nnext",
+    assumptions: ["Keys hash in O(1)."],
+    limitations: ["Custom keys are not modeled."],
+    confidence: "HIGH",
+  };
+}
+
+test("markdown, complete: states the status and adds no empty diagnostic sections", () => {
+  const report = markdown(completeAnalysis());
+  assert.match(report, /- \*\*Status:\*\* COMPLETE\n- \*\*Analysis Complete:\*\* Yes/);
+  assert.match(report, /- \*\*Time Complexity:\*\* O\(2\^n\)/);
+  assert.match(report, new RegExp(`Date: ${GENERATED_AT}`));
+  for (const title of ["Limitations", "Unsupported Patterns", "Unresolved", "Cost Evidence", "Lower Bound"]) {
+    assert.ok(!report.includes(title), title);
+  }
+  assert.ok(!report.includes("\n> "));
+  assert.equal(report, markdown(completeAnalysis()));
+});
+
+test("markdown, partial: shows lower bounds, limitations and unresolved work", () => {
+  const report = markdown({
+    ...completeAnalysis(),
+    time_complexity: "Unknown",
+    analysis_status: "PARTIAL",
+    analysis_complete: false,
+    call_graph_complete: false,
+    cost_model_complete: false,
+    known_time_complexity: "O(n)",
+    known_space_complexity: "O(1)",
+    optimization_suggestions: [],
+    limitations: ["Dynamic call is unresolved."],
+    unresolved_costs: [{ operation: "helper", line: 4, context: "in loop", reason: "No cost model." }],
+    unresolved_calls: [
+      { callee_name: "load", line_number: 7, reason: "Unknown import." },
+      { callee_name: "save", lineno: 9, unresolved_reason: "Dynamic receiver." } as unknown as UnresolvedCallInfo,
+    ],
+  });
+  assert.match(report, /\*\*Status:\*\* PARTIAL/);
+  assert.match(report, /\*\*Cost Model Complete:\*\* No/);
+  assert.match(report, /\*\*Known Time Lower Bound:\*\* O\(n\)/);
+  assert.match(report, /\*\*Known Space Lower Bound:\*\* O\(1\)/);
+  assert.match(report, /> This analysis is partial\./);
+  assert.match(report, /## Limitations\n- Dynamic call is unresolved\./);
+  assert.match(report, /- helper · line 4 · in loop · No cost model\./);
+  assert.match(report, /- load · line 7 · Unknown import\./);
+  assert.match(report, /- save · line 9 · Dynamic receiver\./);
+  assert.ok(!report.includes("No algorithmic bottlenecks detected"));
+});
+
+test("markdown, unsupported: lists the unsupported patterns", () => {
+  const report = markdown({
+    ...completeAnalysis(),
+    confidence: "UNSUPPORTED",
+    analysis_status: "UNSUPPORTED",
+    analysis_complete: false,
+    unsupported_patterns: ["eval call"],
+  });
+  assert.match(report, /> This analysis is unsupported\./);
+  assert.match(report, /## Unsupported Patterns\n- eval call/);
+});
+
+test("markdown, missing diagnostics: never reported as a successful result", () => {
+  const legacy = completeAnalysis() as Partial<AnalyzeResponse>;
+  for (const key of [
+    "analysis_status", "analysis_complete", "call_graph_complete", "cost_model_complete",
+    "limitations", "unsupported_patterns", "unresolved_costs", "unresolved_calls", "analysis_schema_version",
+  ] as const) delete legacy[key];
+  legacy.optimization_suggestions = [];
+  const report = markdown(legacy as AnalyzeResponse);
+  assert.match(report, /## Analysis Status\n> This result does not report a status/);
+  assert.ok(!/COMPLETE|Complete:|No algorithmic bottlenecks|undefined|null|Provenance/.test(report));
+  assert.match(markdown({ ...completeAnalysis(), analysis_status: "LEGACY_RECORD", analysis_complete: null }),
+    /> This is a legacy record\./);
+});
+
+test("markdown, cost evidence: bounded, table-safe and free of argument text", () => {
+  const report = markdown({
+    ...completeAnalysis(),
+    cost_evidence: Array.from({ length: MARKDOWN_MAX_ITEMS + 5 }, (_, index) => evidenceRecord(index + 1)),
+    cost_evidence_schema_version: "1.0",
+    cost_evidence_truncated: true,
+  });
+  const rows = report.split("\n").filter((line) => line.startsWith("| \\<module>"));
+  assert.equal(rows.length, MARKDOWN_MAX_ITEMS);
+  assert.equal(rows[0], "| \\<module> (line 1) | op1 | proven builtin, HIGH | O(n) | depth 1 · n | "
+    + "left \\| right next Assumes: Keys hash in O(1). Limits: Custom keys are not modeled. |");
+  assert.match(report, /## Cost Evidence \(schema 1\.0\)/);
+  assert.match(report, /Showing 25 of 30 records\./);
+  assert.match(report, /The analyzer also capped this inventory/);
+  assert.ok(!report.includes("secret_"));
+});
+
+test("markdown, long lists and long text are cut with a note", () => {
+  const report = markdown({
+    ...completeAnalysis(),
+    limitations: Array.from({ length: MARKDOWN_MAX_ITEMS + 2 }, () => "x".repeat(1000)),
+  });
+  assert.match(report, /- 2 more not shown\./);
+  assert.ok(!report.includes("x".repeat(281)));
+});
+
+test("markdown, provenance: reports versions and omits an absent build ID", () => {
+  const report = markdown({
+    ...completeAnalysis(),
+    provenance: {
+      provenance_schema_version: "1.0.0",
+      analyzer_version: "1.2.3",
+      analyzer_build_id: null,
+      backend_python_version: "3.13.1",
+      backend_python_implementation: "CPython",
+      target_python_syntax_version: "3.13",
+      target_python_syntax_explicit: false,
+      metrics_schema_version: "1.4.0",
+      cost_model_revision: "1.5.0",
+    },
+  });
+  assert.match(report, /- \*\*Analyzer Version:\*\* 1\.2\.3/);
+  assert.match(report, /- \*\*Backend Python:\*\* CPython 3\.13\.1/);
+  assert.match(report, /- \*\*Target Python Syntax:\*\* 3\.13 \(backend default\)/);
+  assert.match(report, /- \*\*Cost Model Revision:\*\* 1\.5\.0/);
+  assert.ok(!report.includes("Build ID"));
+});
+
+test("markdown, source exclusion: omits the analyzed code", () => {
+  assert.ok(markdown(completeAnalysis()).includes(SOURCE));
+  const report = markdown(completeAnalysis(), false);
+  assert.ok(!report.includes("def fib"));
+  assert.match(report, /## Analyzed Python Code\nNot included/);
 });

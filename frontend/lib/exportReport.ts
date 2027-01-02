@@ -1,5 +1,6 @@
 import type {
   AnalyzeResponse,
+  CallSiteInfo,
   CodeStatistics,
   CostEvidence,
   CodeStructureData,
@@ -16,6 +17,7 @@ import type {
   SyntaxErrorInfo,
   TheoreticalGraphData,
   UnifiedScopeMetrics,
+  UnresolvedCallInfo,
   UnresolvedCostInfo,
 } from "@/types/analysis";
 
@@ -616,4 +618,183 @@ export function serializeScopeMetricsCsv(analysis: AnalyzeResponse): string {
   }
 
   return `${rows.join("\n")}\n`;
+}
+
+/** Rows shown per diagnostic section of the Markdown report; the JSON export keeps everything. */
+export const MARKDOWN_MAX_ITEMS = 25;
+const MARKDOWN_MAX_TEXT = 280;
+
+export interface SerializeMarkdownInput {
+  source: string;
+  includeSource: boolean;
+  analysis: AnalyzeResponse;
+  generatedAt: string;
+}
+
+/** One line of report text: bounded, and safe inside a list item or table cell. */
+function markdownText(value: string | number): string {
+  const line = String(value).replace(/\s+/g, " ").trim();
+  const bounded = line.length > MARKDOWN_MAX_TEXT ? `${line.slice(0, MARKDOWN_MAX_TEXT - 3)}...` : line;
+  return bounded.replace(/[\\|<*_`[\]]/g, "\\$&");
+}
+
+function joinParts(parts: Array<string | null | undefined | false>): string {
+  return parts.filter(Boolean).join(" · ");
+}
+
+/** A section listing `items`, or nothing when the field is absent or empty. */
+function markdownList(title: string, items: string[] | null | undefined): string[] {
+  if (!items?.length) return [];
+  const shown = items.slice(0, MARKDOWN_MAX_ITEMS).map((item) => `- ${item}`);
+  if (items.length > shown.length) {
+    shown.push(`- ${items.length - shown.length} more not shown. The JSON export has the full list.`);
+  }
+  return [`## ${title}\n${shown.join("\n")}`];
+}
+
+function markdownStatus(analysis: AnalyzeResponse): string {
+  const flag = (label: string, value: boolean | null | undefined) =>
+    typeof value === "boolean" ? [`- **${label}:** ${value ? "Yes" : "No"}`] : [];
+  const lines = [
+    ...(analysis.analysis_status ? [`- **Status:** ${analysis.analysis_status}`] : []),
+    ...flag("Analysis Complete", analysis.analysis_complete),
+    ...flag("Call Graph Complete", analysis.call_graph_complete),
+    ...flag("Cost Model Complete", analysis.cost_model_complete),
+    ...(analysis.known_time_complexity
+      ? [`- **Known Time Lower Bound:** ${analysis.known_time_complexity}`] : []),
+    ...(analysis.known_space_complexity
+      ? [`- **Known Space Lower Bound:** ${analysis.known_space_complexity}`] : []),
+  ];
+  const notes: Record<string, string> = {
+    PARTIAL: "This analysis is partial. Some work could not be proven, so do not read the headline as a definitive result.",
+    UNSUPPORTED: "This analysis is unsupported. The overall complexity could not be established.",
+    LEGACY_RECORD: "This is a legacy record. It does not say whether the analysis was complete.",
+  };
+  const note = analysis.analysis_status
+    ? notes[analysis.analysis_status]
+    : "This result does not report a status, so its completeness is unknown.";
+  return ["## Analysis Status", ...lines, ...(note ? [`${lines.length ? "\n" : ""}> ${note}`] : [])].join("\n");
+}
+
+function markdownCostEvidence(analysis: AnalyzeResponse): string[] {
+  const evidence = analysis.cost_evidence;
+  if (!evidence?.length) return [];
+  const shown = evidence.slice(0, MARKDOWN_MAX_ITEMS);
+  const rows = shown.map((record) => {
+    const line = record.line == null ? "" : ` (line ${record.line})`;
+    const loop = record.loop_depth > 0
+      ? joinParts([`depth ${record.loop_depth}`, record.loop_multiplier && markdownText(record.loop_multiplier)])
+      : "-";
+    const details = [
+      markdownText(record.composition),
+      record.assumptions?.length && `Assumes: ${markdownText(record.assumptions.join(" "))}`,
+      record.limitations?.length && `Limits: ${markdownText(record.limitations.join(" "))}`,
+    ].filter(Boolean).join(" ");
+    return `| ${[
+      `${markdownText(record.scope_name)}${line}`,
+      markdownText(record.operation),
+      `${record.source_kind.replace(/_/g, " ")}, ${record.confidence}`,
+      markdownText(record.operation_bound),
+      loop,
+      details,
+    ].join(" | ")} |`;
+  });
+  const notes = [
+    evidence.length > shown.length
+      && `Showing ${shown.length} of ${evidence.length} records. The JSON export has the full list.`,
+    analysis.cost_evidence_truncated && "The analyzer also capped this inventory, so some operations are missing from it.",
+  ].filter(Boolean);
+  const version = analysis.cost_evidence_schema_version ? ` (schema ${analysis.cost_evidence_schema_version})` : "";
+  return [[
+    `## Cost Evidence${version}`,
+    "| Scope | Operation | Evidence | Bound | Loop | Composition |",
+    "| --- | --- | --- | --- | --- | --- |",
+    ...rows,
+    ...(notes.length ? ["", notes.join(" ")] : []),
+  ].join("\n")];
+}
+
+function markdownProvenance(analysis: AnalyzeResponse): string[] {
+  const provenance = analysis.provenance;
+  const entries: Array<[string, string | null | undefined]> = [
+    ["Analysis Schema", analysis.analysis_schema_version],
+    ["Analyzer Version", provenance?.analyzer_version],
+    ["Build ID", provenance?.analyzer_build_id],
+    ["Backend Python", provenance
+      && `${provenance.backend_python_implementation} ${provenance.backend_python_version}`],
+    ["Target Python Syntax", provenance
+      && `${provenance.target_python_syntax_version} (${
+        provenance.target_python_syntax_explicit ? "explicitly selected" : "backend default"})`],
+    ["Metrics Schema", provenance?.metrics_schema_version],
+    ["Cost Model Revision", provenance?.cost_model_revision],
+    ["Provenance Schema", provenance?.provenance_schema_version],
+  ];
+  const lines = entries.flatMap(([label, value]) => (value ? [`- **${label}:** ${markdownText(value)}`] : []));
+  return lines.length ? [`## Provenance\n${lines.join("\n")}`] : [];
+}
+
+/**
+ * Serialize one analysis to the human-readable Markdown report.
+ *
+ * Diagnostic sections appear only when the response carries them: an absent or
+ * empty field is left out, never reported as a successful "none found". Long
+ * inventories are cut at MARKDOWN_MAX_ITEMS. Call arguments and receiver text
+ * from the cost evidence are left to the JSON export, and the analyzed code is
+ * included only when `includeSource` is set.
+ */
+export function serializeMarkdownReport({
+  source, includeSource, analysis, generatedAt,
+}: SerializeMarkdownInput): string {
+  const statistics = analysis.statistics;
+  const suggestions = analysis.optimization_suggestions ?? [];
+  const noSuggestions = analysis.analysis_status === "COMPLETE"
+    ? "- No algorithmic bottlenecks detected."
+    : "- No suggestions were reported. The analysis is not known to be complete, so this does not rule out bottlenecks.";
+  const unresolvedCosts = analysis.unresolved_costs?.map((cost) => joinParts([
+    markdownText(cost.operation),
+    cost.line != null && `line ${cost.line}`,
+    cost.context && markdownText(cost.context),
+    cost.reason && markdownText(cost.reason),
+  ]));
+  // The analyzer can return either a summarized call or a full call site.
+  const unresolvedCalls = analysis.unresolved_calls?.map((call: UnresolvedCallInfo | CallSiteInfo) => {
+    const line = "lineno" in call ? call.lineno : call.line_number;
+    const reason = "reason" in call ? call.reason : call.unresolved_reason;
+    return joinParts([markdownText(call.callee_name), line != null && `line ${line}`, reason && markdownText(reason)]);
+  });
+
+  const sections = [
+    `# Code Complexity Analysis Report
+Generated by Code Complexity Visualizer (Deterministic AST Analysis Engine)
+Date: ${generatedAt}`,
+    `## Executive Summary
+- **Time Complexity:** ${analysis.time_complexity}
+- **Space Complexity (Auxiliary):** ${analysis.space_complexity}
+- **Static Confidence:** ${analysis.confidence}`,
+    markdownStatus(analysis),
+    ...markdownList("Limitations", analysis.limitations?.map(markdownText)),
+    ...markdownList("Unsupported Patterns", analysis.unsupported_patterns?.map(markdownText)),
+    ...markdownList("Unresolved Costs", unresolvedCosts),
+    ...markdownList("Unresolved Calls", unresolvedCalls),
+    `## Code Statistics
+- **Total Functions:** ${statistics.function_count}
+- **Total Loops:** ${statistics.loop_count} (For: ${statistics.for_loop_count}, While: ${statistics.while_loop_count})
+- **Conditionals:** ${statistics.conditional_count}
+- **Max Nesting Depth:** ${statistics.max_nesting_depth} levels
+- **Recursion Detected:** ${statistics.recursion_detected ? "Yes" : "No"} (${statistics.recursion_count} recursive calls)
+- **Operation Statements:** ${statistics.operation_count}
+- **Comprehensions:** ${statistics.comprehension_count}`,
+    `## Mathematical Complexity Explanation\n${analysis.complexity_reasoning}`,
+    ...markdownCostEvidence(analysis),
+    ...(analysis.detected_patterns?.length
+      ? [`## Detected Static Patterns\n${analysis.detected_patterns.map((pattern) => `- ${pattern}`).join("\n")}`]
+      : []),
+    `## Optimization Considerations\n${
+      suggestions.length ? suggestions.map((suggestion) => `- ${suggestion}`).join("\n") : noSuggestions}`,
+    ...markdownProvenance(analysis),
+    includeSource
+      ? `## Analyzed Python Code\n\`\`\`python\n${source}\n\`\`\``
+      : "## Analyzed Python Code\nNot included, because source inclusion was turned off for this analysis.",
+  ];
+  return `${sections.join("\n\n")}\n`;
 }

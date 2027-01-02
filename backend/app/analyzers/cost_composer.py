@@ -753,9 +753,7 @@ class CostComposer:
             eager_annotations=self.index.eager_annotations,
             module_tree=module_tree,
             fixed_async_sources=self.call_graph.async_bounds.keys(),
-            container_calls={id(site.call_node): site.container_receiver.kind
-                             for site in self.call_graph.call_sites
-                             if site.caller_id == func_id and site.container_receiver is not None},
+            container_calls=self.call_graph.container_call_kinds(func_id),
         )
         self.operation_reports[func_id] = op_report
         # Must follow loop_analyzer.analyze() above: it reuses that scope's names.

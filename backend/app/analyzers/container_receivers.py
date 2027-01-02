@@ -35,6 +35,10 @@ _ANNOTATIONS = {
      "typing.Tuple": "tuple", "typing.Deque": "deque"}
 
 
+# Marks a call proven to construct ``collections.deque`` (issue #341).
+DEQUE_CONSTRUCTOR = "collections.deque()"
+
+
 @dataclass(frozen=True)
 class Receiver:
     kind: str

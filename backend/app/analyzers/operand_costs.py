@@ -1,4 +1,4 @@
-"""Costs of syntax that walks or copies its operands (issue #346).
+"""Costs of syntax that walks or copies its operands (issues #342 and #346).
 
 ``[*a]``, ``s | u`` and ``a == b`` contain no call, so no call-site model
 prices them, yet each does work proportional to the size of its operands.
@@ -19,7 +19,8 @@ from app.analyzers.complexity_classes import ComplexityClass
 UNPACKING = "unpacking"
 SET_OPERATOR = "set_operator"
 LIST_EQUALITY = "list_equality"
-OPERAND_SIZED_OPERATIONS = frozenset({UNPACKING, SET_OPERATOR, LIST_EQUALITY})
+SEQUENCE_OPERATOR = "sequence_operator"
+OPERAND_SIZED_OPERATIONS = frozenset({UNPACKING, SET_OPERATOR, LIST_EQUALITY, SEQUENCE_OPERATOR})
 
 SET_OPERATORS = {ast.BitOr: "|", ast.BitAnd: "&", ast.Sub: "-", ast.BitXor: "^"}
 
@@ -186,6 +187,23 @@ class OperandSizer:
         return combine(
             "sum", (self.size(element.value, hidden) for element in elements if isinstance(element, ast.Starred))
         )
+
+    def repetition_count(self, node: ast.AST, hidden: Set[str]) -> OperandSize:
+        """How often ``seq * node`` repeats the sequence (issue #342)."""
+        if isinstance(node, ast.UnaryOp):
+            return self.repetition_count(node.operand, hidden)
+        if isinstance(node, ast.Constant):
+            return CONSTANT_SIZE
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub)):
+            # ``n + 1`` and ``n - 1`` grow like ``n``.
+            sides = (node.left, node.right)
+            return combine("sum", (self.repetition_count(side, hidden) for side in sides))
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "len"
+                and node.func.id not in self._shadowed and len(node.args) == 1):
+            return self.size(node.args[0], hidden)
+        if isinstance(node, ast.Name):
+            return self.size(node, hidden)
+        return UNNAMED_SIZE
 
     def _size_from_inputs(self, node: ast.AST, hidden: Set[str]) -> OperandSize:
         """``a[1:]``, ``sorted(a)`` or ``range(n)`` is sized by its one input."""

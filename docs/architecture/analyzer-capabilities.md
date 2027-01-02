@@ -491,6 +491,7 @@ The same resolution applies inside a deferred lambda body (§7, above). A lambda
 3. **Linear Search in Loop**: `x in lst` inside a loop where `lst` is inferred as a list produces $O(n^2)$ time; suggests conversion to a `set` or `dict`.
 4. **String Concatenation in Loop**: `+=` on an immutable string inside a loop produces quadratic reallocation; suggests `str.join()`.
 5. **2D Matrix Allocation**: Nested list comprehensions (e.g. `[[0]*n for _ in range(n)]`) allocate $O(n^2)$ auxiliary space.
+6. **Sequence Copies** (issue #342): slices, concatenation and repetition of a proven built-in `list` or `tuple` are priced by the size of each operand, with the same symbolic sizes as unpacking and set operators. `a + b` costs $O(n + m)$ time and space, `a * k` costs $O(n \cdot m)$ time and space where $m$ is the value of `k`, and `a += b` costs $O(m)$ time with no new sequence. A slice costs the size of its receiver. Constant-bounded slices (`a[:3]`), all-literal operands (`[1, 2] * 3`) and empty-literal repetition (`[] * n`) stay $O(1)$. In a loop, concatenation and repetition are multiplied by the iterations, and `res = res + b` grows on every pass; slices keep the existing slice-in-loop rule. Copies inside lambdas and comprehensions are left to the models that already handle those, and strings keep their own cost model.
 
 **Receiver-aware string calls.** For a direct call on a statically established built-in
 `str`, the composer models this subset (CPython-style upper bounds, not tight bounds):
@@ -528,6 +529,8 @@ Directly returned results are recorded as output, while other call results
 contribute to the existing peak live-heap estimate.
 
 ---
+
+**Space of built-in copies (issue #341).** At function scope, `list(x)`, `tuple(x)`, `set(x)`, `frozenset(x)`, `dict(x)`, `sorted(x)` and `.copy()` on a proven built-in list, dict or set record an $O(n)$ "Container Copy" allocation, unless the input is provably constant-sized (`list((1, 2))`, `list(range(3))`). `tuple(t)` on a proven tuple is not a copy. `deque(x)` is counted the same way when the call graph proves that the name comes from `collections` (including aliases); a literal `maxlen` keeps it $O(1)$. Lazy results (`zip`, `reversed`, `enumerate`, `range`, dict views) stay $O(1)$ until something materialises them. Copies inside lambdas and comprehensions are left to the rules that already handle those, and a larger allocation such as a 2D matrix still wins.
 
 ### 7.3 Built-in list sorting costs
 
@@ -737,6 +740,10 @@ operands remain conservatively summarized with `PARTIAL` status. Static edges re
 structural reachability, not runtime truth values.
 
 **Exception-group CFG semantics.** `try`/`except*` blocks use explicit `except_group_match` dispatch, `except_group_residual` blocks, and an `except_group_continuation` block after the handlers. Static `ExceptionGroup`/`BaseExceptionGroup` literals are split by the compatible handler types in clause order; matched subgroups dispatch to their handlers, unmatched subgroups propagate to the residual path (through outer handlers or `finally` cleanup, otherwise to exit), and successful handlers continue after all clauses. Exceptions raised inside an `except*` handler are captured into a deferred final outcome that combines with unmatched residual subgroups after all sibling clauses run, then propagates to outer handlers or exit. Handler types that name an exception-group wrapper class are invalid for `except*`, are not treated as subgroup matches, and mark the CFG `PARTIAL` with a limitation. Nested groups are matched recursively. Unknown raised exceptions, unresolved group members, and unresolved handler types keep conservative candidate edges to every handler plus a candidate residual path, and mark the CFG `PARTIAL` with a limitation. Ordinary `try`/`except` dispatch is unchanged. No user exception class is constructed or executed.
+
+**Local group evidence.** A function can assign a group to a local name and later use it in `raise group` or as a nested member. The assignment (optionally annotated) must precede the use in the same or an enclosing statement body. The resolver requires one binding and one read, counting closure references too. It follows group constructors with a literal string message and a nonempty list or tuple of exception instances. Literal sequences support starred expansion and same-kind concatenation in source order. A single-use local tuple literal can supply members. For example, `members = (ValueError(), KeyError())` followed by `group = ExceptionGroup("g", [*members, TypeError()])` and `raise group` uses the same ordered splitting and residual handling as the inline list.
+
+Reassignment, aliases, mutation, local lists, unknown returns, dynamic expansion and unsupported transformations keep candidate handler and residual edges with `PARTIAL` status. Even one unresolved member prevents precise splitting. Analysis inspects syntax and trusted type identities only. It never runs constructors or calls user-defined splitting methods.
 
 **Generator suspension CFG semantics.** Each modeled `yield` adds a `yield_suspension` block with `yield_suspend` and `yield_resume` edges. The rules below were verified against `backend/app/analyzers/cfg_builder.py` at commit `a3a442f` with `backend/tests/test_cfg_generators.py`.
 

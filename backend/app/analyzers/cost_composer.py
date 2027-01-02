@@ -84,6 +84,9 @@ BUILTIN_COST_MODEL: Dict[str, ComplexityClass] = {
     "dict": ComplexityClass.linear(),
     "set": ComplexityClass.linear(),
     "tuple": ComplexityClass.linear(),
+    "bytes": ComplexityClass.linear(),
+    "bytearray": ComplexityClass.linear(),
+    "memoryview": ComplexityClass.constant(),
 }
 
 BUILTIN_METHOD_COST_MODEL: Dict[str, ComplexityClass] = {
@@ -111,7 +114,7 @@ BUILTIN_METHOD_COST_MODEL: Dict[str, ComplexityClass] = {
 # override ``__len__``, so a name from this set establishes constant time only
 # together with evidence about the receiver's exact runtime type.
 SIZED_BUILTIN_TYPES: Set[str] = {
-    "list", "tuple", "dict", "set", "frozenset", "str", "bytes", "bytearray",
+    "list", "tuple", "dict", "set", "frozenset", "str", "bytes", "bytearray", "memoryview",
 }
 
 # Built-in base classes whose ``__new__`` provably returns an instance of
@@ -4581,6 +4584,41 @@ class CostComposer:
         scope = scope_info.node if scope_info else (
             self.index.module_func.node if self.index.module_func else None
         )
+
+        if fname == "memoryview":
+            if (
+                call is None
+                or len(call.args) != 1
+                or call.keywords
+                or any(isinstance(arg, ast.Starred) for arg in call.args)
+            ):
+                reason = f"memoryview() on line {site.lineno} requires a single positional buffer exporter"
+                return ComplexityClass.unknown(reason), False, reason
+            exporter = self._resolve_length_receiver(site.caller_id, call.args[0])
+            if exporter.kind == "builtin" and exporter.detail in ("bytes", "bytearray", "memoryview"):
+                return (
+                    ComplexityClass.constant(),
+                    True,
+                    f"memoryview() creates a zero-copy view over proven {exporter.detail} ({exporter.basis}) "
+                    "in O(1) time and O(1) auxiliary space while retaining a reference to the underlying source buffer",
+                )
+            reason = (
+                f"memoryview() on line {site.lineno} requires a proven built-in buffer exporter "
+                f"(bytes, bytearray, or memoryview); {exporter.basis}"
+            )
+            return ComplexityClass.unknown(reason), False, reason
+
+        if fname in ("bytes", "bytearray"):
+            if call is not None and not call.keywords and not any(isinstance(a, ast.Starred) for a in call.args):
+                if len(call.args) == 0:
+                    return ComplexityClass.constant(), True, f"{fname}() constructs an empty buffer in O(1) time"
+                if len(call.args) == 1 and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, bytes):
+                    return ComplexityClass.constant(), True, f"{fname}() copies a fixed-size bytes literal in O(1) time"
+            return (
+                ComplexityClass.linear(),
+                True,
+                f"{fname}() allocates and copies input-sized buffer data in O(n) time",
+            )
 
         if fname == "next" and call and call.args and isinstance(call.args[0], ast.GeneratorExp):
             return ComplexityClass.unknown(), False, "Work before the first yield of a generator expression is unresolved"
